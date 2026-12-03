@@ -23,7 +23,7 @@ it('setup advertises an explicit read-only connection listing from the startup J
   const client = new Client({ name: 'connection-list-contract', version: '1' });
   try {
     const auth = join(root, 'ssh-config.json');
-    const content = JSON.stringify({ eda: { host: 'private.example', port: 22, username: 'private-user', password: 'list-secret' },
+    const content = JSON.stringify({ eda: { host: 'private.example', port: 22, username: 'private-user', password: 'list-secret', description: 'EDA 仿真服务器' },
       build: { host: 'other.example', port: 22, username: 'private-user', password: 'list-secret' } });
     await writeFile(auth, content);
     await client.connect(new StdioClientTransport({ command: process.execPath,
@@ -37,6 +37,7 @@ it('setup advertises an explicit read-only connection listing from the startup J
     const result = JSON.parse(reply.content[0].text);
     assert.equal(result.status, 'connections_listed');
     assert.deepEqual(result.connections, ['eda', 'build']);
+    assert.deepEqual(result.descriptions, { eda: 'EDA 仿真服务器' }, 'descriptions maps connection names to their optional purpose text');
     assert.doesNotMatch(JSON.stringify(result), /list-secret|private-user|private.example|other.example/);
     assert.match(result.instructions, /\.ssh/);
     assert.deepEqual(await readdir(root), ['ssh-config.json']);
@@ -64,6 +65,43 @@ it('connection listing asks only for a missing JSON path and accepts an explicit
     await writeFile(auth, '{}');
     await assert.rejects(setupFromTool({ action: 'list_connections', sshConfigFile: auth }), { code: 'SETUP_INVALID_SSH_CONFIG' });
     assert.deepEqual(await readdir(root), ['ssh.json']);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('connection choices carry each library entry\'s optional description without changing the name list', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-list-descriptions-'));
+  try {
+    const noDefaults = join(root, 'no-defaults.json');
+    const library = (file, entries) => writeFile(join(root, file), JSON.stringify(entries));
+    const entry = description => ({ host: '127.0.0.1', port: 22, username: 'fixture', password: 'list-secret',
+      ...(description === undefined ? {} : { description }) });
+    const list = file => setupFromTool({ action: 'list_connections', sshConfigFile: join(root, file) }, undefined, noDefaults);
+    // Object form: described, blank and absent entries side by side.
+    await library('object.json', { eda: entry('  EDA 仿真服务器  '), build: entry(), plain: entry('   ') });
+    const object = await list('object.json');
+    assert.deepEqual(object.connections, ['eda', 'build', 'plain']);
+    assert.deepEqual(object.descriptions, { eda: 'EDA 仿真服务器' });
+    assert.doesNotMatch(JSON.stringify(object), /list-secret|fixture|127\.0\.0\./);
+    // Upstream's array form is read the same way.
+    await library('array.json', [{ name: 'dev', ...entry('开发机') }]);
+    const array = await list('array.json');
+    assert.deepEqual(array.connections, ['dev']);
+    assert.deepEqual(array.descriptions, { dev: '开发机' });
+    // A library without any description still answers with an empty map.
+    await library('bare.json', { vm: entry() });
+    assert.deepEqual((await list('bare.json')).descriptions, {});
+    // A description that is not text marks the library invalid instead of being dropped silently.
+    await library('junk.json', { bad: { ...entry(), description: ['not', 'text'] } });
+    await assert.rejects(list('junk.json'), { code: 'SETUP_INVALID_SSH_CONFIG' });
+    // configure offers the same choices with the descriptions inline.
+    const asked = await configureFromTool({ localRoot: root, remoteRoot: '/src', remoteStateDir: '/state',
+      sshConfigFile: join(root, 'object.json') }, undefined, noDefaults);
+    assert.equal(asked.status, 'needs_input');
+    assert.deepEqual(asked.connections, ['eda', 'build', 'plain']);
+    assert.deepEqual(asked.descriptions, { eda: 'EDA 仿真服务器' });
+    const question = asked.questions.find(q => q.fields.includes('connectionName')).question;
+    assert.ok(question.includes('eda（EDA 仿真服务器）、build、plain'), question);
+    assert.deepEqual((await readdir(root)).sort(), ['array.json', 'bare.json', 'junk.json', 'object.json'], 'listing and asking write nothing');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

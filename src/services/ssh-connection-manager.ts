@@ -1128,6 +1128,7 @@ export class SSHConnectionManager {
    */
   public getAllServerInfos(): Array<{
     name: string;
+    description?: string;
     host: string;
     port: number;
     username: string;
@@ -1139,6 +1140,8 @@ export class SSHConnectionManager {
       const status = this.statusCache.get(key);
       return {
         name: key,
+        // Left out, not undefined, so a server without one stays out of the raw JSON.
+        ...(config.description ? { description: config.description } : {}),
         host: config.host,
         port: config.port,
         username: config.username,

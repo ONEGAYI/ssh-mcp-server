@@ -14,6 +14,10 @@ export function formatServerList(servers: ServerInfo[]): string {
       `${server.username}@${server.host}:${server.port}`,
     ];
 
+    if (server.description) {
+      parts.push(`description=${server.description}`);
+    }
+
     if (server.status?.hostname) {
       parts.push(`hostname=${server.status.hostname}`);
     }
@@ -47,7 +51,7 @@ export function registerListServersTool(server: McpServer): void {
   server.registerTool(
     "list-servers",
     {
-      description: "List all available SSH server configurations",
+      description: "List all available SSH server configurations with their optional descriptions",
     },
     async () => {
       const sshManager = SSHConnectionManager.getInstance();

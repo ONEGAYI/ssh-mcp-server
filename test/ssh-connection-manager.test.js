@@ -378,6 +378,20 @@ describe('SSH Connection Manager', () => {
       assert.strictEqual(devInfo.username, 'devuser');
     });
 
+    it('服务器信息应带出可选的 description', () => {
+      manager.setConfig({
+        dev: createPasswordConfig({ name: 'dev', description: '内网编译机' }),
+        plain: createPasswordConfig({ name: 'plain' }),
+      });
+
+      const infos = manager.getAllServerInfos();
+      const devInfo = infos.find((info) => info.name === 'dev');
+      const plainInfo = infos.find((info) => info.name === 'plain');
+
+      assert.strictEqual(devInfo.description, '内网编译机');
+      assert.ok(!Object.hasOwn(plainInfo, 'description'));
+    });
+
     it('应允许配置的本地路径用于传输', () => {
       const allowedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-mcp-allowed-'));
 

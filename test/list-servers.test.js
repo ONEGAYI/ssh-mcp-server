@@ -31,6 +31,37 @@ describe('List Servers Tool', () => {
     assert.match(output, /"name":"dev"/);
   });
 
+  it('应展示服务器配置的 description', () => {
+    const output = formatServerList([
+      {
+        name: 'build',
+        host: '10.0.0.5',
+        port: 22,
+        username: 'ci',
+        connected: false,
+        description: '内网编译机'
+      }
+    ]);
+
+    assert.match(output, /\[disconnected\] build \| ci@10\.0\.0\.5:22 \| description=内网编译机/);
+    assert.match(output, /"description":"内网编译机"/);
+  });
+
+  it('未配置 description 时不应输出空的描述字段', () => {
+    const output = formatServerList([
+      {
+        name: 'dev',
+        host: '192.168.1.100',
+        port: 22,
+        username: 'root',
+        connected: false
+      }
+    ]);
+
+    assert.match(output, /\[disconnected\] dev \| root@192\.168\.1\.100:22$/m);
+    assert.doesNotMatch(output, /description/);
+  });
+
   it('原始 JSON 不缩进，且仍可解析回等价对象', () => {
     const servers = [
       {

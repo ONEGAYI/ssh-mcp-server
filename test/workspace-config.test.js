@@ -30,6 +30,29 @@ it('resolves local config references and isolates state by the actual SSH target
   }
 });
 
+it('a connection description is metadata only: it reaches sshConfigs without rekeying the binding identity', async () => {
+  const { loadWorkspaceConfig: load } = await import('../build/config/workspace.js');
+  const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-description-'));
+  try {
+    const library = join(root, 'ssh.json');
+    const profilePath = join(root, 'workspace.json');
+    await writeFile(profilePath, JSON.stringify({ workspaceId: 'description-test', connectionName: 'vm', sshConfigFile: 'ssh.json',
+      remoteRoot: '/work', remoteStateDir: '/state' }));
+    const entry = extra => JSON.stringify({ vm: { host: '127.0.0.1', port: 22, username: 'test', password: 'fixture', ...extra } });
+    await writeFile(library, entry({}));
+    const plain = await load(profilePath);
+    await writeFile(library, entry({ description: '内网编译机' }));
+    const described = await load(profilePath);
+    assert.equal(described.identity, plain.identity);
+    assert.equal(described.remoteStateDir, plain.remoteStateDir);
+    assert.equal(described.sshConfigs.vm.description, '内网编译机');
+  } finally {
+    const child = relative(tmpdir(), root);
+    assert.ok(child && !isAbsolute(child) && !child.startsWith('..'));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('resolves workspace policy defaults and reloads the latest value on every read', async () => {
   let load, loadPolicy;
   try { ({ loadWorkspaceConfig: load } = await import('../build/config/workspace.js')); }
