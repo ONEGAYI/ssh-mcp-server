@@ -14,7 +14,7 @@ import { SERVER_CONFIG } from "../config/server.js";
 
 const optionalPath = z.string().min(1).optional();
 const inputSchema = {
-  clients: clientsSchema.optional().describe("Project clients: zcode, codex, or both; creation defaults to zcode. Existing bindings use inspect/update."),
+  clients: clientsSchema.optional().describe("Project clients: zcode, codex, agy, or a combination; creation defaults to zcode. Existing bindings use inspect/update."),
   sessionStart: sessionStartSchema.optional().describe("At next SessionStart, optionally inject AGENTS.md and .agents/skills metadata (plus .zcode/skills in ZCode). Defaults: disabled, timeoutMs=5000 for the whole read, maxBytes=8192; 0 removes the byte limit. Timeout skips all content; client limits still apply. Partial updates preserve siblings; disabling cannot retract prior context."),
   action: z.enum(["configure", "inspect", "update", "remove", "list_connections"]).optional().describe("configure (default), inspect, update, remove, or read-only list_connections; update/remove require inspect revision. remove needs explicit user request and no pending results."),
   revision: z.string().min(1).optional().describe("Current inspect revision; required for update/remove."),

@@ -19,6 +19,7 @@
 - v2.5.3 发布 ZCode 插件化与默认 SSH 配置持久化（PR #49、#50、#51，Release 附 ssh-mcp-2.5.3-offline.zip）：review-loops 三轮审查收口（轮 3 无新问题，含协议面测试家目录隔离与空串环境变量归一）；Node 352 项（335 过 / 0 挂 / 17 跳）、WSL Python 215 项通过；插件渠道真实依赖构建、持久化日常使用与远端接入待用户验收。
 - [v2.6.0](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v2.6.0) 发布 `remote_ack` 同会话批量确认（功能 PR #53、发布准备 PR #54）：共用 45 秒预算，超时或取消后不启动后续确认，保留单条调用。发布提交 Node 回归 339 项通过、17 项跳过，WSL Python 214 项通过、1 项跳过；Windows x64 离线 ZIP 可解压，包内工作区与 setup MCP 握手均返回 2.6.0。真实客户端和 CentOS 7 批量确认待人工验收。
 - [v2.6.1](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v2.6.1) 修复本机与远端维护、Windows 状态锁及工作区搜索预算（PR #56，关联 #23–#26）。发布提交通过 Node 回归 347 项（20 项跳过）、WSL Python 回归 222 项；Windows x64 离线 ZIP 可解压，包内工作区与 setup 握手均返回 2.6.1。真实客户端和 CentOS 7 待人工验收。Windows 升级或回退前须停掉所有共用状态目录的 MCP、CLI 和传输驱动。
+- AGY（Antigravity）多宿主适配与插件隔离（`feat/agy-adapter`）：新增 `"agy"` client，每绑定生成独立 `.agents/plugins/<serverName>/`（工作区 MCP 服务名 `<serverName>_workspace`，`PreInvocation` 按 `invocationNum` + 会话状态防刷屏去重、`SessionStart` 仅扫 `AGENTS.md` 与 `.agents/skills`），并通过 `scripts/install-agy-plugin.mjs` 安装自包含全局插件（`ssh-mcp-server_setup`、`ssh-mcp-setup` 技能，不触碰 ZCode 插件清单与 `~/.gemini/config/config.json`）。设计见 `docs/design/agy-adapter.md`；真实 CentOS 7 与 AGY 桌面交互仍待用户人工验收。
 - 保留边界：用户已人工验收通过（2026-09-14，覆盖 v2.0.0 全部功能）；审查记档项在 issues #23–#26 跟踪；远端 Windows 适配在 #4 跟踪；无 root 与旧 glibc 约束不变。
 - 需求、术语和调查记录统一放在 `docs/design/`；已确认且难以逆转的架构决策放在 `docs/adr/`，按需创建。
 - 未确认的建议必须标明待定；客户端支持、远端环境未经实测不得写成既成事实。
@@ -50,8 +51,10 @@
 - `src/core/setup-server.ts`：通用 setup MCP，缺项询问与项目接入入口。
 - `src/services/workspace-setup.ts`：MCP 与手工 CLI 共用的项目配置合并逻辑。
 - `src/services/codex-integration.ts`：Codex 项目 MCP 与钩子合并、归属核对和移除规划。
+- `src/services/agy-integration.ts`：AGY 项目工作区插件（`.agents/plugins/<serverName>/`）规划、冲突/symlink 防护、原子删除与移除统计。
 - `src/services/session-context.ts`：可选的远端根规则与技能目录读取、宿主筛选和注入预算。
-- `docs/design/session-start-context.md`：ZCode/Codex 会话注入、每绑定开关与验收边界。
+- `docs/design/session-start-context.md`：ZCode/Codex/AGY 会话注入、每绑定开关与验收边界。
+- `docs/design/agy-adapter.md`：AGY 宿主适配、工作区插件隔离、`PreInvocation` 防刷屏与全局插件安装器设计。
 - `src/cli/transfer-worker.ts`：独立本机传输驱动入口，由持久编号与驱动执行权启动，不是人工 CLI 入口。
 - `src/services/transfer-driver.ts`：驱动、状态与维护共用的 IPC 执行权端点与存活判断。
 - `src/services/windows-state-lock.ts`：按 Windows 目录身份划分的本机维护与账本进程锁。
@@ -60,7 +63,8 @@
 - `remote/`：Python 3.6 标准库执行器、持久任务、受保护文件操作与有界搜索。
 - `test/` / `scripts/`：上游测试和构建脚本。
 - `scripts/probes/`：ZCode 后台/恢复与 Linux 存活探针；可接正式工作区验证真实任务恢复，不是产品执行器。
-- `scripts/setup-workspace.mjs`：合并生成项目级 ZCode MCP/恢复钩子接入配置。
+- `scripts/setup-workspace.mjs`：合并生成项目级 ZCode/Codex/AGY MCP 与恢复钩子接入配置。
+- `scripts/install-agy-plugin.mjs`：将自包含 AGY 全局插件（含生产依赖与 `build/`）安装到 `~/.gemini/config/plugins/ssh-mcp-server/`。
 - `scripts/package-offline.mjs`：生成含本机 Node、依赖和 SHA-256 清单的离线目录包。
 - `.agents/skills/release/`：维护者向的版本发布流程技能（版本同步、CHANGELOG、离线包与 Release 核对、插件渠道）。
 - `plugin-skills/`：ZCode 插件对外技能目录（当前仅 setup：npm 依赖安装与构建引导），由 `.zcode-plugin/plugin.json` 引用。

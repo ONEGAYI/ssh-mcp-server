@@ -2,12 +2,13 @@
 
 ## 范围与配置
 
-用户确认的范围：ZCode 与 Codex 均接入现有 `UserPromptSubmit` 恢复钩子及新的 `SessionStart` 上下文钩子。远端根目录的 `AGENTS.md` 与工作区技能目录使用同一个绑定级开关；技能只注入名称、描述、远端 `SKILL.md` 路径，使用前再读取正文。
+用户确认的范围：ZCode、Codex 与 AGY 均接入恢复钩子（ZCode/Codex 为 `UserPromptSubmit`，AGY 为 `PreInvocation`）及 `SessionStart` 上下文钩子。远端根目录的 `AGENTS.md` 与工作区技能目录使用同一个绑定级开关；技能只注入名称、描述、远端 `SKILL.md` 路径，使用前再读取正文。
 
 | 宿主 | 远端读取范围 |
 |---|---|
 | ZCode | `AGENTS.md`、`.agents/skills`、`.zcode/skills` |
 | Codex | `AGENTS.md`、`.agents/skills` |
+| AGY | `AGENTS.md`、`.agents/skills` |
 
 不读取 `.codex/skills`，不扫描远端用户级或工作区外的其他技能目录。当前只发现上述目录下的直接子目录或符号链接中的 `SKILL.md`；远端文件工具既有的目录边界和 `allowedRemotePaths` 继续适用。同名技能保留各自路径，不合并正文。
 
@@ -43,7 +44,7 @@ Codex 使用项目 `.codex/config.toml` 的 `mcp_servers` 与 `.codex/hooks.json
 
 Codex 项目层及钩子需要宿主信任，使用 `/hooks` 检查和信任定义；程序不代替用户完成信任操作。Windows 命令通过 PowerShell EncodedCommand 执行，避免路径中的空格和 Shell 元字符改变 argv。POSIX 宿主使用逐参数引用。
 
-钩子显式传入 `--client zcode|codex`，不靠模型名称或环境猜测宿主。关闭后钩子仍可登记，但运行时在连接 SSH 前退出。恢复钩子继续完全离线读取本机任务与传输登记，并提供适合当前宿主的等待指引。
+钩子显式传入 `--client zcode|codex|agy`，不靠模型名称或环境猜测宿主。关闭后钩子仍可登记，但运行时在连接 SSH 前退出。恢复钩子继续完全离线读取本机任务与传输登记，并提供适合当前宿主的等待指引。AGY 的 `PreInvocation` 与独立工作区插件设计见 [agy-adapter.md](agy-adapter.md)。
 
 ## 注入与失败语义
 

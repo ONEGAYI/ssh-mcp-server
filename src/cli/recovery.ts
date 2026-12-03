@@ -1,12 +1,38 @@
 #!/usr/bin/env node
-import { access } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { access, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { clientSchema, loadWorkspaceConfig, serverNameForWorkspaceId } from "../config/workspace.js";
+import { clientSchema, identityStateDirectory, loadWorkspaceConfig, serverNameForWorkspaceId, WorkspaceClient } from "../config/workspace.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
 import { TaskService } from "../services/task-service.js";
 import { TransferService } from "../services/transfer-service.js";
+
+interface AgyHookState {
+  configDigest?: string;
+  lastInitialNumSteps?: number;
+  updatedAt?: string;
+}
+
+function detectClientFromArgv(argv: string[]): WorkspaceClient {
+  const index = argv.indexOf("--client");
+  if (index >= 0 && index + 1 < argv.length) {
+    const parsed = clientSchema.safeParse(argv[index + 1]);
+    if (parsed.success) return parsed.data;
+  }
+  return "zcode";
+}
+
+function formatRecoveryOutput(client: WorkspaceClient, text: string): string {
+  if (client === "agy") return JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: text } }] });
+  return JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: text } });
+}
+
+async function canonicalOrResolve(target: string): Promise<string> {
+  try { return await realpath(resolve(target)); }
+  catch { return resolve(target); }
+}
 
 async function findProfile(cwd: string): Promise<string | undefined> {
   let directory = resolve(cwd);
@@ -20,10 +46,13 @@ async function findProfile(cwd: string): Promise<string | undefined> {
   }
 }
 
+let activeClient: WorkspaceClient = detectClientFromArgv(process.argv.slice(2));
+
 async function main() {
   const { values } = parseArgs({ options: { workspace: { type: "string" }, client: { type: "string" }, help: { type: "boolean" } } });
   const client = clientSchema.parse(values.client ?? "zcode");
-  if (values.help) { console.log("ssh-mcp-recover [--workspace profile.json] [--client zcode|codex] — UserPromptSubmit JSON hook; local-only recovery discovery"); return; }
+  activeClient = client;
+  if (values.help) { console.log("ssh-mcp-recover [--workspace profile.json] [--client zcode|codex|agy] — UserPromptSubmit / PreInvocation JSON hook; local-only recovery discovery"); return; }
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of process.stdin) {
@@ -33,16 +62,38 @@ async function main() {
     chunks.push(data);
   }
   const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  if (input.hook_event_name !== "UserPromptSubmit" || typeof input.cwd !== "string" ||
-      typeof input.session_id !== "string" || !input.session_id || input.session_id.length > 256 || input.session_id.includes("\0")) {
-    console.log("{}"); return;
+  let sessionId: string;
+  let cwd: string;
+  if (client === "agy") {
+    if (!input || typeof input !== "object" || input.hookEventName !== "PreInvocation" ||
+        typeof input.cwd !== "string" || !isAbsolute(input.cwd) ||
+        typeof input.conversationId !== "string" || !input.conversationId ||
+        input.conversationId.length > 256 || input.conversationId.includes("\0")) {
+      console.log("{}"); return;
+    }
+    sessionId = input.conversationId;
+    cwd = input.cwd;
+  } else {
+    if (!input || typeof input !== "object" || input.hook_event_name !== "UserPromptSubmit" ||
+        typeof input.cwd !== "string" ||
+        typeof input.session_id !== "string" || !input.session_id ||
+        input.session_id.length > 256 || input.session_id.includes("\0")) {
+      console.log("{}"); return;
+    }
+    sessionId = input.session_id;
+    cwd = input.cwd;
   }
-  const profile = values.workspace ?? await findProfile(input.cwd);
+  const profile = values.workspace ?? await findProfile(cwd);
   if (!profile) { console.log("{}"); return; }
   const config = await loadWorkspaceConfig(profile);
   if (!config.clients.includes(client)) { console.log("{}"); return; }
-  const within = relative(config.localRoot, resolve(input.cwd));
+  const [rootDir, cwdDir] = await Promise.all([canonicalOrResolve(config.localRoot), canonicalOrResolve(cwd)]);
+  const within = relative(rootDir, cwdDir);
   if (isAbsolute(within) || within === ".." || within.startsWith(".." + sep)) { console.log("{}"); return; }
+  // Skip follow-up model calls within the same AGY user turn before querying or updating state.
+  if (client === "agy" && typeof input.invocationNum === "number" && !Number.isNaN(input.invocationNum) && input.invocationNum !== 0) {
+    console.log("{}"); return;
+  }
   // Recovery discovery deliberately performs no network calls.
   const offline = {
     async call<T>(): Promise<T> { throw new Error("No remote calls from recovery discovery"); },
@@ -51,18 +102,60 @@ async function main() {
     async exchangeBinary(): Promise<never> { throw new Error("No remote calls from recovery discovery"); },
   };
   const tasks = new TaskService(offline, config.localStateDir, config.identity);
-  const pending = await tasks.pending(input.session_id);
+  const pending = await tasks.pending(sessionId);
   // The same offline rule lists unacknowledged transfer registrations (issue
   // #15): the durable ids, never a fresh transfer, are what recovery reattaches.
   const transfers = new TransferService(offline, config, offline);
-  const pendingTransfers = await transfers.pending(input.session_id);
+  const pendingTransfers = await transfers.pending(sessionId);
+  const serverName = serverNameForWorkspaceId(config.workspaceId);
+  const buildRoot = fileURLToPath(new URL("../", import.meta.url));
+  if (client === "agy") {
+    const configDigest = createHash("sha256").update(JSON.stringify({
+      identity: config.identity, workspaceId: config.workspaceId, bindingName: config.bindingName ?? null,
+      profilePath: config.profilePath, remoteRoot: config.remoteRoot, directoryScope: config.directoryScope,
+      buildRoot, serverName,
+    })).digest("hex");
+    const hasPendingOrIssues = pending.length > 0 || pendingTransfers.length > 0
+      || tasks.registryIssues.length > 0 || transfers.transferRegistryIssues.length > 0;
+    const stateFile = join(identityStateDirectory(config.localStateDir, config.identity),
+      "agy-hooks", createHash("sha256").update(sessionId).digest("hex") + ".json");
+    let prev: AgyHookState | undefined;
+    try {
+      const parsed = JSON.parse(await readFile(stateFile, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) prev = parsed as AgyHookState;
+    } catch { prev = undefined; }
+    const initialNumSteps = typeof input.initialNumSteps === "number" && Number.isFinite(input.initialNumSteps)
+      ? input.initialNumSteps : undefined;
+    const stepRegressed = initialNumSteps !== undefined && typeof prev?.lastInitialNumSteps === "number"
+      && initialNumSteps <= prev.lastInitialNumSteps;
+    const shouldInject = !prev || prev.configDigest !== configDigest || hasPendingOrIssues || stepRegressed;
+    const nextState: AgyHookState = {
+      configDigest: shouldInject ? configDigest : prev?.configDigest,
+      ...(initialNumSteps !== undefined ? { lastInitialNumSteps: initialNumSteps }
+        : (typeof prev?.lastInitialNumSteps === "number" ? { lastInitialNumSteps: prev.lastInitialNumSteps } : {})),
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      await mkdir(dirname(stateFile), { recursive: true });
+      const temp = `${stateFile}.${process.pid}.${randomUUID()}.tmp`;
+      await writeFile(temp, JSON.stringify(nextState, null, 2) + "\n", "utf8");
+      try { await rename(temp, stateFile); }
+      catch (error) { await unlink(temp).catch(() => undefined); throw error; }
+    } catch { /* State persistence failure must not block hook output. */ }
+    if (!shouldInject) { console.log("{}"); return; }
+  }
   const commandPrefix = [process.execPath, fileURLToPath(new URL("./job.js", import.meta.url))];
-  const sharedArgs = ["--workspace", config.profilePath, "--session", input.session_id];
+  const sharedArgs = ["--workspace", config.profilePath, "--session", sessionId];
+  const mcpServiceName = client === "agy" ? `${serverName}_workspace` : serverName;
+  const hostGuidance = client === "zcode"
+    ? "文件读写优先使用该工作区的 MCP 文件工具。命令用 ZCode 原生后台 Shell 的 run_in_background: true 执行，不要仅在命令后添加 &。"
+    : client === "codex"
+      ? "当前宿主是 Codex。文件读写优先使用该工作区的 MCP 文件工具。远端命令通过 job CLI 执行；本机命令工具返回等待会话后，用其会话续读功能跟进输出。跨对话恢复时按远端原 jobId 重新 wait，不能借用或猜测本机等待会话。"
+      : `当前宿主是 AGY。文件读写优先使用工作区 MCP（${mcpServiceName}）的文件工具。远端命令通过 job CLI 执行：使用 AGY 原生 run_command（设 WaitMsBeforeAsync 与 NotificationTimeoutSeconds），未即时完成会自动转入后台任务，停止调用工具等待系统异步唤醒，或用 manage_task 跟进，不循环轮询，也不靠末尾加 & 后台。本机 TaskId 与远端 jobId 不得混用；跨对话恢复按原 jobId 重新 wait。`;
   const context = [
-    `SSH 远端工作区绑定：${config.workspaceId}${config.bindingName ? `（绑定 ${config.bindingName}）` : ""}；连接：${config.connectionName}；MCP 服务：${serverNameForWorkspaceId(config.workspaceId)}；远端工程根：${config.remoteRoot}；目录边界：${config.directoryScope === "unrestricted" ? "unrestricted（用户已明确解除目录限制，文件工具可按远端绝对路径访问）" : "restricted（文件工具限制在远端工程根内）"}。`,
-    `当前真实对话标识：${input.session_id}。本机路径与远端路径不要混用；存在多个绑定时，本条上下文只描述上面这一个绑定。`,
-    client === "zcode" ? "文件读写优先使用该工作区的 MCP 文件工具。命令用 ZCode 原生后台 Shell 的 run_in_background: true 执行，不要仅在命令后添加 &。"
-      : "当前宿主是 Codex。文件读写优先使用该工作区的 MCP 文件工具。远端命令通过 job CLI 执行；本机命令工具返回等待会话后，用其会话续读功能跟进 job CLI 输出。跨对话恢复时按远端原 jobId 重新 wait，不能借用或猜测本机等待会话。",
+    `SSH 远端工作区绑定：${config.workspaceId}${config.bindingName ? `（绑定 ${config.bindingName}）` : ""}；连接：${config.connectionName}；MCP 服务：${mcpServiceName}；远端工程根：${config.remoteRoot}；目录边界：${config.directoryScope === "unrestricted" ? "unrestricted（用户已明确解除目录限制，文件工具可按远端绝对路径访问）" : "restricted（文件工具限制在远端工程根内）"}。`,
+    `当前真实对话标识：${sessionId}。本机路径与远端路径不要混用；存在多个绑定时，本条上下文只描述上面这一个绑定。`,
+    hostGuidance,
     `启动命令的 argv 模板（按当前 Shell 正确引用每个参数）：${JSON.stringify([...commandPrefix, "run", ...sharedArgs, "--command", "{{远端命令}}"])}`,
     "本机等待退出不等于远端任务结束。收到后台通知后检查 task-result，必要时查询远端状态。处理终态结果后用 remote_ack 确认（多项用 jobIds），也可用 CLI ack 单独确认。",
   ];
@@ -84,11 +177,11 @@ async function main() {
     if (pendingTransfers.length > 50) context.push("其余传输可通过 ssh-mcp-job transfer pending 查询；不要把本段截断理解为没有其他传输。");
   }
   if (transfers.transferRegistryIssues.length) context.push(`另有 ${transfers.transferRegistryIssues.length} 条不完整或损坏的传输登记需要检查；有效传输已继续列出，不能把损坏记录当成已完成。`);
-  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context.join("\n") } }));
+  console.log(formatRecoveryOutput(client, context.join("\n")));
 }
 
 main().catch(() => {
   // Make discovery failure visible to the model without exposing credential/config contents.
-  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit",
-    additionalContext: "SSH 工作区恢复登记读取失败，不能据此认定没有未完成任务。请检查工作区配置和本机任务登记后继续。" } }));
+  console.log(formatRecoveryOutput(activeClient,
+    "SSH 工作区恢复登记读取失败，不能据此认定没有未完成任务。请检查工作区配置和本机任务登记后继续。"));
 });

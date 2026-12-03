@@ -1,6 +1,6 @@
 # SSH MCP 工作区
 
-在 Windows 上运行 ZCode 或 Codex，通过 SSH 操作 Linux 工程。支持受保护文件编辑、后台任务完成回传，以及客户端重启后继续跟进原任务。下方以 ZCode 的首次接入为例，Codex 和双宿主配置见 setup 与会话注入说明。
+在 Windows 上运行 ZCode、Codex 或 Antigravity（AGY），通过 SSH 操作 Linux 工程。支持受保护文件编辑、后台任务完成回传，以及客户端重启后继续跟进原任务。下方以 ZCode 的首次接入为例，Codex、AGY 与多宿主配置见 setup 与会话注入说明。
 
 这是 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 维护的 fork，基于 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server)。本文介绍本 fork 的离线预览包与 MCP 引导接入；上游 npm 发行版不代表包含这些新增能力。
 
@@ -8,7 +8,7 @@
 
 MCP 的 `remote_upload` / `remote_download` 先在本机登记并返回 `preparing` 与 `transferId`，摘要计算和传输由独立后台进程执行。启动返回不代表传输完成；首次准备下载时 `totalBytesKnown=false`，不能把未知总量按零字节完成处理。
 
-用恢复钩子提供的真实会话标识，执行 `ssh-mcp-job transfer wait --transfer-id {{原传输编号}} --workspace {{配置文件}} --session {{真实会话标识}}`，挂接完成通知。ZCode 使用原生后台 Shell；Codex 使用命令会话持续读取结果。CLI 的同步 `transfer start` 仍可使用，也应遵循当前宿主的后台等待流程。
+用恢复钩子提供的真实会话标识，执行 `ssh-mcp-job transfer wait --transfer-id {{原传输编号}} --workspace {{配置文件}} --session {{真实会话标识}}`，挂接完成通知。ZCode 使用原生后台 Shell；Codex 使用命令会话持续读取结果；AGY 使用 `run_command` 异步通知与 `manage_task`。CLI 的同步 `transfer start` 仍可使用，也应遵循当前宿主的后台等待流程。
 
 MCP 上传、下载使用默认分块大小和驱动预算。需要自定义时，使用 CLI `transfer start` 的 `--chunk-size {{字节数}}` / `--budget {{毫秒数}}`，或 `transfer resume` 的 `--budget {{毫秒数}}`。MCP 不再接收 `chunkSize` / `budgetMs`，旧调用仍传这些参数时会提示改用 CLI。
 
@@ -136,9 +136,9 @@ Agent 会先调用工具获取缺项，再向你询问：
 信息齐全后，Agent 再次调用 `remote_setup`，工具会自动：
 
 - 生成本机工作区的 `.ssh-mcp-workspace.json`；提供 `bindingName` 时生成独立的 `.ssh-mcp-workspace.<名称>.json`。
-- 默认合并 ZCode 项目 `.zcode/config.json`；指定 `clients: ["zcode", "codex"]` 时同时接入 Codex 的 `.codex/config.toml` 和 `.codex/hooks.json`。每绑定独立登记 MCP、恢复钩子及默认关闭的会话规则注入钩子，保留已有服务和自有钩子。
+- 默认合并 ZCode 项目 `.zcode/config.json`；指定 `clients: ["zcode", "codex"]` 时同时接入 Codex 的 `.codex/config.toml` 和 `.codex/hooks.json`；包含 `"agy"`（如 `clients: ["agy"]`）时在 `.agents/plugins/ssh-workspace-<id>/` 下生成自包含的 AGY 工作区插件（`plugin.json`、`mcp_config.json`、`hooks.json`，暴露服务名 `<serverName>_workspace`）。每绑定独立登记 MCP、恢复钩子及默认关闭的会话规则注入钩子，保留已有服务和自有钩子。
 - 操作指引由工作区 MCP 的 `remote_help` 按需提供，不再生成本机 markdown。
-- 在直接提供私钥路径／SSH agent 的模式下，生成 `.ssh-mcp-connection.json`（命名绑定为 `.ssh-mcp-connection.<名称>.json`）；只记录连接参数，不复制私钥。建议把 `.ssh-mcp-*.json` 加入本项目 `.gitignore`——它们含主机与认证参数，不宜入库（setup 不代改 .gitignore）。旧版本曾生成的 AGENTS.md / CLAUDE.md / SSH-WORKSPACE-GUIDE.md，若内容仍与已知生成文本一致，会在重新 configure 时自动回收并在返回中报告；用户改过的文件保留不动。
+- 在直接提供私钥路径／SSH agent 的模式下，生成 `.ssh-mcp-connection.json`（命名绑定为 `.ssh-mcp-connection.<名称>.json`）；只记录连接参数，不复制私钥。建议把 `.ssh-mcp-*.json` 与 `.agents/plugins/ssh-workspace-*/` 加入本项目 `.gitignore`——它们含本机路径或认证参数，不宜入库（setup 不代改 .gitignore）。旧版本曾生成的 AGENTS.md / CLAUDE.md / SSH-WORKSPACE-GUIDE.md，若内容仍与已知生成文本一致，会在重新 configure 时自动回收并在返回中报告；用户改过的文件保留不动。
 
 不需要手工运行 setup 脚本。成功返回中的 `sshVerified=false` 表示**配置已准备好，但还没有验证远端连接**。
 
@@ -148,7 +148,19 @@ setup 服务负责绑定的创建与维护；日常文件和任务操作使用�
 
 完成绑定并确认工作区工具可用后，可在宿主的 MCP 配置中停用 setup 服务，减少常驻工具上下文。需要新增绑定、查看或更新配置、移除绑定时再启用；保留已生成的项目 MCP 和恢复钩子。
 
-**会话规则与技能注入**：已有绑定先 `inspect`，再带 `revision` 执行 `update`，传入 `sessionStart: { enabled: true }` 即开启远端 `AGENTS.md` 和 `.agents/skills` 目录注入；ZCode 还读取远端 `.zcode/skills`。技能只注入名称、描述和路径，使用时再读 `SKILL.md`。同一个开关可随时关闭，下一次 `SessionStart` 生效，已注入内容不会从旧对话撤回。每绑定独立设置；增加 Codex 接入时同次更新 `clients: ["zcode", "codex"]`。Codex 需完成项目与钩子信任；ZCode 按用户已确认可用的 3.14.x 项目钩子验收。预算、失败和版本边界见 [会话注入说明](docs/design/session-start-context.md)。
+**会话规则与技能注入**：已有绑定先 `inspect`，再带 `revision` 执行 `update`，传入 `sessionStart: { enabled: true }` 即开启远端 `AGENTS.md` 和 `.agents/skills` 目录注入；ZCode 还读取远端 `.zcode/skills`。技能只注入名称、描述和路径，使用时再读 `SKILL.md`。同一个开关可随时关闭，下一次 `SessionStart` 生效，已注入内容不会从旧对话撤回。每绑定独立设置；增加 Codex 或 AGY 接入时同次更新 `clients`（例如 `["zcode", "codex", "agy"]`）。Codex 需完成项目与钩子信任；ZCode 按用户已确认可用的 3.14.x 项目钩子验收；AGY 在项目重开或新开会话后自动发现 `.agents/plugins/ssh-workspace-*/`。预算、失败和版本边界见 [会话注入说明](docs/design/session-start-context.md) 与 [AGY 适配说明](docs/design/agy-adapter.md)。
+
+### 注册 AGY 全局 setup 插件
+
+在仓库根目录安装依赖并构建后，可执行以下脚本将自包含的全局 `ssh-mcp-server` 插件安装到 `~/.gemini/config/plugins/ssh-mcp-server/`（暴露 `ssh-mcp-server_setup` MCP、`ssh-mcp-setup` 技能与极简全局规则，不改写 `~/.gemini/config/config.json`）：
+
+```powershell
+npm ci
+npm run build
+node scripts/install-agy-plugin.mjs
+```
+
+支持 `--target <dir>`、`--node <path>`、`--config-file <path>` 与 `--dry-run`。安装后在 AGY 中即可通过 `remote_setup` 传入 `clients: ["agy"]` 完成项目绑定；真实 CentOS 7 与 AGY 桌面端日常交互待人工验收。
 
 ## 5. 添加更多绑定与解除目录边界
 

@@ -7,7 +7,7 @@ import { serverNameForWorkspaceId } from "../config/workspace.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 import { commandHook, hookArgv } from "./client-hooks.js";
 
-export interface IntegrationWrite { path: string; original?: string; content: string }
+export interface IntegrationWrite { path: string; original?: string; content: string | undefined }
 
 async function readConfig(path: string) {
   try {
@@ -19,11 +19,11 @@ async function readConfig(path: string) {
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 }
 
-export async function ownsProfile(entry: any, profilePath: string) {
-  const argv = hookArgv(entry);
+export async function ownsProfileArgv(argv: string[] | undefined, profilePath: string,
+  executors: readonly string[] = ["index.js", "recovery.js", "session-start.js"]) {
   if (!argv) return false;
   const at = argv.indexOf("--workspace");
-  const executor = argv.find(value => ["index.js", "recovery.js", "session-start.js"].includes(basename(value)));
+  const executor = argv.find(value => executors.includes(basename(value)));
   if (!executor || at < 0 || typeof argv[at + 1] !== "string") return false;
   const canonical = async (path: string) => {
     try { return await realpath(resolve(path)); }
@@ -31,6 +31,10 @@ export async function ownsProfile(entry: any, profilePath: string) {
   };
   const [left, right] = await Promise.all([canonical(argv[at + 1]), canonical(profilePath)]);
   return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+export async function ownsProfile(entry: any, profilePath: string) {
+  return ownsProfileArgv(hookArgv(entry), profilePath);
 }
 
 export async function planCodexIntegration(profile: { localRoot: string; workspaceId: string; profilePath: string }, install: boolean) {
