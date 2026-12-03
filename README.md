@@ -79,7 +79,7 @@ Linux 不需要安装 ZCode、Node.js 或手工部署本项目。首次远端操
 
 配置一次后，Agent 在 setup 时只向你询问连接名（工具会列出可用的名字），不再需要每次提供地址、用户名或认证方式；文件中的凭据仍只留在本机文件里。两种配置结构的预存连接模板见 [examples/mcp-setup-config.json](examples/mcp-setup-config.json) 与 [examples/zcode-setup-config.json](examples/zcode-setup-config.json)。
 
-要先查看已登记的服务器，请让 Agent 调用 `remote_setup({"action":"list_connections"})`。这是只读操作，不需要填写工程目录；未预存配置时，提供 `sshConfigFile` 的绝对路径即可。这里的 `ssh-config.json` 是 SSH MCP 的 JSON 连接库，与 OpenSSH 的 `.ssh/config` 格式不同，不能相互替代。
+要先查看已登记的服务器，请让 Agent 调用 `remote_setup({"action":"list_connections"})`。这是只读操作，不需要填写工程目录；未预存配置时，提供 `sshConfigFile` 的绝对路径即可。这里的 `ssh-config.json` 是 SSH MCP 的 JSON 连接库，与 OpenSSH 的 `.ssh/config` 格式不同，不能相互替代。返回的 `descriptions` 会按连接名带回连接库中各服务器可选的 `description`。
 
 **如果直接编辑 ZCode 原生配置文件**（项目 `.zcode/config.json` 或用户 `.zcode/cli/config.json`），使用 `mcp.servers` 结构，而不是上面的导入结构：
 
@@ -130,6 +130,8 @@ Agent 会先调用工具获取缺项，再向你询问：
 ```
 
 例如保存到 `D:/Private/ssh-config.json`，告诉 Agent 文件路径及连接名 `my-linux`。这是原版 SSH MCP 的 JSON 格式，不是 OpenSSH 的 `~/.ssh/config` 文本格式。
+
+每台服务器还可以选填 `"description": "内网开发机"`，用一句话说明这台服务器的用途；省略或留空均可。填写后，`list_connections` 返回的 `descriptions` 会按连接名给出该说明，configure 需要你选择连接名时也会把说明跟在连接名后面，登记了多台服务器时更容易区分。
 
 信息齐全后，Agent 再次调用 `remote_setup`，工具会自动：
 

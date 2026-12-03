@@ -5,6 +5,7 @@ import type { Algorithms } from "ssh2";
  */
 export interface SSHConfig {
   name?: string; // Connection name, optional, compatible with single connection
+  description?: string; // Free-text purpose of this server, shown by list-servers and remote_setup list_connections
   host: string;
   port: number;
   username: string;

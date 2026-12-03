@@ -81,6 +81,18 @@ export class CommandLineParser {
     return parsed;
   }
 
+  private static parseDescription(value: unknown): string | undefined {
+    if (value === undefined || value === null || value === "") {
+      return undefined;
+    }
+
+    if (typeof value !== "string") {
+      throw new Error(`description must be a string, got: ${String(value)}`);
+    }
+
+    return value.trim() || undefined;
+  }
+
   /**
    * Parse command line arguments
    */
@@ -338,6 +350,7 @@ export class CommandLineParser {
 
     return {
       name: config.name,
+      description: this.parseDescription(config.description),
       host: config.host,
       port,
       username: config.username || config.user,

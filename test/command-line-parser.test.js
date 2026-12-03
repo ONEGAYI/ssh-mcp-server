@@ -222,6 +222,92 @@ Host testhost
       }
     });
 
+    it('应该保留 JSON 配置中可选的 description，缺省或空白时视为未填', () => {
+      const descriptionConfigPath = path.join(fixturesDir, 'description-config.json');
+      const arrayDescriptionConfigPath = path.join(fixturesDir, 'array-description-config.json');
+      fs.writeFileSync(descriptionConfigPath, JSON.stringify({
+        described: {
+          host: '192.168.1.100',
+          port: 22,
+          username: 'described-user',
+          password: 'described-pass',
+          description: '  内网编译机  '
+        },
+        blank: {
+          host: '192.168.1.101',
+          port: 22,
+          username: 'blank-user',
+          password: 'blank-pass',
+          description: '   '
+        },
+        nullDescription: {
+          host: '192.168.1.102',
+          port: 22,
+          username: 'null-user',
+          password: 'null-pass',
+          description: null
+        },
+        absent: {
+          host: '192.168.1.103',
+          port: 22,
+          username: 'absent-user',
+          password: 'absent-pass'
+        }
+      }));
+      fs.writeFileSync(arrayDescriptionConfigPath, JSON.stringify([
+        {
+          name: 'server1',
+          host: '1.2.3.4',
+          port: 22,
+          username: 'user1',
+          password: 'pass1',
+          description: '测试服务器'
+        }
+      ]));
+
+      try {
+        process.argv = ['node', 'test', '--config-file', descriptionConfigPath];
+        let result = CommandLineParser.parseArgs();
+
+        assert.strictEqual(result.configs.described.description, '内网编译机');
+        assert.strictEqual(result.configs.blank.description, undefined);
+        assert.strictEqual(result.configs.nullDescription.description, undefined);
+        assert.strictEqual(result.configs.absent.description, undefined);
+
+        // 数组格式经过同一套归一化
+        process.argv = ['node', 'test', '--config-file', arrayDescriptionConfigPath];
+        result = CommandLineParser.parseArgs();
+
+        assert.strictEqual(result.configs.server1.description, '测试服务器');
+      } finally {
+        fs.unlinkSync(descriptionConfigPath);
+        fs.unlinkSync(arrayDescriptionConfigPath);
+      }
+    });
+
+    it('无效的 description 应抛出错误', () => {
+      const invalidDescriptionPath = path.join(fixturesDir, 'invalid-description-config.json');
+      fs.writeFileSync(invalidDescriptionPath, JSON.stringify({
+        invalid: {
+          host: '192.168.1.100',
+          port: 22,
+          username: 'invalid-user',
+          password: 'invalid-pass',
+          description: { summary: 'not a string' }
+        }
+      }));
+
+      try {
+        process.argv = ['node', 'test', '--config-file', invalidDescriptionPath];
+        assert.throws(
+          () => CommandLineParser.parseArgs(),
+          /description must be a string/,
+        );
+      } finally {
+        fs.unlinkSync(invalidDescriptionPath);
+      }
+    });
+
     it('配置文件不存在时应抛出错误', () => {
       process.argv = ['node', 'test', '--config-file', '/nonexistent/config.json'];
       assert.throws(() => {

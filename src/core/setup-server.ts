@@ -237,20 +237,30 @@ async function removeFromTool(input: SetupInput) {
   return removeWorkspaceBinding(await resolveProfilePath(input), input.revision);
 }
 
+/** One library entry as setup may reveal it: the connection name plus the
+ * optional purpose text its entry carries. Authentication never leaves the file. */
+interface ConnectionEntry { name: string; description?: string }
+
 /** Read only named SSH MCP JSON connections; never return authentication. */
-function connectionNames(sshConfigFile: string): Promise<string[]> {
+function connectionEntries(sshConfigFile: string): Promise<ConnectionEntry[]> {
   if (!isAbsolute(sshConfigFile)) throw new RemoteAgentError("SETUP_INVALID_PATH", "sshConfigFile must be an absolute local path");
   return readFile(sshConfigFile, "utf8").then(text => {
     const parsed = JSON.parse(text);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.keys(parsed).length === 0) {
       throw new RemoteAgentError("SETUP_INVALID_SSH_CONFIG", "The SSH config file contains no connections; fix the file or provide host/username fields instead of a config path");
     }
-    return Object.keys(CommandLineParser.parseArgs(["--config-file", sshConfigFile]).configs);
+    return Object.entries(CommandLineParser.parseArgs(["--config-file", sshConfigFile]).configs)
+      .map(([name, { description }]) => ({ name, ...(description ? { description } : {}) }));
   }).catch(error => {
     if (error instanceof RemoteAgentError) throw error;
     throw new RemoteAgentError("SETUP_INVALID_SSH_CONFIG", "Could not load the SSH config; check the file path and config format without sharing its credentials");
   });
 }
+
+/** Only the described entries, keyed by connection name; an undescribed library yields {}. */
+const descriptionsOf = (entries: ConnectionEntry[]): Record<string, string> => Object.fromEntries(
+  entries.flatMap((entry): [string, string][] => entry.description ? [[entry.name, entry.description]] : []));
+const connectionLabel = (entry: ConnectionEntry) => entry.description ? `${entry.name}（${entry.description}）` : entry.name;
 
 /** Machine-level default library path; kept outside the maintained
  * ~/.ssh-mcp-agent state directory so retention cycles never touch it.
@@ -282,13 +292,14 @@ async function readDefaultConfig(defaultsPath: string): Promise<string | undefin
 async function listConnectionsFromTool(input: SetupInput, defaultSshConfigFile?: string, defaultsPath?: string) {
   const sshConfigFile = input.sshConfigFile ?? (defaultsPath ? await readDefaultConfig(defaultsPath) : undefined) ?? defaultSshConfigFile;
   if (!sshConfigFile) return {
-    status: "needs_input", connections: [],
+    status: "needs_input", connections: [], descriptions: {},
     questions: [{ fields: ["sshConfigFile"], question: "请提供已登记服务器的 SSH MCP JSON 配置文件绝对路径；或用 setup 技能的 set-default-config 脚本持久化默认路径，此后不再重复提供。" }],
     instructions: "Ask only for the SSH MCP JSON configuration path, then call remote_setup action='list_connections' again with sshConfigFile. Do not search ~/.ssh or infer an OpenSSH config path: that is a different configuration format. No files were written and no SSH connection was made.",
   };
+  const entries = await connectionEntries(sshConfigFile);
   return {
-    status: "connections_listed", connections: await connectionNames(sshConfigFile),
-    instructions: "These names are complete connection choices from the SSH MCP JSON library; authentication stays in that file. Ask the user to choose a connectionName, then call remote_setup to configure the binding with that choice and the workspace directories. Reuse the same sshConfigFile when this call explicitly supplied one. Do not search ~/.ssh for host or authentication details. No files were written and no SSH connection was made.",
+    status: "connections_listed", connections: entries.map(entry => entry.name), descriptions: descriptionsOf(entries),
+    instructions: "These names are complete connection choices from the SSH MCP JSON library; authentication stays in that file. descriptions maps a connection name to the purpose text its library entry carries; names it omits have none. Ask the user to choose a connectionName (descriptions may help identify it), then call remote_setup to configure the binding with that choice and the workspace directories. Reuse the same sshConfigFile when this call explicitly supplied one. Do not search ~/.ssh for host or authentication details. No files were written and no SSH connection was made.",
   };
 }
 /** Single entry the MCP tool calls; dispatches on the optional action field. */
@@ -327,14 +338,17 @@ export async function configureFromTool(input: SetupInput, defaultSshConfigFile?
   }
   let connectionName = input.connectionName;
   let connections: string[] = [];
+  let descriptions: Record<string, string> = {};
   if (input.sshConfigFile) {
-    const names = await connectionNames(input.sshConfigFile);
+    const entries = await connectionEntries(input.sshConfigFile);
+    const names = entries.map(entry => entry.name);
     if (!connectionName && names.length === 1) connectionName = names[0];
     connections = names;
-    if (!connectionName) questions.push({ fields: ["connectionName"], question: `选择连接名：${names.slice(0, 20).join("、")}（选定即完成连接配置，主机与认证细节都在预存库内，无需另行查证）` });
+    descriptions = descriptionsOf(entries);
+    if (!connectionName) questions.push({ fields: ["connectionName"], question: `选择连接名：${entries.slice(0, 20).map(connectionLabel).join("、")}（选定即完成连接配置，主机与认证细节都在预存库内，无需另行查证）` });
     else if (!names.includes(connectionName)) throw new RemoteAgentError("SETUP_INVALID_CONNECTION", "The selected connection does not exist in the SSH config");
   }
-  if (questions.length) return { status: "needs_input", questions, connections,
+  if (questions.length) return { status: "needs_input", questions, connections, descriptions,
     instructions: "Ask the user for these missing values, reuse already confirmed information, then call remote_setup again with the complete fields. A connection name from the preset library is the complete connection choice — host and credentials stay inside it, so there is nothing to look up or verify. Remote directories and connection choices come only from the user — not from local SSH configs, not from guessing, and no address probing: setup never connects, so a probe proves nothing. Never ask for passwords or private-key contents in chat. Nothing was written and no SSH connection was made." };
   if (!isAbsolute(input.localRoot!) || (input.localStateDir && !isAbsolute(input.localStateDir))) throw new RemoteAgentError("SETUP_INVALID_PATH", "Local directories must be absolute");
   for (const value of [input.remoteRoot!, input.remoteStateDir!, input.pythonPath ?? "/usr/bin/python3"]) {
@@ -391,7 +405,7 @@ export async function runSetupServer(defaultSshConfigFile?: string): Promise<voi
   const server = new McpServer({ ...SERVER_CONFIG, name: "ssh-mcp-setup" }, {
     instructions: "Use remote_setup for binding configuration, not remote commands. Call without arguments to discover missing inputs; ask the user and reuse confirmed values. list_connections reads JSON connection names from sshConfigFile, the saved machine default, or --config-file; never search ~/.ssh or request passwords/private-key contents. inspect precedes update/remove; remove requires explicit user request. Use the generated workspace MCP for daily work; keep client hook trust enabled.",
   });
-  server.registerTool("remote_setup", { description: "Configure/manage one project SSH binding without SSH access. Missing fields return questions; ask the user, never guess credentials or paths. list_connections lists JSON-library names without workspace paths. inspect returns sanitized config and revision; update/remove require it. update accepts only policy, directoryScope, pythonPath, clients and sessionStart. remove needs explicit user request and no unacknowledged tasks/transfers; external SSH config and remote state stay intact. A new target needs a new bindingName.",
+  server.registerTool("remote_setup", { description: "Configure/manage one project SSH binding without SSH access. Missing fields return questions; ask the user, never guess credentials or paths. list_connections lists JSON-library names and their optional descriptions without workspace paths or credentials. inspect returns sanitized config and revision; update/remove require it. update accepts only policy, directoryScope, pythonPath, clients and sessionStart. remove needs explicit user request and no unacknowledged tasks/transfers; external SSH config and remote state stay intact. A new target needs a new bindingName.",
     inputSchema, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } }, async input => {
     try { return { content: [{ type: "text" as const, text: JSON.stringify(await setupFromTool(input, defaultSshConfigFile)) }] }; }
     catch (error) {

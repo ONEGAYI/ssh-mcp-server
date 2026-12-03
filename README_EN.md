@@ -377,6 +377,7 @@ Create a JSON configuration file (e.g., `ssh-config.json`):
 [
   {
     "name": "dev",
+    "description": "Internal build server",
     "host": "1.2.3.4",
     "port": 22,
     "username": "alice",
@@ -422,6 +423,7 @@ Create a JSON configuration file (e.g., `ssh-config.json`):
 ```json
 {
   "dev": {
+    "description": "Internal build server",
     "host": "1.2.3.4",
     "port": 22,
     "username": "alice",
@@ -448,6 +450,8 @@ Create a JSON configuration file (e.g., `ssh-config.json`):
   }
 }
 ```
+
+Each connection may carry an optional `description`: free text stating what the server is for, trimmed of surrounding whitespace. It takes no part in connecting; a value that is not a string is rejected as an invalid configuration.
 
 Then use the `--config-file` parameter:
 
@@ -552,7 +556,7 @@ The combined captured `stdout` and `stderr` for each command is limited to prote
 
 ### 🗂️ List All SSH Servers
 
-You can use the MCP tool `list-servers` to get all available SSH server configurations:
+You can use the MCP tool `list-servers` to get all available SSH server configurations. A configured `description` is shown in each server's summary line as `description=...` and in the raw JSON.
 
 Example call:
 
@@ -567,7 +571,7 @@ Example response:
 
 ```json
 [
-  { "name": "dev", "host": "1.2.3.4", "port": 22, "username": "alice" },
+  { "name": "dev", "host": "1.2.3.4", "port": 22, "username": "alice", "description": "Internal build server" },
   { "name": "prod", "host": "5.6.7.8", "port": 22, "username": "bob" }
 ]
 ```
