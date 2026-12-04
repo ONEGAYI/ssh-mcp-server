@@ -115,32 +115,22 @@ const hasWorkspaceHookScript = /(?:^|[\\/\s"'\u2018-\u201f(\[,])(?:recovery|sess
 const hasWorkspaceFlag = /(?:^|[\s"'\u2018-\u201f(\[,])--workspace(?=$|[=\s"'\u2018-\u201f)\].,;&|])/i;
 const mayInvokeWorkspace = (text: string) => hasWorkspaceHookScript.test(text) && hasWorkspaceFlag.test(text);
 
-const nodeValueFlags = new Set([
-  "-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
-  "--env-file", "--env-file-if-exists", "--diagnostic-dir", "--redirect-warnings", "--title",
-  "--cpu-prof-dir", "--cpu-prof-name", "--heap-prof-dir", "--heap-prof-name", "--inspect-publish-uid",
-]);
-
-/** Read-only probe for custom MCP entries (e.g. with leading Node flags like --enable-source-maps).
+/** Read-only probe for custom MCP entries (e.g. with leading Node flags or --require preloads).
  * undefined: not a workspace MCP; null: workspace MCP with uncertain target; string: proven single target.
  * Never used to claim write/delete ownership. */
 function workspaceMcpTarget(server: unknown, baseDir: string): string | null | undefined {
   if (!isPlainObject(server) || !Array.isArray(server.args)) return undefined;
   const args = server.args;
   if (!args.every(arg => typeof arg === "string")) return null;
-  let i = 0;
-  while (i < args.length) {
-    const arg = args[i];
-    if (arg === "--") { i++; break; }
-    if (nodeValueFlags.has(arg)) { i += 2; continue; }
-    if (arg.startsWith("-")) { i++; continue; }
-    break;
+  if (!args.some(arg => win32.basename(arg).toLowerCase() === "index.js")) return undefined;
+  const wsIndices: number[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--workspace" || args[i].startsWith("--workspace=")) wsIndices.push(i);
   }
-  if (i >= args.length || win32.basename(args[i]).toLowerCase() !== "index.js") return undefined;
-  const rest = args.slice(i + 1);
-  if (!rest.some(arg => arg === "--workspace" || arg.startsWith("--workspace="))) return undefined;
-  if (rest.length === 2 && rest[0] === "--workspace" && rest[1].length > 0) {
-    return isAbsolute(rest[1]) ? rest[1] : resolve(baseDir, rest[1]);
+  if (!wsIndices.length) return undefined;
+  const at = wsIndices[0];
+  if (wsIndices.length === 1 && args[at] === "--workspace" && at + 1 < args.length && args[at + 1].length > 0) {
+    return isAbsolute(args[at + 1]) ? args[at + 1] : resolve(baseDir, args[at + 1]);
   }
   return null;
 }

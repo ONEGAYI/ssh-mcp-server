@@ -473,33 +473,41 @@ it('AGY inventory distinguishes manifestless user files from unmarked workspace 
     const { profilePath, serverName } = await setup(['agy']);
     const dir = join(root, '.agents/plugins', serverName), mcpPath = join(dir, 'mcp_config.json');
     const custom = { command: process.execPath, args: ['--enable-source-maps', join(repo, 'build/index.js'), '--workspace', profilePath] };
-    const relativeCustom = { command: process.execPath, args: ['--enable-source-maps', join(repo, 'build/index.js'), '--workspace', '../../../.ssh-mcp-workspace.json'] };
-    const preloadedOther = { command: process.execPath, args: ['--require', join(repo, 'build/index.js'), 'other-server.js', '--workspace', join(root, 'unrelated.json')] };
+    const relativeCustom = { command: process.execPath, args: ['--report-directory', '.', join(repo, 'build/index.js'), '--workspace', '../../../.ssh-mcp-workspace.json'] };
     const mcp = await readJson(mcpPath);
     mcp.mcpServers.custom = custom;
     mcp.mcpServers.relativeCustom = relativeCustom;
-    mcp.mcpServers.preloadedOther = preloadedOther;
     await writeFile(mcpPath, JSON.stringify(mcp));
 
     assert.equal((await update(['zcode'])).status, 'updated');
-    assert.deepEqual((await readJson(mcpPath)).mcpServers, { custom, relativeCustom, preloadedOther });
+    assert.deepEqual((await readJson(mcpPath)).mcpServers, { custom, relativeCustom });
     const preview = await removeWorkspaceBinding(profilePath);
     assert.equal(preview.wouldRemove.lastBinding, false);
     assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, false);
   });
 
-  await t.test('preloaded --require index.js for an unrelated script is not treated as a workspace binding', async st => {
-    const { root, setup } = await project(st);
-    const { profilePath, serverName } = await setup(['agy'], { bindingName: 'a', workspaceId: 'same-id' });
-    const dir = join(root, '.agents/plugins', serverName), mcpPath = join(dir, 'mcp_config.json');
-    const mcp = await readJson(mcpPath);
-    mcp.mcpServers.otherTool = { command: process.execPath, args: ['--require', join(repo, 'build/index.js'), 'tool.js', '--workspace', join(root, 'other.json')] };
-    await writeFile(mcpPath, JSON.stringify(mcp));
+  for (const [label, argsFor] of [
+    ['--report-directory value flag before index.js', p => ['--report-directory', '.', join(repo, 'build/index.js'), '--workspace', p]],
+    ['--require preloading build/index.js', p => ['--require', join(repo, 'build/index.js'), 'tool.js', '--workspace', p]],
+  ]) {
+    await t.test('custom non-workspace MCP slot using ' + label + ' blocks same-ID conflict and keeps lastBinding false', async st => {
+      const { root, setup, update } = await project(st);
+      const { profilePath, serverName } = await setup(['agy'], { bindingName: 'a', workspaceId: 'same-id' });
+      const dir = join(root, '.agents/plugins', serverName), mcpPath = join(dir, 'mcp_config.json'), legacyDoc = join(root, 'AGENTS.md');
+      const otherProfile = join(root, '.ssh-mcp-workspace.other.json');
+      const mcp = await readJson(mcpPath);
+      mcp.mcpServers.custom = { command: process.execPath, args: argsFor(otherProfile) };
+      await writeFile(mcpPath, JSON.stringify(mcp));
+      await writeFile(legacyDoc, legacyV3);
 
-    const preview = await removeWorkspaceBinding(profilePath);
-    assert.equal(preview.wouldRemove.lastBinding, true);
-    assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, true);
-  });
+      await assert.rejects(setup(['zcode'], { bindingName: 'b', workspaceId: 'same-id' }), { code: 'SETUP_CONFLICT' });
+      await assert.rejects(update(['zcode'], 'a'), { code: 'SETUP_CONFLICT' });
+      const preview = await removeWorkspaceBinding(profilePath);
+      assert.equal(preview.wouldRemove.lastBinding, false);
+      assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, false);
+      assert.equal(await readFile(legacyDoc, 'utf8'), legacyV3);
+    });
+  }
 });
 
 it('ownership checks the actual script operand rather than later arguments', async t => {
