@@ -508,6 +508,22 @@ it('AGY inventory distinguishes manifestless user files from unmarked workspace 
       assert.equal(await readFile(legacyDoc, 'utf8'), legacyV3);
     });
   }
+
+  await t.test('unrelated MCP whose --workspace value happens to be named index.js is not mistaken for a workspace binding', async st => {
+    const { root, setup, update } = await project(st);
+    const { profilePath, serverName } = await setup(['agy'], { bindingName: 'a', workspaceId: 'same-id' });
+    const dir = join(root, '.agents/plugins', serverName), mcpPath = join(dir, 'mcp_config.json'), legacyDoc = join(root, 'AGENTS.md');
+    const mcp = await readJson(mcpPath);
+    mcp.mcpServers.unrelated = { command: process.execPath, args: ['other.js', '--workspace', 'index.js'] };
+    await writeFile(mcpPath, JSON.stringify(mcp));
+    await writeFile(legacyDoc, legacyV3);
+
+    assert.equal((await update(['zcode'], 'a')).status, 'updated');
+    const preview = await removeWorkspaceBinding(profilePath);
+    assert.equal(preview.wouldRemove.lastBinding, true);
+    assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, true);
+    await missing(legacyDoc);
+  });
 });
 
 it('ownership checks the actual script operand rather than later arguments', async t => {
