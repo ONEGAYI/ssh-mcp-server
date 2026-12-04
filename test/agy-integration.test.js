@@ -425,6 +425,47 @@ it('AGY inventory distinguishes manifestless user files from unmarked workspace 
     assert.equal(preview.wouldRemove.lastBinding, false);
     assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, false);
   });
+
+  for (const [label, commandFor] of [
+    ['PowerShell -enc shorthand', p => 'powershell.exe -NoProfile -enc ' + Buffer.from(`& 'node' 'recovery.js' '--workspace' '${p}'`, 'utf16le').toString('base64')],
+    ['PowerShell argument array before script', p => 'powershell.exe -NoProfile -EncodedCommand ' + Buffer.from(`$a=@('--workspace','${p}'); & 'node' 'recovery.js' @a`, 'utf16le').toString('base64')],
+  ]) {
+    await t.test('unmarked ' + label + ' blocks same-ID conflict and keeps lastBinding conservative', async st => {
+      const { root, setup, update } = await project(st);
+      const { profilePath, serverName } = await setup(['agy'], { bindingName: 'a', workspaceId: 'same-id' });
+      const dir = join(root, '.agents/plugins', serverName), hooksPath = join(dir, 'hooks.json'), legacyDoc = join(root, 'AGENTS.md');
+      const otherProfile = join(root, '.ssh-mcp-workspace.other.json');
+      const hooks = JSON.stringify({ [serverName]: { PreInvocation: [{ type: 'command', command: commandFor(otherProfile) }] } });
+      await fs.unlink(join(dir, 'mcp_config.json'));
+      await writeFile(hooksPath, hooks);
+      await writeFile(legacyDoc, legacyV3);
+
+      await assert.rejects(setup(['zcode'], { bindingName: 'b', workspaceId: 'same-id' }), { code: 'SETUP_CONFLICT' });
+      await assert.rejects(update(['zcode'], 'a'), { code: 'SETUP_CONFLICT' });
+      const preview = await removeWorkspaceBinding(profilePath);
+      assert.equal(preview.wouldRemove.lastBinding, false);
+      assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, false);
+      assert.equal(await readFile(legacyDoc, 'utf8'), legacyV3);
+    });
+  }
+
+  await t.test('custom non-workspace MCP slot with leading Node flags still blocks same-ID conflict and keeps lastBinding false', async st => {
+    const { root, setup, update } = await project(st);
+    const { profilePath, serverName } = await setup(['agy'], { bindingName: 'a', workspaceId: 'same-id' });
+    const dir = join(root, '.agents/plugins', serverName), mcpPath = join(dir, 'mcp_config.json'), legacyDoc = join(root, 'AGENTS.md');
+    const otherProfile = join(root, '.ssh-mcp-workspace.other.json');
+    const mcp = await readJson(mcpPath);
+    mcp.mcpServers.custom = { command: process.execPath, args: ['--enable-source-maps', join(repo, 'build/index.js'), '--workspace', otherProfile] };
+    await writeFile(mcpPath, JSON.stringify(mcp));
+    await writeFile(legacyDoc, legacyV3);
+
+    await assert.rejects(setup(['zcode'], { bindingName: 'b', workspaceId: 'same-id' }), { code: 'SETUP_CONFLICT' });
+    await assert.rejects(update(['zcode'], 'a'), { code: 'SETUP_CONFLICT' });
+    const preview = await removeWorkspaceBinding(profilePath);
+    assert.equal(preview.wouldRemove.lastBinding, false);
+    assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, false);
+    assert.equal(await readFile(legacyDoc, 'utf8'), legacyV3);
+  });
 });
 
 it('ownership checks the actual script operand rather than later arguments', async t => {
@@ -1234,7 +1275,13 @@ it('offline package installs a self-contained AGY global plugin that validates a
     const rejected = spawnSync(process.execPath, [script, '--target', symlinkTarget], { encoding: 'utf8', timeout: 10000 });
     assert.notEqual(rejected.status, 0);
 
-    // Handshake with installed setup MCP after expanding ${PLUGIN_ROOT}.
+    // Offline install bundles its own runtime so deleting the extracted offline source leaves the plugin runnable.
+    const bundledNode = join(target, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node');
+    assert.equal(mcpConfig.mcpServers.setup.command, bundledNode);
+    await rm(packed, { recursive: true, force: true });
+    await missing(packed);
+
+    // Handshake with installed setup MCP after expanding ${PLUGIN_ROOT} and removing the offline source.
     const serverSpec = mcpConfig.mcpServers.setup;
     const args = serverSpec.args.map(arg => arg.replace('${PLUGIN_ROOT}', target));
     const client = new Client({ name: 'agy-plugin-handshake', version: '1' });

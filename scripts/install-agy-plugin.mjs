@@ -82,13 +82,16 @@ async function removeWithRetry(path) {
 
 // Files outside this list belong to the user, including other files in the setup skill.
 // Publish metadata last, after its executable and skill files are in place.
-const managed = [
-  ["build", true], ["node_modules", true],
-  ["assets/logo.svg", false],
-  ["rules/AGENTS.md", false], ["skills/ssh-mcp-setup/SKILL.md", false],
-  ["skills/ssh-mcp-setup/scripts/set-default-config.mjs", false],
-  ["package.json", false], ["package-lock.json", false], ["mcp_config.json", false], ["plugin.json", false],
-];
+function managedEntries(bundleRuntime) {
+  return [
+    ...(bundleRuntime ? [["runtime", true]] : []),
+    ["build", true], ["node_modules", true],
+    ["assets/logo.svg", false],
+    ["rules/AGENTS.md", false], ["skills/ssh-mcp-setup/SKILL.md", false],
+    ["skills/ssh-mcp-setup/scripts/set-default-config.mjs", false],
+    ["package.json", false], ["package-lock.json", false], ["mcp_config.json", false], ["plugin.json", false],
+  ];
+}
 
 async function checkEntry(path, directory) {
   try {
@@ -132,7 +135,7 @@ async function checkRuntimeTree(dir) {
   }
 }
 
-async function validateTarget(source, target, stage) {
+async function validateTarget(source, target, managed, stage) {
   await checkAncestors(target);
   const destination = await realDestination(target);
   if (contains(source, destination) || contains(destination, source)) {
@@ -156,7 +159,7 @@ async function validateTarget(source, target, stage) {
 
 /** Each managed entry is renamed on the target volume. Keep all previous entries until
  * the last publish succeeds, so a late failure restores the previous build/dependency pair. */
-async function publishStaged(target, stage) {
+async function publishStaged(target, stage, managed) {
   const moved = [], madeDirs = [];
   try {
     for (const [rel, directory] of managed) {
@@ -205,7 +208,18 @@ async function main() {
   }
   const repoRoot = await realpath(fileURLToPath(new URL("../", import.meta.url)));
   const targetDir = resolve(values.target ?? join(homedir(), ".gemini", "config", "plugins", "ssh-mcp-server"));
-  await validateTarget(repoRoot, targetDir);
+  const runtimeDir = join(repoRoot, "runtime");
+  let bundleRuntime = false;
+  let bundledRuntimeNode;
+  if (values.node === undefined) {
+    const realExecPath = await realpath(process.execPath);
+    if (contains(runtimeDir, realExecPath) && await checkEntry(runtimeDir, true)) {
+      bundleRuntime = true;
+      bundledRuntimeNode = join(targetDir, relative(repoRoot, realExecPath));
+    }
+  }
+  const managed = managedEntries(bundleRuntime);
+  await validateTarget(repoRoot, targetDir, managed);
   const buildEntry = join(repoRoot, "build", "index.js");
   try { await access(buildEntry); }
   catch { throw new Error("Missing build/index.js; run `npm run build` before installing the AGY plugin."); }
@@ -222,7 +236,7 @@ async function main() {
   const nodeModulesSrc = join(repoRoot, "node_modules");
   await access(nodeModulesSrc);
 
-  const resolvedNode = values.node !== undefined ? values.node : process.execPath;
+  const resolvedNode = values.node !== undefined ? values.node : (bundledRuntimeNode ?? process.execPath);
   if (!resolvedNode.trim()) throw new Error("--node must not be empty");
   let resolvedConfigFile;
   if (values["config-file"] !== undefined) {
@@ -305,6 +319,7 @@ async function main() {
     await copyFile(setupDefaultsScriptSrc, join(staging, "skills", "ssh-mcp-setup", "scripts", "set-default-config.mjs"));
     await copyFile(packageJsonPath, join(staging, "package.json"));
     await copyFile(packageLockPath, join(staging, "package-lock.json"));
+    if (bundleRuntime) await cp(runtimeDir, join(staging, "runtime"), { recursive: true, dereference: true });
     await cp(join(repoRoot, "build"), join(staging, "build"), { recursive: true, dereference: true });
     await cp(nodeModulesSrc, join(staging, "node_modules"), {
       recursive: true,
@@ -321,8 +336,8 @@ async function main() {
       },
     });
 
-    await validateTarget(repoRoot, targetDir, stage);
-    await publishStaged(targetDir, stage);
+    await validateTarget(repoRoot, targetDir, managed, stage);
+    await publishStaged(targetDir, stage, managed);
   } catch (error) {
     keepStage = error.keepStage === true;
     throw error;

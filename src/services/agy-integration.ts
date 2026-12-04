@@ -108,6 +108,25 @@ function literalCommandArgv(text: string, powershell = false): string[] | undefi
   return end === source.length && argv.length ? argv : undefined;
 }
 
+const psEncodedFlag = /^[-/](?:ec|e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/i;
+const psEncodedFlagMatch = /(?:^|\s)[-/](?:ec|e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?[ \t]+["']?([a-z0-9+/]+={0,2})(?=$|[\s"';&|])/gi;
+const hasWorkspaceHookScript = /(?:^|[\\/\s"'(\[,])(?:recovery|session-start)\.js(?=$|[\s"')\].,;&|])/i;
+const hasWorkspaceFlag = /(?:^|[\s"'(\[,])--workspace(?=$|[=\s"')\].,;&|])/i;
+const mayInvokeWorkspace = (text: string) => hasWorkspaceHookScript.test(text) && hasWorkspaceFlag.test(text);
+
+/** Read-only probe for custom MCP entries (e.g. with leading Node flags like --enable-source-maps).
+ * Never used to claim write/delete ownership. */
+function mayInvokeWorkspaceMcp(server: unknown): boolean {
+  if (!isPlainObject(server) || !Array.isArray(server.args)) return false;
+  let hasIndex = false, hasWorkspace = false;
+  for (const arg of server.args) {
+    if (typeof arg !== "string") continue;
+    if (win32.basename(arg).toLowerCase() === "index.js") hasIndex = true;
+    if (arg === "--workspace" || arg.startsWith("--workspace=")) hasWorkspace = true;
+  }
+  return hasIndex && hasWorkspace;
+}
+
 /** undefined: no registration; null: a hook may invoke a workspace, but its target is uncertain. */
 function workspaceHookTarget(entry: unknown): string | null | undefined {
   const targetFromArgs = (args: string[]) => {
@@ -127,7 +146,7 @@ function workspaceHookTarget(entry: unknown): string | null | undefined {
   let source = command;
   let argv = literalCommandArgv(source);
   if (argv && /^(?:powershell|pwsh)(?:\.exe)?$/i.test(win32.basename(argv[0])) &&
-      argv.at(-2)?.toLowerCase() === "-encodedcommand" && /^[a-z0-9+/]+={0,2}$/i.test(argv.at(-1)!)) {
+      argv.length >= 3 && psEncodedFlag.test(argv.at(-2)!) && /^[a-z0-9+/]+={0,2}$/i.test(argv.at(-1)!)) {
     source = Buffer.from(argv.at(-1)!, "base64").toString("utf16le");
     argv = literalCommandArgv(source, true);
   }
@@ -136,13 +155,12 @@ function workspaceHookTarget(entry: unknown): string | null | undefined {
     if (argv[1] && !argv[1].startsWith("-")) return undefined; // A different script is the operand.
   }
 
-  // Inline shell expressions (or a wrapper around PowerShell) can name the hook
-  // and flag without proving a single profile. Count them as possible bindings.
-  const mayInvokeWorkspace = /(?:^|[\\/\s"'])(?:recovery|session-start)\.js(?=[\s"'])[\s\S]*?[\s"']--workspace(?=$|[=\s"';&|])/i;
-  if (mayInvokeWorkspace.test(source)) return null;
+  // Inline shell expressions, PowerShell arrays, or -enc wrappers can name the
+  // hook and flag in any order without proving a single profile.
+  if (mayInvokeWorkspace(source)) return null;
   if (source === command && /(?:^|[\\/\s"'])(?:powershell|pwsh)(?:\.exe)?(?=[\s"'])/i.test(command)) {
-    for (const [, encoded] of command.matchAll(/\s-encodedcommand[ \t]+["']?([a-z0-9+/]+={0,2})(?=$|[\s"';&|])/gi)) {
-      if (mayInvokeWorkspace.test(Buffer.from(encoded, "base64").toString("utf16le"))) return null;
+    for (const [, encoded] of command.matchAll(psEncodedFlagMatch)) {
+      if (mayInvokeWorkspace(Buffer.from(encoded, "base64").toString("utf16le"))) return null;
     }
   }
 }
@@ -178,7 +196,7 @@ export async function inspectAgyPluginRegistrations(localRoot: string, options: 
       let found = manifest.status === "rejected" || mcp.status === "rejected" || hooks.status === "rejected";
       if (mcp.status === "fulfilled") {
         for (const [slot, server] of Object.entries(mcp.value)) {
-          if ((slot === "workspace" || workspaceProfileArg(server?.args, ["index.js"]) !== undefined) &&
+          if ((slot === "workspace" || workspaceProfileArg(server?.args, ["index.js"]) !== undefined || mayInvokeWorkspaceMcp(server)) &&
               (!sameId || !await ownsProfile(server, sameId.profilePath, "mcp"))) found = true;
         }
       }
