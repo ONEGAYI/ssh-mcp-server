@@ -12,8 +12,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { clientSchema, clientsSchema, identityStateDirectory, loadWorkspaceConfig } from '../build/config/workspace.js';
 import { SERVER_CONFIG } from '../build/config/server.js';
-import { agyCommandHook, agyHookArgv, commandHook, hookArgv } from '../build/services/client-hooks.js';
-import { ownsProfile } from '../build/services/codex-integration.js';
+import { agyCommandHook, agyHookArgv, commandHook, hookArgv, ownsProfile } from '../build/services/client-hooks.js';
 import { removeWorkspaceBinding } from '../build/services/workspace-setup.js';
 import { sessionStartContext } from '../build/services/session-context.js';
 import { setupFromTool } from '../build/core/setup-server.js';
@@ -25,8 +24,8 @@ const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
 const missing = path => assert.rejects(lstat(path), { code: 'ENOENT' });
 const nodeRun = (args, options) => spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 15000, ...options });
 
-async function project(t) {
-  const root = await mkdtemp(join(tmpdir(), 'agy-r1-'));
+async function project(t, prefix = 'agy-r1-') {
+  const root = await mkdtemp(join(tmpdir(), prefix));
   t.after(() => rm(root, { recursive: true, force: true }));
   const ssh = join(root, 'ssh.json');
   await writeFile(ssh, JSON.stringify({ vm: { host: '127.0.0.1', port: 1, username: 'test', password: 'fixture' } }));
@@ -103,6 +102,34 @@ it('Windows PowerShell 5.1 passes smart apostrophes and Chinese paths through AG
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(JSON.parse(result.stdout), paths);
   }
+});
+
+it('updates and removes legacy Codex hooks with smart apostrophes without duplicating them', async t => {
+  const { root, setup, update } = await project(t, "agy-O’Brien-O'Brien-");
+  const { profilePath } = await setup(['codex']);
+  const hooksPath = join(root, '.codex/hooks.json');
+  const generated = await readJson(hooksPath);
+  const legacy = structuredClone(generated);
+  for (const event of ['UserPromptSubmit', 'SessionStart']) {
+    const hook = legacy.hooks[event][0].hooks[0];
+    const argv = hookArgv(hook);
+    // The old generator escaped ASCII apostrophes but not PowerShell's smart quotes.
+    const script = '& ' + argv.map(arg => "'" + arg.replace(/'/g, "''") + "'").join(' ');
+    const prefix = 'powershell.exe -NoProfile -NonInteractive -EncodedCommand ';
+    hook.commandWindows = prefix + Buffer.from(script, 'utf16le').toString('base64');
+    assert.notEqual(hook.commandWindows, generated.hooks[event][0].hooks[0].commandWindows);
+    assert.equal(hookArgv({ ...hook, commandWindows: prefix + Buffer.from(script + ' ', 'utf16le').toString('base64') }), undefined);
+  }
+  await writeFile(hooksPath, JSON.stringify(legacy));
+  await update(['codex', 'zcode']);
+  assert.deepEqual(await readJson(hooksPath), generated);
+
+  // Remove must also work for a binding whose hooks were never upgraded.
+  await writeFile(hooksPath, JSON.stringify(legacy));
+  const preview = await removeWorkspaceBinding(profilePath);
+  const removed = await removeWorkspaceBinding(profilePath, preview.revision);
+  assert.deepEqual(removed.unhooked.codex, { mcpServerEntry: true, recoveryHooks: 1, sessionStartHooks: 1 });
+  assert.deepEqual((await readJson(hooksPath)).hooks, { UserPromptSubmit: [], SessionStart: [] });
 });
 
 it('Lab_1 uses a distinct kebab-case name for its plugin directory, manifest, hooks and recovery MCP', async t => {
@@ -206,6 +233,46 @@ it('different single-host bindings share one lastBinding decision and reject the
   }
 });
 
+it('same ID collisions reject surviving registrations in a host being switched off', async t => {
+  for (const host of ['agy', 'codex']) await t.test(host, async st => {
+    const { root, setup, update } = await project(st);
+    const { serverName, profilePath } = await setup([host]);
+    const before = await readFile(profilePath, 'utf8');
+    const foreign = { command: process.execPath, args: ['index.js', '--workspace', join(root, 'other.json')] };
+    const slot = host === 'agy' ? join(root, '.agents/plugins', serverName, 'mcp_config.json') : join(root, '.codex/config.toml');
+    const text = host === 'agy' ? JSON.stringify({ mcpServers: { workspace: foreign } })
+      : `[mcp_servers.${serverName}]\ncommand = ${JSON.stringify(foreign.command)}\nargs = ${JSON.stringify(foreign.args)}\n`;
+    await writeFile(slot, text);
+
+    await assert.rejects(update(['zcode']), { code: 'SETUP_CONFLICT' });
+    assert.equal(await readFile(profilePath, 'utf8'), before);
+    assert.equal(await readFile(slot, 'utf8'), text);
+    await missing(join(root, '.zcode/config.json'));
+  });
+});
+
+it('same ID collisions include AGY plugins whose only registration is a foreign recovery hook', async t => {
+  const { root, setup, update } = await project(t);
+  const { serverName, profilePath } = await setup(['agy'], { bindingName: 'a', workspaceId: 'same-id' });
+  const dir = join(root, '.agents/plugins', serverName), mcp = join(dir, 'mcp_config.json'), hooks = join(dir, 'hooks.json');
+  const foreign = agyCommandHook([process.execPath, 'recovery.js', `--workspace=${join(root, 'other.json')}`, '--client=agy']);
+  const text = JSON.stringify({ [serverName]: { PreInvocation: [foreign] } });
+  await fs.unlink(mcp);
+  await writeFile(hooks, text);
+  const before = await readFile(profilePath, 'utf8');
+
+  const configure = () => setup(['codex'], { bindingName: 'b', workspaceId: 'same-id' });
+  await assert.rejects(configure(), { code: 'SETUP_CONFLICT' }); // AGY was not selected.
+  await assert.rejects(update(['zcode'], 'a'), { code: 'SETUP_CONFLICT' }); // Switching away from AGY.
+  await writeFile(mcp, '{broken'); // Independently readable registrations still count.
+  await assert.rejects(configure(), { code: 'SETUP_CONFLICT' });
+  assert.equal(await readFile(hooks, 'utf8'), text);
+  assert.equal(await readFile(profilePath, 'utf8'), before);
+  await missing(join(root, '.ssh-mcp-workspace.b.json'));
+  await missing(join(root, '.codex/config.toml'));
+  await missing(join(root, '.zcode/config.json'));
+});
+
 it('lastBinding checks live registrations before reclaim even if another binding appeared during removal', async t => {
   const { root, setup } = await project(t);
   const { profilePath } = await setup(['zcode']);
@@ -238,6 +305,36 @@ it('lastBinding stays conservative for a sibling AGY plugin with only recovery h
   assert.equal((await removeWorkspaceBinding(b.profilePath)).wouldRemove.lastBinding, true, 'valid user-only plugin is not an SSH registration');
 });
 
+it('removal preview and execution both count same-plugin workspace registrations for another profile', async t => {
+  for (const kind of ['recovery hook', 'custom MCP']) await t.test(kind, async st => {
+    const { root, setup } = await project(st);
+    const { profilePath, serverName } = await setup(['agy']);
+    const dir = join(root, '.agents/plugins', serverName);
+    const otherProfile = join(root, 'other.json');
+    const legacyDoc = join(root, 'AGENTS.md');
+    await writeFile(legacyDoc, legacyV3);
+
+    const hook = agyCommandHook([process.execPath, 'recovery.js', '--workspace', otherProfile, '--client', 'agy']);
+    const mcp = { command: process.execPath, args: ['index.js', '--workspace', otherProfile] };
+    const isHook = kind === 'recovery hook';
+    const path = join(dir, isHook ? 'hooks.json' : 'mcp_config.json');
+    const config = await readJson(path);
+    if (isHook) config[serverName].PreInvocation.push(hook);
+    else config.mcpServers.custom = mcp;
+    const before = JSON.stringify(config);
+    await writeFile(path, before);
+
+    const preview = await removeWorkspaceBinding(profilePath);
+    assert.equal(await readFile(path, 'utf8'), before);
+    const removed = await removeWorkspaceBinding(profilePath, preview.revision);
+    assert.deepEqual([preview.wouldRemove.lastBinding, removed.lastBinding], [false, false]);
+    assert.deepEqual(removed.unhooked.agy, { mcpServerEntry: true, recoveryHooks: 1, sessionStartHooks: 1 });
+    assert.deepEqual(await readJson(path), isHook
+      ? { [serverName]: { PreInvocation: [hook] } } : { mcpServers: { custom: mcp } });
+    assert.equal(await readFile(legacyDoc, 'utf8'), legacyV3);
+  });
+});
+
 it('ownership checks the actual script operand rather than later arguments', async t => {
   const { root } = await project(t), profile = join(root, 'workspace.json');
   const flag = ['--workspace', profile];
@@ -248,6 +345,24 @@ it('ownership checks the actual script operand rather than later arguments', asy
   assert.equal(await ownsProfile({ args: ['recovery.js', ...flag] }, profile), true, 'legacy script-first process hook');
   assert.equal(await ownsProfile({ args: ['recovery.js', ...flag] }, profile, 'mcp'), false);
   assert.equal(await ownsProfile(commandHook(['node', 'session-start.js', ...flag]), profile), true);
+});
+
+it('ambiguous workspace argv never belongs to either profile, regardless of flag spelling', async t => {
+  const { root } = await project(t);
+  const a = join(root, 'a.json'), b = join(root, 'b.json');
+  for (const flags of [
+    ['--workspace', a, '--workspace', b],
+    ['--workspace', a, `--workspace=${b}`],
+    [`--workspace=${a}`, '--workspace', b],
+    [`--workspace=${a}`, `--workspace=${b}`],
+    ['--workspace', a, '--workspace', a],
+  ]) {
+    for (const profile of [a, b]) {
+      assert.equal(await ownsProfile({ args: ['index.js', ...flags] }, profile, 'mcp'), false, JSON.stringify(flags));
+      assert.equal(await ownsProfile(commandHook(['node', 'recovery.js', ...flags]), profile, 'hook'), false);
+    }
+  }
+  assert.equal(await ownsProfile(commandHook(['node', 'recovery.js', `--workspace=${a}`]), a, 'hook'), true);
 });
 
 it('AGY follow-up skips a missing profile; both hook CLIs retain --client=agy format on argument errors', async t => {
@@ -586,6 +701,37 @@ it('saving a host switch rechecks parent links for both writes and deletes, and 
     assert.equal(await readFile(zcode, 'utf8'), before);
     assert.deepEqual((await setupFromTool({ action: 'inspect', localRoot: root })).config.clients,
       enabling ? ['zcode'] : ['zcode', 'agy']);
+  });
+});
+
+it('temporary unlink failure after a link or rename rolls back the published AGY files', async t => {
+  for (const operation of ['link', 'rename']) await t.test(operation, async st => {
+    const { root, setup, update } = await project(st);
+    const create = operation === 'link';
+    const { serverName, profilePath } = await setup(create ? ['zcode'] : ['zcode', 'agy']);
+    const dir = join(root, '.agents/plugins', serverName), hooks = join(dir, 'hooks.json');
+    if (!create) {
+      const edited = await readJson(hooks);
+      edited[serverName].PreInvocation[0].timeout = 99;
+      await writeFile(hooks, JSON.stringify(edited));
+    }
+    const paths = [profilePath, join(root, '.zcode/config.json'), join(dir, 'plugin.json'), join(dir, 'mcp_config.json'), hooks];
+    const snapshot = () => Promise.all(paths.map(path => readFile(path, 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return undefined;
+    })));
+    const before = await snapshot();
+    let denied = false;
+    await withFsMock('unlink', real => async path => {
+      if (!denied && path.startsWith(hooks + '.') && path.endsWith('.tmp')) {
+        assert.equal((await readJson(hooks))[serverName].PreInvocation[0].timeout, 15, 'new hooks are visible before cleanup fails');
+        denied = true;
+        throw Object.assign(new Error('fixture denied temporary cleanup'), { code: 'EPERM' });
+      }
+      return real(path);
+    }, () => assert.rejects(update(['agy']), { code: 'EPERM' }));
+    assert.equal(denied, true);
+    assert.deepEqual(await snapshot(), before);
   });
 });
 

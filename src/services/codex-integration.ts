@@ -1,13 +1,13 @@
-import { lstat, readFile, realpath } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { lstat, readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 import { parse, stringify } from "smol-toml";
 import { serverNameForWorkspaceId } from "../config/workspace.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
-import { commandHook, hookArgv } from "./client-hooks.js";
+import { commandHook, ownsProfile, type IntegrationWrite } from "./client-hooks.js";
 
-export interface IntegrationWrite { path: string; original?: string; content: string | undefined }
+export { ownsProfile, ownsProfileArgv, type IntegrationWrite } from "./client-hooks.js";
 
 async function readConfig(path: string) {
   try {
@@ -17,34 +17,6 @@ async function readConfig(path: string) {
     if ((await lstat(path)).isSymbolicLink()) throw new RemoteAgentError("SETUP_INVALID_PATH", "Codex config files must not be symlinks");
     return await readFile(path, "utf8");
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
-}
-
-/** Script-first arguments (the Node executable, when present in a hook, is removed by the caller). */
-export async function ownsProfileArgv(argv: string[] | undefined, profilePath: string,
-  executors: readonly string[] = ["index.js", "recovery.js", "session-start.js"]) {
-  if (!Array.isArray(argv) || !argv.every(value => typeof value === "string") || !argv.length ||
-      !executors.includes(basename(argv[0]))) return false;
-  const at = argv.indexOf("--workspace");
-  if (at < 1 || typeof argv[at + 1] !== "string") return false;
-  const canonical = async (path: string) => {
-    try { return await realpath(resolve(path)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return resolve(path); throw error; }
-  };
-  const [left, right] = await Promise.all([canonical(argv[at + 1]), canonical(profilePath)]);
-  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
-}
-
-export async function ownsProfile(entry: any, profilePath: string, kind?: "mcp" | "hook") {
-  if (kind === "mcp") return ownsProfileArgv(entry?.args, profilePath, ["index.js"]);
-  // Standalone callers may have only the historic script-first args, without a type.
-  // Host planners know the slot and always pass "mcp" or "hook" for a stricter check.
-  if (kind === undefined && entry?.type === undefined && Array.isArray(entry?.args)) {
-    return ownsProfileArgv(entry.args, profilePath);
-  }
-  const args = entry?.type === "command"
-    ? (!Array.isArray(entry.args) ? hookArgv(entry)?.slice(1) : undefined)
-    : entry?.args; // ZCode process hook: args[0] is already the script.
-  return ownsProfileArgv(args, profilePath, ["recovery.js", "session-start.js"]);
 }
 
 /** MCP-only inventory: callers inspecting an unselected host never need its hooks.json. */
@@ -107,7 +79,8 @@ export async function planCodexIntegration(profile: { localRoot: string; workspa
   const endLength = endMatch?.[0].length ?? end.length;
   const previous = (parsed.mcp_servers as Record<string, unknown> | undefined)?.[serverName];
   const ownServer = previous !== undefined && await ownsProfile(previous, profile.profilePath, "mcp");
-  if (install && previous !== undefined && !ownServer) {
+  const foreignMcpSlot = previous !== undefined && !ownServer;
+  if (install && foreignMcpSlot) {
     throw new RemoteAgentError("SETUP_CONFLICT", `A different Codex MCP server already uses ${serverName}`);
   }
   let base = source;
@@ -135,6 +108,6 @@ export async function planCodexIntegration(profile: { localRoot: string; workspa
   if (install || recoveryHooks || sessionStartHooks) {
     if (nextHooks !== originalHooks) writes.push({ path: hooksPath, original: originalHooks, content: nextHooks });
   }
-  return { writes, configPath, hooksPath, mcpServerEntry: ownServer, recoveryHooks, sessionStartHooks,
+  return { writes, configPath, hooksPath, mcpServerEntry: ownServer, foreignMcpSlot, recoveryHooks, sessionStartHooks,
     lastBinding: !Object.keys((parse(next, { integersAsBigInt: "asNeeded" }) as any).mcp_servers ?? {}).some(name => name.startsWith("ssh-workspace-")) };
 }

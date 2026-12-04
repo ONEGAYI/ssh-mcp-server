@@ -7,8 +7,9 @@ import { TaskService } from "./task-service.js";
 import { TransferService } from "./transfer-service.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 import { WorkspaceClient } from "../config/workspace.js";
-import { IntegrationWrite, ownsProfile, planCodexIntegration, readCodexConfig } from "./codex-integration.js";
-import { hasAgyWorkspaceBinding, planAgyIntegration, readAgyWorkspaceSlot } from "./agy-integration.js";
+import { ownsProfile, type IntegrationWrite } from "./client-hooks.js";
+import { planCodexIntegration, readCodexConfig } from "./codex-integration.js";
+import { hasAgyWorkspaceBinding, hasForeignAgyRegistration, planAgyIntegration } from "./agy-integration.js";
 
 async function readOptional(path: string): Promise<string | undefined> {
   try { return await readFile(path, "utf8"); }
@@ -40,7 +41,8 @@ async function checkIntegrationPath(localRoot: string, path: string, directory =
   }
 }
 
-export async function writeAtomic(path: string, content: string, expected?: string, localRoot = dirname(path)): Promise<void> {
+export async function writeAtomic(path: string, content: string, expected?: string, localRoot = dirname(path),
+  onCommitted?: () => void): Promise<void> {
   await checkIntegrationPath(localRoot, path);
   const before = await readOptional(path);
   if (before !== expected) throw new RemoteAgentError("SETUP_CONFLICT", "Configuration changed; inspect it and retry setup");
@@ -58,6 +60,8 @@ export async function writeAtomic(path: string, content: string, expected?: stri
         throw error;
       }
     } else await rename(temporary, path);
+    // The destination has changed even if temporary-file cleanup fails below.
+    onCommitted?.();
   } finally {
     await checkIntegrationPath(localRoot, temporary);
     await unlink(temporary).catch(error => { if (error.code !== "ENOENT") throw error; });
@@ -102,8 +106,7 @@ async function applyIntegrationWrites(localRoot: string, writes: IntegrationWrit
       } else {
         await checkIntegrationPath(localRoot, write.path);
         await mkdir(dirname(write.path), { recursive: true });
-        await writeAtomic(write.path, write.content, write.original, localRoot);
-        if (write.content !== write.original) saved.push(write);
+        await writeAtomic(write.path, write.content, write.original, localRoot, () => { saved.push(write); });
       }
     }
   } catch (error) {
@@ -202,18 +205,18 @@ export async function setupWorkspaceIntegration(profile: IntegrationProfile, app
   const agy = clients.includes("agy") || profile.previousClients?.includes("agy")
     ? await planAgyIntegration(profile, clients.includes("agy")) : undefined;
   const serverName = serverNameForWorkspaceId(profile.workspaceId);
-  // Don't require repair of an unrelated host config. Do reject any readable
-  // same-name registration for another profile before writing to the selected hosts.
-  const otherSlots = await Promise.all([
+  // A host being disabled can keep a foreign registration. Use its planner's
+  // snapshot, and check hosts outside the plan read-only.
+  const [zcodeSlot, codexSlot, foreignAgy] = await Promise.all([
     manageZcode ? undefined : readZcodeConfig(configPath).then(({ config }) => config.mcp?.servers?.[serverName]).catch(() => undefined),
     codex ? undefined : readCodexConfig(join(profile.localRoot, ".codex", "config.toml"))
       .then(({ parsed }) => (parsed.mcp_servers as Record<string, unknown> | undefined)?.[serverName]).catch(() => undefined),
-    agy ? undefined : readAgyWorkspaceSlot(profile.localRoot, profile.workspaceId).catch(() => undefined),
+    agy?.foreignRegistration ?? hasForeignAgyRegistration(profile),
   ]);
-  for (const slot of otherSlots) {
-    if (slot !== undefined && !await ownsProfile(slot, profile.profilePath, "mcp")) {
-      throw new RemoteAgentError("SETUP_CONFLICT", "Another host already uses this workspaceId for a different profile: " + serverName);
-    }
+  if (codex?.foreignMcpSlot || foreignAgy ||
+      (zcodeSlot !== undefined && !await ownsProfile(zcodeSlot, profile.profilePath, "mcp")) ||
+      (codexSlot !== undefined && !await ownsProfile(codexSlot, profile.profilePath, "mcp"))) {
+    throw new RemoteAgentError("SETUP_CONFLICT", "Another host already uses this workspaceId for a different profile: " + serverName);
   }
   const events = config.hooks?.events ?? {};
   for (const event of ["UserPromptSubmit", "SessionStart"]) {

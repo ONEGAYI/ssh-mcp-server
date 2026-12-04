@@ -1,5 +1,9 @@
+import { realpath } from "node:fs/promises";
+import { basename, resolve } from "node:path";
 import { quoteShell } from "./remote-agent-client.js";
 import { clientSchema, type WorkspaceClient } from "../config/workspace.js";
+
+export interface IntegrationWrite { path: string; original?: string; content: string | undefined }
 
 const POWERSHELL_ENCODED_PREFIX = "powershell.exe -NoProfile -NonInteractive -EncodedCommand ";
 
@@ -7,9 +11,9 @@ function hookMarker(argv: string[]): string {
   return "# ssh-mcp-hook " + Buffer.from(JSON.stringify(argv)).toString("base64");
 }
 
-function powershellInvocation(argv: string[]): string {
+function powershellInvocation(argv: string[], quotePattern = /['\u2018-\u201b]/g): string {
   // Windows PowerShell 5.1 treats smart single quotes as delimiters too.
-  return "& " + argv.map(value => "'" + value.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&") + "'").join(" ");
+  return "& " + argv.map(value => "'" + value.replace(quotePattern, "$&$&") + "'").join(" ");
 }
 
 /** Choose the error envelope even if strict CLI parsing subsequently fails. */
@@ -52,7 +56,57 @@ export function hookArgv(entry: any): string[] | undefined {
   const argv = parseMarkerArgv(entry.command);
   if (!argv) return undefined;
   const expected = commandHook(argv);
-  return entry.command === expected.command && entry.commandWindows === expected.commandWindows ? argv : undefined;
+  if (entry.command !== expected.command) return undefined;
+  // Recognize the exact pre-upgrade Codex command for replacement/removal only.
+  return entry.commandWindows === expected.commandWindows ||
+    entry.commandWindows === encodePowershellScript(powershellInvocation(argv, /'/g)) ? argv : undefined;
+}
+
+/** Script-first argv: claim only a single, unambiguous workspace operand. */
+export function workspaceProfileArg(argv: unknown, executors: readonly string[]): string | undefined {
+  if (!Array.isArray(argv) || !argv.length || !argv.every(value => typeof value === "string") ||
+      !executors.includes(basename(argv[0]))) return undefined;
+  const inline = "--workspace=";
+  let workspace: string | undefined;
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") return i === argv.length - 1 ? workspace : undefined;
+    if (arg !== "--workspace" && !arg.startsWith(inline)) continue;
+    // parseArgs takes the last occurrence. Never claim an ambiguous entry.
+    if (workspace !== undefined) return undefined;
+    const value = arg === "--workspace" ? argv[i + 1] : arg.slice(inline.length);
+    if (!value || (arg === "--workspace" && value.length > 1 && value.startsWith("-"))) return undefined;
+    workspace = value;
+  }
+  return workspace;
+}
+
+async function canonicalPath(path: string) {
+  const resolved = resolve(path);
+  try { return await realpath(resolved); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return resolved; throw error; }
+}
+
+/** The Node executable, when present in a hook, is removed by the caller. */
+export async function ownsProfileArgv(argv: string[] | undefined, profilePath: string,
+  executors: readonly string[] = ["index.js", "recovery.js", "session-start.js"]) {
+  const workspace = workspaceProfileArg(argv, executors);
+  if (workspace === undefined) return false;
+  const [left, right] = await Promise.all([canonicalPath(workspace), canonicalPath(profilePath)]);
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+export async function ownsProfile(entry: any, profilePath: string, kind?: "mcp" | "hook") {
+  if (kind === "mcp") return ownsProfileArgv(entry?.args, profilePath, ["index.js"]);
+  // Standalone callers may have only the historic script-first args, without a type.
+  // Host planners know the slot and always pass "mcp" or "hook" for a stricter check.
+  if (kind === undefined && entry?.type === undefined && Array.isArray(entry?.args)) {
+    return ownsProfileArgv(entry.args, profilePath);
+  }
+  const args = entry?.type === "command"
+    ? (!Array.isArray(entry.args) ? hookArgv(entry)?.slice(1) : undefined)
+    : entry?.args; // ZCode process hook: args[0] is already the script.
+  return ownsProfileArgv(args, profilePath, ["recovery.js", "session-start.js"]);
 }
 
 /** AGY runs `command` directly via `cmd /c` on Windows without `commandWindows`,

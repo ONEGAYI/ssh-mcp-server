@@ -19,9 +19,10 @@
 
 ### 安全与回滚边界
 
-- **跨宿主归属**：configure 同时核对其他宿主可读的同名登记；不同 profile 不得共用同一工作区服务名。归属只认实际脚本位置与 `--workspace` 指向的规范路径：MCP 的 `args[0]` 必须是 `index.js`；命令型钩子解码并重算整条命令后，只认 Node 后面的恢复或会话脚本。ZCode 的 process 钩子没有 Node 参数，从 `args[0]` 认脚本；AGY 钩子另核对 `--client agy`。
-- **存盘与回滚**：写入、删除和回滚前用 `lstat` 从项目根逐级检查父目录和目标，不穿过符号链接或 Windows 联接。删除时打开文件、比较计划中的原文，再核对目录项仍指向刚读取的未变文件，才调用 `unlink`。这不是内核级原子比较删除；后续保存失败时按逆序恢复，已被他人改动的内容不覆盖。`rmdir` 仅在配置与 profile 提交后尝试，目录被占用或非空不影响保存结果。
-- **最后一个绑定**：预览按计划移除的条目计算；实际清理旧文档前，再读取 `.zcode/config.json`、`.codex/config.toml` 和 `.agents/plugins/ssh-workspace-*/` 的当前登记。AGY 插件若仅剩能调用工作区的钩子，也算有绑定。其他宿主的配置只读；配置缺失表示无登记，损坏或无法读取则按 `lastBinding: false` 保留旧版生成文档。不改写其他插件或项目的独立规则、技能和钩子。
+- **跨宿主冲突**：configure 核对三个宿主可读的同 ID 登记，包括本次切离的宿主。AGY 既核对 `mcpServers.workspace`，也核对同名钩子命名空间；即使只剩指向另一 profile 的有效工作区钩子，也返回 `SETUP_CONFLICT`。
+- **归属依据**：三宿主共用脚本参数与 profile 规范路径的核对逻辑。MCP 入口必须是 `index.js`；命令型钩子重算整条命令后，只认 Node 后面的恢复或会话脚本。ZCode 的 process 钩子从 `args[0]` 认脚本；AGY 钩子另核对 `--client agy`。`--workspace <路径>` 与 `--workspace=<路径>` 合计必须只出现一次，否则条目视为外来，不覆盖也不摘除。
+- **存盘与回滚**：写入、删除和回滚前用 `lstat` 从项目根逐级检查父目录和目标，不穿过符号链接或 Windows 联接。删除时比较打开文件的原文并核对目录项仍指向该未变文件，再调用 `unlink`。目标文件一经链接或重命名成功就记入回滚；即使清理临时文件失败，也会按逆序恢复已提交的写入，不覆盖并发修改。`rmdir` 仅在配置与 profile 提交后尝试，目录被占用或非空不影响保存结果。
+- **最后一个绑定**：预览按摘除后的登记计算，包含当前 AGY 插件内保留的 MCP 和钩子；能调用工作区的自定义 MCP 或钩子仍算有绑定，普通自定义工具和钩子不算。实际清理旧文档前，再以相同口径读取 `.zcode/config.json`、`.codex/config.toml` 和 `.agents/plugins/ssh-workspace-*/` 的当前登记。其他宿主的配置只读；配置缺失表示无登记，损坏或无法读取则按 `lastBinding: false` 保留旧版生成文档。
 
 ### 停用后，什么可以重新启用
 
@@ -32,7 +33,7 @@
 
 ### Hook 命令编码（`src/services/client-hooks.ts`）
 
-AGY 的 `hooks.json` 仅支持单个 `command` 字段且在 Windows 通过 `cmd /c` 执行。`agyCommandHook(argv)` 将 argv 标记与 `& '<arg>' ...` 一起以 UTF-16LE Base64 交给 `powershell.exe -NoProfile -NonInteractive -EncodedCommand`。参数中的 ASCII 单引号和 U+2018 至 U+201B 四种弯引号均逐字双写；路径如 `O’Brien 中文 工程` 到达 Node 时保持原样。Codex 的 `commandWindows` 共用这一转义。POSIX 仍使用标记加 `exec`。
+AGY 的 `hooks.json` 仅支持单个 `command` 字段且在 Windows 通过 `cmd /c` 执行。`agyCommandHook(argv)` 将 argv 标记与 `& '<arg>' ...` 一起以 UTF-16LE Base64 交给 `powershell.exe -NoProfile -NonInteractive -EncodedCommand`。参数中的 ASCII 单引号和 U+2018 至 U+201B 四种弯引号均逐字双写；路径如 `O’Brien 中文 工程` 到达 Node 时保持原样。Codex 新生成的 `commandWindows` 共用这一转义；更新或移除时也认领完全匹配旧版 ASCII 单引号转义的钩子。POSIX 仍使用标记加 `exec`。
 
 ### `PreInvocation` 防刷屏去重（`src/cli/recovery.ts`）
 
