@@ -1,5 +1,5 @@
 import { lstat, readdir, readFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { SERVER_CONFIG } from "../config/server.js";
@@ -115,18 +115,34 @@ const hasWorkspaceHookScript = /(?:^|[\\/\s"'\u2018-\u201f(\[,])(?:recovery|sess
 const hasWorkspaceFlag = /(?:^|[\s"'\u2018-\u201f(\[,])--workspace(?=$|[=\s"'\u2018-\u201f)\].,;&|])/i;
 const mayInvokeWorkspace = (text: string) => hasWorkspaceHookScript.test(text) && hasWorkspaceFlag.test(text);
 
+const nodeValueFlags = new Set([
+  "-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+  "--env-file", "--env-file-if-exists", "--diagnostic-dir", "--redirect-warnings", "--title",
+  "--cpu-prof-dir", "--cpu-prof-name", "--heap-prof-dir", "--heap-prof-name", "--inspect-publish-uid",
+]);
+
 /** Read-only probe for custom MCP entries (e.g. with leading Node flags like --enable-source-maps).
  * undefined: not a workspace MCP; null: workspace MCP with uncertain target; string: proven single target.
  * Never used to claim write/delete ownership. */
-function workspaceMcpTarget(server: unknown): string | null | undefined {
+function workspaceMcpTarget(server: unknown, baseDir: string): string | null | undefined {
   if (!isPlainObject(server) || !Array.isArray(server.args)) return undefined;
   const args = server.args;
   if (!args.every(arg => typeof arg === "string")) return null;
-  const indexAt = args.findIndex(arg => win32.basename(arg).toLowerCase() === "index.js");
-  if (indexAt < 0) return undefined;
-  const rest = args.slice(indexAt + 1);
+  let i = 0;
+  while (i < args.length) {
+    const arg = args[i];
+    if (arg === "--") { i++; break; }
+    if (nodeValueFlags.has(arg)) { i += 2; continue; }
+    if (arg.startsWith("-")) { i++; continue; }
+    break;
+  }
+  if (i >= args.length || win32.basename(args[i]).toLowerCase() !== "index.js") return undefined;
+  const rest = args.slice(i + 1);
   if (!rest.some(arg => arg === "--workspace" || arg.startsWith("--workspace="))) return undefined;
-  return rest.length === 2 && rest[0] === "--workspace" && isAbsolute(rest[1]) ? rest[1] : null;
+  if (rest.length === 2 && rest[0] === "--workspace" && rest[1].length > 0) {
+    return isAbsolute(rest[1]) ? rest[1] : resolve(baseDir, rest[1]);
+  }
+  return null;
 }
 
 /** undefined: no registration; null: a hook may invoke a workspace, but its target is uncertain. */
@@ -201,7 +217,7 @@ export async function inspectAgyPluginRegistrations(localRoot: string, options: 
           if (slot === "workspace") {
             if (!sameId || !await ownsProfile(server, sameId.profilePath, "mcp")) found = true;
           } else {
-            const target = workspaceMcpTarget(server);
+            const target = workspaceMcpTarget(server, dir);
             if (target !== undefined && (!sameId || target === null || !await sameWorkspaceProfile(target, sameId.profilePath))) found = true;
           }
         }

@@ -37,7 +37,7 @@ description: 在 AGY 中使用 ssh-mcp-server_setup 初始化或管理 SSH 远�
 为避免每个新项目重复提供 SSH MCP JSON 配置库路径，使用随插件一起安装的脚本保存到 \`~/.ssh-mcp-setup-defaults.json\`：
 
 \`\`\`bash
-node "<本技能目录>/scripts/set-default-config.mjs" "D:/Private/ssh-config.json"   # 保存默认（若无全局 node 可用插件内 runtime/node.exe）
+node "<本技能目录>/scripts/set-default-config.mjs" "D:/Private/ssh-config.json"   # 保存默认（由离线包自带 Node 默认安装时可用插件内 runtime/node.exe）
 node "<本技能目录>/scripts/set-default-config.mjs" --show                        # 查询当前默认
 \`\`\`
 

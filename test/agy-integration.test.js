@@ -473,15 +473,32 @@ it('AGY inventory distinguishes manifestless user files from unmarked workspace 
     const { profilePath, serverName } = await setup(['agy']);
     const dir = join(root, '.agents/plugins', serverName), mcpPath = join(dir, 'mcp_config.json');
     const custom = { command: process.execPath, args: ['--enable-source-maps', join(repo, 'build/index.js'), '--workspace', profilePath] };
+    const relativeCustom = { command: process.execPath, args: ['--enable-source-maps', join(repo, 'build/index.js'), '--workspace', '../../../.ssh-mcp-workspace.json'] };
+    const preloadedOther = { command: process.execPath, args: ['--require', join(repo, 'build/index.js'), 'other-server.js', '--workspace', join(root, 'unrelated.json')] };
     const mcp = await readJson(mcpPath);
     mcp.mcpServers.custom = custom;
+    mcp.mcpServers.relativeCustom = relativeCustom;
+    mcp.mcpServers.preloadedOther = preloadedOther;
     await writeFile(mcpPath, JSON.stringify(mcp));
 
     assert.equal((await update(['zcode'])).status, 'updated');
-    assert.deepEqual((await readJson(mcpPath)).mcpServers, { custom });
+    assert.deepEqual((await readJson(mcpPath)).mcpServers, { custom, relativeCustom, preloadedOther });
     const preview = await removeWorkspaceBinding(profilePath);
     assert.equal(preview.wouldRemove.lastBinding, false);
     assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, false);
+  });
+
+  await t.test('preloaded --require index.js for an unrelated script is not treated as a workspace binding', async st => {
+    const { root, setup } = await project(st);
+    const { profilePath, serverName } = await setup(['agy'], { bindingName: 'a', workspaceId: 'same-id' });
+    const dir = join(root, '.agents/plugins', serverName), mcpPath = join(dir, 'mcp_config.json');
+    const mcp = await readJson(mcpPath);
+    mcp.mcpServers.otherTool = { command: process.execPath, args: ['--require', join(repo, 'build/index.js'), 'tool.js', '--workspace', join(root, 'other.json')] };
+    await writeFile(mcpPath, JSON.stringify(mcp));
+
+    const preview = await removeWorkspaceBinding(profilePath);
+    assert.equal(preview.wouldRemove.lastBinding, true);
+    assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, true);
   });
 });
 
