@@ -6,7 +6,7 @@ import fs from 'node:fs/promises';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -273,6 +273,39 @@ it('same ID collisions include AGY plugins whose only registration is a foreign 
   await missing(join(root, '.zcode/config.json'));
 });
 
+it('malformed AGY events cannot hide foreign registrations when AGY is unselected', async t => {
+  const { root, setup } = await project(t);
+  const { serverName, profilePath } = await setup(['agy'], { bindingName: 'a', workspaceId: 'same-id' });
+  const dir = join(root, '.agents/plugins', serverName);
+  const mcpPath = join(dir, 'mcp_config.json'), hooksPath = join(dir, 'hooks.json');
+  const foreign = agyCommandHook([process.execPath, 'recovery.js', '--workspace', profilePath, '--client', 'agy']);
+  const configure = () => setup(['zcode'], { bindingName: 'b', workspaceId: 'same-id' });
+  await fs.unlink(mcpPath);
+  for (const events of [
+    { SessionStart: { damaged: true }, PreInvocation: [foreign] },
+    { AnotherEvent: [foreign] },
+    { SessionStart: { damaged: true } },
+  ]) {
+    const hooks = JSON.stringify({ [serverName]: events });
+    await writeFile(hooksPath, hooks);
+    await assert.rejects(configure(), { code: 'SETUP_CONFLICT' }, JSON.stringify(Object.keys(events)));
+    assert.equal(await readFile(hooksPath, 'utf8'), hooks);
+  }
+  await fs.unlink(hooksPath);
+  await writeFile(mcpPath, '{damaged');
+  await assert.rejects(configure(), { code: 'SETUP_CONFLICT' });
+  await missing(join(root, '.ssh-mcp-workspace.b.json'));
+  await missing(join(root, '.zcode/config.json'));
+
+  const other = await setup(['zcode'], { bindingName: 'b', workspaceId: 'different-id' });
+  const legacyDoc = join(root, 'AGENTS.md');
+  await writeFile(legacyDoc, legacyV3);
+  const preview = await removeWorkspaceBinding(other.profilePath);
+  assert.equal(preview.wouldRemove.lastBinding, false);
+  assert.equal((await removeWorkspaceBinding(other.profilePath, preview.revision)).lastBinding, false);
+  assert.equal(await readFile(legacyDoc, 'utf8'), legacyV3);
+});
+
 it('lastBinding checks live registrations before reclaim even if another binding appeared during removal', async t => {
   const { root, setup } = await project(t);
   const { profilePath } = await setup(['zcode']);
@@ -335,6 +368,65 @@ it('removal preview and execution both count same-plugin workspace registrations
   });
 });
 
+it('AGY inventory distinguishes manifestless user files from unmarked workspace commands', async t => {
+  await t.test('user files alone do not keep a binding registered', async st => {
+    const { root, setup } = await project(st);
+    const { profilePath, serverName } = await setup(['agy']);
+    const dir = join(root, '.agents/plugins', serverName);
+    for (const file of ['plugin.json', 'mcp_config.json', 'hooks.json']) await fs.unlink(join(dir, file));
+    const userFile = join(dir, 'notes.txt'), legacyDoc = join(root, 'AGENTS.md');
+    await writeFile(userFile, 'mine');
+    await writeFile(legacyDoc, legacyV3);
+
+    const preview = await removeWorkspaceBinding(profilePath);
+    assert.equal(preview.wouldRemove.lastBinding, true);
+    assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, true);
+    assert.equal(await readFile(userFile, 'utf8'), 'mine');
+    await missing(legacyDoc);
+  });
+
+  for (const kind of ['direct', 'EncodedCommand', 'dynamic workspace']) await t.test(kind, async st => {
+    const { root, setup, update } = await project(st);
+    const { profilePath, serverName } = await setup(['agy'], { bindingName: 'a', workspaceId: 'same-id' });
+    const dir = join(root, '.agents/plugins', serverName), hooksPath = join(dir, 'hooks.json');
+    const other = join(root, 'other profile.json'), legacyDoc = join(root, 'AGENTS.md');
+    const script = `& 'node' './cli/recovery.js' '--workspace' '${other.replaceAll("'", "''")}'`;
+    const commands = {
+      direct: `node "./cli/recovery.js" "--workspace" "${other}"`,
+      EncodedCommand: 'powershell.exe -NoProfile -EncodedCommand ' + Buffer.from(script, 'utf16le').toString('base64'),
+      'dynamic workspace': 'node ./cli/recovery.js --workspace ${WORKSPACE_PROFILE}',
+    };
+    const hooks = JSON.stringify({ [serverName]: { PreInvocation: [{ type: 'command', command: commands[kind] }] } });
+    await fs.unlink(join(dir, 'mcp_config.json'));
+    await writeFile(hooksPath, hooks);
+    await writeFile(legacyDoc, legacyV3);
+
+    await assert.rejects(setup(['zcode'], { bindingName: 'b', workspaceId: 'same-id' }), { code: 'SETUP_CONFLICT' });
+    await assert.rejects(update(['zcode'], 'a'), { code: 'SETUP_CONFLICT' });
+    const preview = await removeWorkspaceBinding(profilePath);
+    assert.equal(preview.wouldRemove.lastBinding, false);
+    assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, false);
+    assert.equal(await readFile(hooksPath, 'utf8'), hooks);
+    assert.equal(await readFile(legacyDoc, 'utf8'), legacyV3);
+  });
+
+  await t.test('a literal unmarked command targeting this profile is retained, not a foreign ID', async st => {
+    const { root, setup, update } = await project(st);
+    const { profilePath, serverName } = await setup(['agy']);
+    const hooksPath = join(root, '.agents/plugins', serverName, 'hooks.json');
+    const hook = { type: 'command', command: `node ./cli/recovery.js --workspace "${profilePath}"` };
+    const hooks = await readJson(hooksPath);
+    hooks[serverName].PreInvocation.push(hook);
+    await writeFile(hooksPath, JSON.stringify(hooks));
+
+    await update(['zcode']);
+    assert.deepEqual(await readJson(hooksPath), { [serverName]: { PreInvocation: [hook] } });
+    const preview = await removeWorkspaceBinding(profilePath);
+    assert.equal(preview.wouldRemove.lastBinding, false);
+    assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, false);
+  });
+});
+
 it('ownership checks the actual script operand rather than later arguments', async t => {
   const { root } = await project(t), profile = join(root, 'workspace.json');
   const flag = ['--workspace', profile];
@@ -362,7 +454,55 @@ it('ambiguous workspace argv never belongs to either profile, regardless of flag
       assert.equal(await ownsProfile(commandHook(['node', 'recovery.js', ...flags]), profile, 'hook'), false);
     }
   }
-  assert.equal(await ownsProfile(commandHook(['node', 'recovery.js', `--workspace=${a}`]), a, 'hook'), true);
+});
+
+it('inline-only workspace flags do not establish ownership of MCP or hook entries', async t => {
+  const { root } = await project(t), profile = join(root, 'workspace.json');
+  const flag = `--workspace=${profile}`;
+  assert.deepEqual(await Promise.all([
+    ownsProfile({ args: ['index.js', flag] }, profile, 'mcp'),
+    ownsProfile({ type: 'process', args: ['recovery.js', flag] }, profile, 'hook'),
+    ownsProfile(commandHook(['node', 'session-start.js', flag]), profile, 'hook'),
+  ]), [false, false, false]);
+});
+
+it('setup and removal retain inaccessible foreign hooks without taking ownership', async t => {
+  for (const host of ['zcode', 'agy']) await t.test(host, async st => {
+    const { root, setup, update } = await project(st);
+    const { profilePath, serverName } = await setup([host]);
+    const blocked = join(root, 'inaccessible.json');
+    const path = host === 'zcode' ? join(root, '.zcode/config.json') : join(root, '.agents/plugins', serverName, 'hooks.json');
+    const args = ['recovery.js', '--workspace', blocked, '--client', host];
+    const foreign = host === 'zcode' ? { type: 'process', command: process.execPath, args }
+      : agyCommandHook([process.execPath, ...args]);
+    const config = await readJson(path);
+    if (host === 'zcode') config.hooks.events.UserPromptSubmit[0].hooks.push(foreign);
+    else config[serverName].PreInvocation.push(foreign);
+    await writeFile(path, JSON.stringify(config));
+
+    let denied = 0;
+    await withFsMock('realpath', real => async (candidate, ...args) => {
+      if (candidate === blocked) {
+        denied++;
+        throw Object.assign(new Error('fixture denied foreign profile access'), { code: 'EACCES' });
+      }
+      return real(candidate, ...args);
+    }, async () => {
+      if (host === 'zcode') assert.equal((await update(['zcode'])).status, 'updated');
+      const preview = await removeWorkspaceBinding(profilePath);
+      const removed = await removeWorkspaceBinding(profilePath, preview.revision);
+      const unhooked = host === 'agy' ? removed.unhooked.agy : removed.unhooked;
+      assert.equal(removed.status, 'removed');
+      assert.equal(unhooked.mcpServerEntry, true);
+      assert.equal(unhooked.recoveryHooks, 1);
+      assert.equal(unhooked.sessionStartHooks, 1);
+    });
+    assert.ok(denied > 0);
+    await missing(profilePath);
+    const remaining = await readJson(path);
+    assert.deepEqual(host === 'zcode' ? remaining.hooks.events.UserPromptSubmit : remaining[serverName].PreInvocation,
+      host === 'zcode' ? [{ hooks: [foreign] }] : [foreign]);
+  });
 });
 
 it('AGY follow-up skips a missing profile; both hook CLIs retain --client=agy format on argument errors', async t => {
@@ -704,35 +844,62 @@ it('saving a host switch rechecks parent links for both writes and deletes, and 
   });
 });
 
-it('temporary unlink failure after a link or rename rolls back the published AGY files', async t => {
-  for (const operation of ['link', 'rename']) await t.test(operation, async st => {
-    const { root, setup, update } = await project(st);
-    const create = operation === 'link';
-    const { serverName, profilePath } = await setup(create ? ['zcode'] : ['zcode', 'agy']);
-    const dir = join(root, '.agents/plugins', serverName), hooks = join(dir, 'hooks.json');
-    if (!create) {
-      const edited = await readJson(hooks);
-      edited[serverName].PreInvocation[0].timeout = 99;
-      await writeFile(hooks, JSON.stringify(edited));
+it('temporary unlink failure after rename restores the original AGY and ZCode files', async t => {
+  const { root, setup, update } = await project(t);
+  const { serverName, profilePath } = await setup(['zcode', 'agy']);
+  const dir = join(root, '.agents/plugins', serverName), hooks = join(dir, 'hooks.json');
+  const edited = await readJson(hooks);
+  edited[serverName].PreInvocation[0].timeout = 99;
+  await writeFile(hooks, JSON.stringify(edited));
+  const paths = [profilePath, join(root, '.zcode/config.json'), join(dir, 'plugin.json'), join(dir, 'mcp_config.json'), hooks];
+  const snapshot = () => Promise.all(paths.map(path => readFile(path, 'utf8')));
+  const before = await snapshot();
+  let denied = false;
+  await withFsMock('unlink', real => async path => {
+    if (!denied && basename(path).startsWith('hooks.json.') && path.endsWith('.tmp')) {
+      assert.equal((await readJson(hooks))[serverName].PreInvocation[0].timeout, 15, 'new hooks are visible before cleanup fails');
+      denied = true;
+      throw Object.assign(new Error('fixture denied temporary cleanup'), { code: 'EPERM' });
     }
-    const paths = [profilePath, join(root, '.zcode/config.json'), join(dir, 'plugin.json'), join(dir, 'mcp_config.json'), hooks];
-    const snapshot = () => Promise.all(paths.map(path => readFile(path, 'utf8').catch(error => {
-      if (error.code !== 'ENOENT') throw error;
-      return undefined;
-    })));
-    const before = await snapshot();
-    let denied = false;
-    await withFsMock('unlink', real => async path => {
-      if (!denied && path.startsWith(hooks + '.') && path.endsWith('.tmp')) {
-        assert.equal((await readJson(hooks))[serverName].PreInvocation[0].timeout, 15, 'new hooks are visible before cleanup fails');
-        denied = true;
-        throw Object.assign(new Error('fixture denied temporary cleanup'), { code: 'EPERM' });
-      }
-      return real(path);
-    }, () => assert.rejects(update(['agy']), { code: 'EPERM' }));
-    assert.equal(denied, true);
-    assert.deepEqual(await snapshot(), before);
+    return real(path);
+  }, () => assert.rejects(update(['agy']), { code: 'EPERM' }));
+  assert.equal(denied, true);
+  assert.deepEqual(await snapshot(), before);
+});
+
+it('first AGY enable rolls back a link followed by EPERM and retries despite the leftover temp file', async t => {
+  const { root, setup, update } = await project(t);
+  const { serverName, profilePath } = await setup(['zcode']);
+  const plugins = join(root, '.agents/plugins'), dir = join(plugins, serverName);
+  const files = ['hooks.json', 'mcp_config.json', 'plugin.json'];
+  const original = [profilePath, join(root, '.zcode/config.json')];
+  const snapshot = () => Promise.all(original.map(path => readFile(path, 'utf8')));
+  const before = await snapshot();
+  let deniedTemp;
+  await withFsMock('unlink', real => async path => {
+    if (!deniedTemp && basename(path).startsWith('hooks.json.') && path.endsWith('.tmp')) {
+      for (const file of files) assert.ok(await readJson(join(dir, file)), 'all three files were published');
+      deniedTemp = path;
+      throw Object.assign(new Error('fixture denied temporary cleanup after link'), { code: 'EPERM' });
+    }
+    return real(path);
+  }, () => assert.rejects(update(['agy']), { code: 'EPERM' }));
+  assert.ok(deniedTemp);
+  assert.deepEqual(await snapshot(), before);
+  for (const file of files) await missing(join(dir, file));
+  // Retry before making any filesystem repairs, with the denied file still in place.
+  const rolledBackEntries = await readdir(dir).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
   });
+  assert.equal((await update(['agy'])).status, 'updated');
+  assert.equal(rolledBackEntries, undefined, 'the newly created empty plugin directory was removed');
+  assert.equal(dirname(deniedTemp), plugins);
+  assert.ok((await lstat(deniedTemp)).isFile());
+  assert.deepEqual((await readdir(dir)).sort(), files);
+  const preview = await removeWorkspaceBinding(profilePath);
+  assert.equal(preview.wouldRemove.lastBinding, true);
+  assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, true);
 });
 
 it('deletion compares the opened file to the current directory entry before unlink', async t => {

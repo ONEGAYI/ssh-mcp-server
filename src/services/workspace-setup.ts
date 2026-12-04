@@ -1,6 +1,6 @@
 import { link, lstat, mkdir, open, readFile, realpath, rename, rm, rmdir, unlink } from "node:fs/promises";
 import { randomUUID, createHash } from "node:crypto";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { agyPluginNameForWorkspaceId, identityStateDirectory, loadWorkspaceConfig, profileSchema, serverNameForWorkspaceId, WorkspaceConfig } from "../config/workspace.js";
 import { TaskService } from "./task-service.js";
@@ -9,7 +9,7 @@ import { RemoteAgentError } from "./remote-agent-client.js";
 import { WorkspaceClient } from "../config/workspace.js";
 import { ownsProfile, type IntegrationWrite } from "./client-hooks.js";
 import { planCodexIntegration, readCodexConfig } from "./codex-integration.js";
-import { hasAgyWorkspaceBinding, hasForeignAgyRegistration, planAgyIntegration } from "./agy-integration.js";
+import { inspectAgyPluginRegistrations, planAgyIntegration } from "./agy-integration.js";
 
 async function readOptional(path: string): Promise<string | undefined> {
   try { return await readFile(path, "utf8"); }
@@ -42,12 +42,13 @@ async function checkIntegrationPath(localRoot: string, path: string, directory =
 }
 
 export async function writeAtomic(path: string, content: string, expected?: string, localRoot = dirname(path),
-  onCommitted?: () => void): Promise<void> {
+  onCommitted?: () => void, tempDir = dirname(path)): Promise<void> {
   await checkIntegrationPath(localRoot, path);
   const before = await readOptional(path);
   if (before !== expected) throw new RemoteAgentError("SETUP_CONFLICT", "Configuration changed; inspect it and retry setup");
   if (before === content) return;
-  const temporary = `${path}.${randomUUID()}.tmp`;
+  const temporary = join(tempDir, `${basename(path)}.${randomUUID()}.tmp`);
+  await checkIntegrationPath(localRoot, temporary);
   try {
     const stream = await open(temporary, "wx", 0o600);
     try { await stream.writeFile(content); await stream.sync(); } finally { await stream.close(); }
@@ -99,14 +100,28 @@ async function deleteAtomic(localRoot: string, path: string, expected?: string):
  * our exact output; concurrent edits are reported rather than overwritten. */
 async function applyIntegrationWrites(localRoot: string, writes: IntegrationWrite[]) {
   const saved: IntegrationWrite[] = [];
+  const createdDirs: string[] = [];
   try {
     for (const write of writes) {
       if (write.content === undefined) {
         if (await deleteAtomic(localRoot, write.path, write.original)) saved.push(write);
       } else {
         await checkIntegrationPath(localRoot, write.path);
-        await mkdir(dirname(write.path), { recursive: true });
-        await writeAtomic(write.path, write.content, write.original, localRoot, () => { saved.push(write); });
+        const dir = dirname(write.path);
+        const firstCreated = await mkdir(dir, { recursive: true });
+        if (firstCreated !== undefined) {
+          // On Windows mkdir returns a namespaced path; keep the project's spelling for rmdir.
+          const first = toNamespacedPath(firstCreated);
+          const branch: string[] = [];
+          for (let current = dir; current !== dirname(current); current = dirname(current)) {
+            branch.push(current);
+            if (!relative(first, toNamespacedPath(current))) {
+              createdDirs.push(...branch.reverse());
+              break;
+            }
+          }
+        }
+        await writeAtomic(write.path, write.content, write.original, localRoot, () => { saved.push(write); }, write.tempDir);
       }
     }
   } catch (error) {
@@ -115,9 +130,9 @@ async function applyIntegrationWrites(localRoot: string, writes: IntegrationWrit
       try {
         if (write.content === undefined) {
           // Restore a deletion only while the slot is still absent (exclusive link on create).
-          if (write.original !== undefined) await writeAtomic(write.path, write.original, undefined, localRoot);
+          if (write.original !== undefined) await writeAtomic(write.path, write.original, undefined, localRoot, undefined, write.tempDir);
         } else if (write.original !== undefined) {
-          await writeAtomic(write.path, write.original, write.content, localRoot);
+          await writeAtomic(write.path, write.original, write.content, localRoot, undefined, write.tempDir);
         } else {
           await deleteAtomic(localRoot, write.path, write.content);
         }
@@ -125,6 +140,7 @@ async function applyIntegrationWrites(localRoot: string, writes: IntegrationWrit
         failures.push(`${write.path} (${(rollbackError as NodeJS.ErrnoException).code ?? "unknown"})`);
       }
     }
+    await cleanupEmptyDirectories(localRoot, createdDirs.reverse());
     if (failures.length) throw new RemoteAgentError("SETUP_ROLLBACK_INCOMPLETE", `Integration save failed and rollback could not restore these files: ${failures.join(", ")}. Inspect the profile and client configurations before retrying; concurrent edits were not overwritten.`);
     throw error;
   }
@@ -132,7 +148,7 @@ async function applyIntegrationWrites(localRoot: string, writes: IntegrationWrit
 
 async function cleanupEmptyDirectories(localRoot: string, dirs: string[]) {
   for (const dir of dirs) {
-    // Post-commit housekeeping only. A busy or user-populated directory is safe to leave.
+    // A busy or user-populated directory is safe to leave.
     try { await checkIntegrationPath(localRoot, dir, true); await rmdir(dir); } catch { /* keep directory */ }
   }
 }
@@ -189,7 +205,7 @@ async function lastProjectBinding(root: string, projected: Partial<Record<Worksp
   const free = await Promise.all([
     projected.zcode ?? readZcodeConfig(join(root, ".zcode", "config.json")).then(({ config }) => !registered(config.mcp?.servers)).catch(() => false),
     projected.codex ?? readCodexConfig(join(root, ".codex", "config.toml")).then(({ parsed }) => !registered(parsed.mcp_servers)).catch(() => false),
-    projected.agy ?? hasAgyWorkspaceBinding(root).then(found => !found).catch(() => false),
+    projected.agy ?? inspectAgyPluginRegistrations(root).then(found => !found),
   ]);
   return free.every(Boolean);
 }
@@ -202,22 +218,23 @@ export async function setupWorkspaceIntegration(profile: IntegrationProfile, app
   const { original, config } = manageZcode ? await readProjectConfig(configPath) : { original: undefined, config: {} };
   const codex = clients.includes("codex") || profile.previousClients?.includes("codex")
     ? await planCodexIntegration(profile, clients.includes("codex")) : undefined;
-  const agy = clients.includes("agy") || profile.previousClients?.includes("agy")
-    ? await planAgyIntegration(profile, clients.includes("agy")) : undefined;
+  const installAgy = clients.includes("agy");
   const serverName = serverNameForWorkspaceId(profile.workspaceId);
-  // A host being disabled can keep a foreign registration. Use its planner's
-  // snapshot, and check hosts outside the plan read-only.
+  // Check AGY read-only before a host switch can try to edit damaged files.
+  // When installing AGY, its planner checks the same inventory after validating the target.
   const [zcodeSlot, codexSlot, foreignAgy] = await Promise.all([
     manageZcode ? undefined : readZcodeConfig(configPath).then(({ config }) => config.mcp?.servers?.[serverName]).catch(() => undefined),
     codex ? undefined : readCodexConfig(join(profile.localRoot, ".codex", "config.toml"))
       .then(({ parsed }) => (parsed.mcp_servers as Record<string, unknown> | undefined)?.[serverName]).catch(() => undefined),
-    agy?.foreignRegistration ?? hasForeignAgyRegistration(profile),
+    installAgy ? false : inspectAgyPluginRegistrations(profile.localRoot, { sameId: profile }),
   ]);
   if (codex?.foreignMcpSlot || foreignAgy ||
       (zcodeSlot !== undefined && !await ownsProfile(zcodeSlot, profile.profilePath, "mcp")) ||
       (codexSlot !== undefined && !await ownsProfile(codexSlot, profile.profilePath, "mcp"))) {
     throw new RemoteAgentError("SETUP_CONFLICT", "Another host already uses this workspaceId for a different profile: " + serverName);
   }
+  const agy = installAgy || profile.previousClients?.includes("agy")
+    ? await planAgyIntegration(profile, installAgy) : undefined;
   const events = config.hooks?.events ?? {};
   for (const event of ["UserPromptSubmit", "SessionStart"]) {
     const hook = { type: "process", command: process.execPath,
@@ -591,7 +608,7 @@ export async function removeWorkspaceBinding(profilePath: string, revision?: str
   }
   // A preview uses the intended writes; destructive project-wide reclaim uses the
   // live inventories after commit, including hosts this removal just wrote.
-  const lastBinding = !Object.values(projected).includes(false) && await lastProjectBinding(config.localRoot);
+  const lastBinding = await lastProjectBinding(config.localRoot);
   let legacyDocs: LegacyDocCleanup | undefined;
   let legacyCleanupError: string | undefined;
   if (lastBinding) {

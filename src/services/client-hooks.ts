@@ -3,7 +3,7 @@ import { basename, resolve } from "node:path";
 import { quoteShell } from "./remote-agent-client.js";
 import { clientSchema, type WorkspaceClient } from "../config/workspace.js";
 
-export interface IntegrationWrite { path: string; original?: string; content: string | undefined }
+export interface IntegrationWrite { path: string; original?: string; content: string | undefined; tempDir?: string }
 
 const POWERSHELL_ENCODED_PREFIX = "powershell.exe -NoProfile -NonInteractive -EncodedCommand ";
 
@@ -66,16 +66,17 @@ export function hookArgv(entry: any): string[] | undefined {
 export function workspaceProfileArg(argv: unknown, executors: readonly string[]): string | undefined {
   if (!Array.isArray(argv) || !argv.length || !argv.every(value => typeof value === "string") ||
       !executors.includes(basename(argv[0]))) return undefined;
-  const inline = "--workspace=";
   let workspace: string | undefined;
+  let occurrences = 0;
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--") return i === argv.length - 1 ? workspace : undefined;
-    if (arg !== "--workspace" && !arg.startsWith(inline)) continue;
-    // parseArgs takes the last occurrence. Never claim an ambiguous entry.
-    if (workspace !== undefined) return undefined;
-    const value = arg === "--workspace" ? argv[i + 1] : arg.slice(inline.length);
-    if (!value || (arg === "--workspace" && value.length > 1 && value.startsWith("-"))) return undefined;
+    if (arg !== "--workspace" && !arg.startsWith("--workspace=")) continue;
+    // Hooks can run with inline flags, but index.js and generated entries use the split form.
+    if (++occurrences > 1) return undefined;
+    if (arg !== "--workspace") continue;
+    const value = argv[i + 1];
+    if (!value || (value.length > 1 && value.startsWith("-"))) return undefined;
     workspace = value;
   }
   return workspace;
@@ -87,13 +88,21 @@ async function canonicalPath(path: string) {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return resolved; throw error; }
 }
 
+export async function sameWorkspaceProfile(candidate: string, profilePath: string): Promise<boolean> {
+  try {
+    const [left, right] = await Promise.all([canonicalPath(candidate), canonicalPath(profilePath)]);
+    return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+  } catch {
+    // An inaccessible path cannot establish ownership. Preserve the foreign entry.
+    return false;
+  }
+}
+
 /** The Node executable, when present in a hook, is removed by the caller. */
 export async function ownsProfileArgv(argv: string[] | undefined, profilePath: string,
   executors: readonly string[] = ["index.js", "recovery.js", "session-start.js"]) {
   const workspace = workspaceProfileArg(argv, executors);
-  if (workspace === undefined) return false;
-  const [left, right] = await Promise.all([canonicalPath(workspace), canonicalPath(profilePath)]);
-  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+  return workspace !== undefined && await sameWorkspaceProfile(workspace, profilePath);
 }
 
 export async function ownsProfile(entry: any, profilePath: string, kind?: "mcp" | "hook") {
