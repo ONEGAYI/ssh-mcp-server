@@ -37,7 +37,7 @@ description: 在 AGY 中使用 ssh-mcp-server_setup 初始化或管理 SSH 远�
 为避免每个新项目重复提供 SSH MCP JSON 配置库路径，使用随插件一起安装的脚本保存到 \`~/.ssh-mcp-setup-defaults.json\`：
 
 \`\`\`bash
-node "<本技能目录>/scripts/set-default-config.mjs" "D:/Private/ssh-config.json"   # 保存默认
+node "<本技能目录>/scripts/set-default-config.mjs" "D:/Private/ssh-config.json"   # 保存默认（若无全局 node 可用插件内 runtime/node.exe）
 node "<本技能目录>/scripts/set-default-config.mjs" --show                        # 查询当前默认
 \`\`\`
 
@@ -82,9 +82,9 @@ async function removeWithRetry(path) {
 
 // Files outside this list belong to the user, including other files in the setup skill.
 // Publish metadata last, after its executable and skill files are in place.
-function managedEntries(bundleRuntime) {
+function managedEntries(bundledRuntimeRel) {
   return [
-    ...(bundleRuntime ? [["runtime", true]] : []),
+    ...(bundledRuntimeRel ? [[bundledRuntimeRel, false]] : []),
     ["build", true], ["node_modules", true],
     ["assets/logo.svg", false],
     ["rules/AGENTS.md", false], ["skills/ssh-mcp-setup/SKILL.md", false],
@@ -209,16 +209,18 @@ async function main() {
   const repoRoot = await realpath(fileURLToPath(new URL("../", import.meta.url)));
   const targetDir = resolve(values.target ?? join(homedir(), ".gemini", "config", "plugins", "ssh-mcp-server"));
   const runtimeDir = join(repoRoot, "runtime");
-  let bundleRuntime = false;
+  let bundledRuntimeSrc;
+  let bundledRuntimeRel;
   let bundledRuntimeNode;
   if (values.node === undefined) {
     const realExecPath = await realpath(process.execPath);
     if (contains(runtimeDir, realExecPath) && await checkEntry(runtimeDir, true)) {
-      bundleRuntime = true;
+      bundledRuntimeSrc = realExecPath;
+      bundledRuntimeRel = relative(repoRoot, realExecPath).replaceAll("\\", "/");
       bundledRuntimeNode = join(targetDir, relative(repoRoot, realExecPath));
     }
   }
-  const managed = managedEntries(bundleRuntime);
+  const managed = managedEntries(bundledRuntimeRel);
   await validateTarget(repoRoot, targetDir, managed);
   const buildEntry = join(repoRoot, "build", "index.js");
   try { await access(buildEntry); }
@@ -319,7 +321,10 @@ async function main() {
     await copyFile(setupDefaultsScriptSrc, join(staging, "skills", "ssh-mcp-setup", "scripts", "set-default-config.mjs"));
     await copyFile(packageJsonPath, join(staging, "package.json"));
     await copyFile(packageLockPath, join(staging, "package-lock.json"));
-    if (bundleRuntime) await cp(runtimeDir, join(staging, "runtime"), { recursive: true, dereference: true });
+    if (bundledRuntimeSrc && bundledRuntimeRel) {
+      await mkdir(dirname(join(staging, bundledRuntimeRel)), { recursive: true });
+      await copyFile(bundledRuntimeSrc, join(staging, bundledRuntimeRel));
+    }
     await cp(join(repoRoot, "build"), join(staging, "build"), { recursive: true, dereference: true });
     await cp(nodeModulesSrc, join(staging, "node_modules"), {
       recursive: true,

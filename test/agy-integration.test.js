@@ -429,6 +429,7 @@ it('AGY inventory distinguishes manifestless user files from unmarked workspace 
   for (const [label, commandFor] of [
     ['PowerShell -enc shorthand', p => 'powershell.exe -NoProfile -enc ' + Buffer.from(`& 'node' 'recovery.js' '--workspace' '${p}'`, 'utf16le').toString('base64')],
     ['PowerShell argument array before script', p => 'powershell.exe -NoProfile -EncodedCommand ' + Buffer.from(`$a=@('--workspace','${p}'); & 'node' 'recovery.js' @a`, 'utf16le').toString('base64')],
+    ['PowerShell argument array with smart quotes', p => 'powershell.exe -NoProfile -enc ' + Buffer.from(`$a=@(\u2018--workspace\u2019,\u2018${p}\u2019); & \u2018node\u2019 \u2018recovery.js\u2019 @a`, 'utf16le').toString('base64')],
   ]) {
     await t.test('unmarked ' + label + ' blocks same-ID conflict and keeps lastBinding conservative', async st => {
       const { root, setup, update } = await project(st);
@@ -465,6 +466,22 @@ it('AGY inventory distinguishes manifestless user files from unmarked workspace 
     assert.equal(preview.wouldRemove.lastBinding, false);
     assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, false);
     assert.equal(await readFile(legacyDoc, 'utf8'), legacyV3);
+  });
+
+  await t.test('custom non-workspace MCP slot with leading Node flags targeting this profile allows update while staying preserved', async st => {
+    const { root, setup, update } = await project(st);
+    const { profilePath, serverName } = await setup(['agy']);
+    const dir = join(root, '.agents/plugins', serverName), mcpPath = join(dir, 'mcp_config.json');
+    const custom = { command: process.execPath, args: ['--enable-source-maps', join(repo, 'build/index.js'), '--workspace', profilePath] };
+    const mcp = await readJson(mcpPath);
+    mcp.mcpServers.custom = custom;
+    await writeFile(mcpPath, JSON.stringify(mcp));
+
+    assert.equal((await update(['zcode'])).status, 'updated');
+    assert.deepEqual((await readJson(mcpPath)).mcpServers, { custom });
+    const preview = await removeWorkspaceBinding(profilePath);
+    assert.equal(preview.wouldRemove.lastBinding, false);
+    assert.equal((await removeWorkspaceBinding(profilePath, preview.revision)).lastBinding, false);
   });
 });
 
@@ -1260,14 +1277,17 @@ it('offline package installs a self-contained AGY global plugin that validates a
     await assert.rejects(stat(join(target, 'node_modules/typescript')), { code: 'ENOENT' });
     await assert.rejects(stat(join(target, 'node_modules/@types')), { code: 'ENOENT' });
 
-    // Preserve unrelated user files across idempotent reinstall.
+    // Preserve unrelated user files across idempotent reinstall (including files inside runtime/).
     await writeFile(join(target, 'user-note.txt'), 'keep me');
     const userSkill = join(target, 'skills/ssh-mcp-setup/scripts/user-note.txt');
     await writeFile(userSkill, 'keep skill addition');
+    const userRuntime = join(target, 'runtime/user-note.txt');
+    await writeFile(userRuntime, 'keep runtime addition');
     const reinstall = spawnSync(runtime, [script, '--target', target, '--config-file', ssh], { encoding: 'utf8', timeout: 60000 });
     assert.equal(reinstall.status, 0, reinstall.stderr);
     assert.equal(await readFile(join(target, 'user-note.txt'), 'utf8'), 'keep me');
     assert.equal(await readFile(userSkill, 'utf8'), 'keep skill addition');
+    assert.equal(await readFile(userRuntime, 'utf8'), 'keep runtime addition');
 
     // Reject symlink target.
     const symlinkTarget = join(root, 'linked-target');

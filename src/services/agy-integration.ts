@@ -108,23 +108,25 @@ function literalCommandArgv(text: string, powershell = false): string[] | undefi
   return end === source.length && argv.length ? argv : undefined;
 }
 
-const psEncodedFlag = /^[-/](?:ec|e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/i;
-const psEncodedFlagMatch = /(?:^|\s)[-/](?:ec|e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?[ \t]+["']?([a-z0-9+/]+={0,2})(?=$|[\s"';&|])/gi;
-const hasWorkspaceHookScript = /(?:^|[\\/\s"'(\[,])(?:recovery|session-start)\.js(?=$|[\s"')\].,;&|])/i;
-const hasWorkspaceFlag = /(?:^|[\s"'(\[,])--workspace(?=$|[=\s"')\].,;&|])/i;
+const psEncodedPattern = "[-/](?:ec|e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?";
+const psEncodedFlag = new RegExp(`^${psEncodedPattern}$`, "i");
+const psEncodedFlagMatch = new RegExp(`(?:^|\\s)${psEncodedPattern}[ \\t]+["'\\u2018-\\u201f]?([a-z0-9+/]+={0,2})(?=$|[\\s"'\\u2018-\\u201f;&|])`, "gi");
+const hasWorkspaceHookScript = /(?:^|[\\/\s"'\u2018-\u201f(\[,])(?:recovery|session-start)\.js(?=$|[\s"'\u2018-\u201f)\].,;&|])/i;
+const hasWorkspaceFlag = /(?:^|[\s"'\u2018-\u201f(\[,])--workspace(?=$|[=\s"'\u2018-\u201f)\].,;&|])/i;
 const mayInvokeWorkspace = (text: string) => hasWorkspaceHookScript.test(text) && hasWorkspaceFlag.test(text);
 
 /** Read-only probe for custom MCP entries (e.g. with leading Node flags like --enable-source-maps).
+ * undefined: not a workspace MCP; null: workspace MCP with uncertain target; string: proven single target.
  * Never used to claim write/delete ownership. */
-function mayInvokeWorkspaceMcp(server: unknown): boolean {
-  if (!isPlainObject(server) || !Array.isArray(server.args)) return false;
-  let hasIndex = false, hasWorkspace = false;
-  for (const arg of server.args) {
-    if (typeof arg !== "string") continue;
-    if (win32.basename(arg).toLowerCase() === "index.js") hasIndex = true;
-    if (arg === "--workspace" || arg.startsWith("--workspace=")) hasWorkspace = true;
-  }
-  return hasIndex && hasWorkspace;
+function workspaceMcpTarget(server: unknown): string | null | undefined {
+  if (!isPlainObject(server) || !Array.isArray(server.args)) return undefined;
+  const args = server.args;
+  if (!args.every(arg => typeof arg === "string")) return null;
+  const indexAt = args.findIndex(arg => win32.basename(arg).toLowerCase() === "index.js");
+  if (indexAt < 0) return undefined;
+  const rest = args.slice(indexAt + 1);
+  if (!rest.some(arg => arg === "--workspace" || arg.startsWith("--workspace="))) return undefined;
+  return rest.length === 2 && rest[0] === "--workspace" && isAbsolute(rest[1]) ? rest[1] : null;
 }
 
 /** undefined: no registration; null: a hook may invoke a workspace, but its target is uncertain. */
@@ -196,8 +198,12 @@ export async function inspectAgyPluginRegistrations(localRoot: string, options: 
       let found = manifest.status === "rejected" || mcp.status === "rejected" || hooks.status === "rejected";
       if (mcp.status === "fulfilled") {
         for (const [slot, server] of Object.entries(mcp.value)) {
-          if ((slot === "workspace" || workspaceProfileArg(server?.args, ["index.js"]) !== undefined || mayInvokeWorkspaceMcp(server)) &&
-              (!sameId || !await ownsProfile(server, sameId.profilePath, "mcp"))) found = true;
+          if (slot === "workspace") {
+            if (!sameId || !await ownsProfile(server, sameId.profilePath, "mcp")) found = true;
+          } else {
+            const target = workspaceMcpTarget(server);
+            if (target !== undefined && (!sameId || target === null || !await sameWorkspaceProfile(target, sameId.profilePath))) found = true;
+          }
         }
       }
       if (hooks.status === "fulfilled") {

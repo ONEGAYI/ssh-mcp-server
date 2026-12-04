@@ -159,7 +159,7 @@ setup 服务负责绑定的创建与维护；日常文件和任务操作使用�
 .\runtime\node.exe .\scripts\install-agy-plugin.mjs
 ```
 
-默认安装到 `~/.gemini/config/plugins/ssh-mcp-server/`，提供 `ssh-mcp-server_setup` 和 `ssh-mcp-setup` 技能，不改写全局 `config.json`。默认用执行安装器的 Node 启动服务，请保留离线包的固定路径；也可用 `--node <path>` 指定长期可用的 Node，用 `--config-file <path>` 指定连接库。源码开发者可在已构建的工作树运行 `node scripts/install-agy-plugin.mjs`。
+默认安装到 `~/.gemini/config/plugins/ssh-mcp-server/`，提供 `ssh-mcp-server_setup`、`ssh-mcp-setup` 技能与绿色矢量图标，不改写全局 `config.json`。从离线包使用包内 `runtime/node.exe` 安装且未指定 `--node` 时，会将 Node 可执行文件一并复制到插件的 `runtime/`（只管理该可执行文件，不动目录内其他文件），移走或删除离线包源目录不影响已装插件启动；也可用 `--node <path>` 指定外部 Node，用 `--config-file <path>` 指定连接库。源码开发者可在已构建的工作树运行 `node scripts/install-agy-plugin.mjs`。
 
 自选 `--target <dir>` 时，请使用与安装源互不包含的独立目录。安装器拒绝链接、联接和其他插件的非空目录。升级会替换插件的 `build/`、生产依赖和自管文件，保留用户在技能目录内新增的文件。安装后，让 AGY 调用 `remote_setup` 并传入 `clients: ["agy"]` 完成项目绑定。
 

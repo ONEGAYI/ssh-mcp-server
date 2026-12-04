@@ -58,7 +58,7 @@ AGY 在同一用户回合内每轮模型调用都会触发 `PreInvocation`，且
 安装源可以是已构建的工作树，也可以是解压的离线包。离线包的白名单和 `MANIFEST.json` 含安装器、`plugin-skills/setup/scripts/set-default-config.mjs` 和 `package-lock.json`；可直接用包内 Node 安装，无需 npm。默认目标为 `~/.gemini/config/plugins/ssh-mcp-server/`。
 
 - 生成 `plugin.json`（含 `logo: "assets/logo.svg"`）、`assets/logo.svg`、`mcp_config.json`（server key `"setup"`，暴露 `ssh-mcp-server_setup`、`args` 使用 `${PLUGIN_ROOT}/build/index.js --setup`）、极简 `rules/AGENTS.md`（5 行以内）、`skills/ssh-mcp-setup/SKILL.md` 及同步复制的 `set-default-config.mjs`（共享 `~/.ssh-mcp-setup-defaults.json` 与 `SSH_MCP_SETUP_DEFAULTS`）。
-- 复制 `build/`、`package.json`、`package-lock.json` 与过滤掉 `devDependencies`（按 `package-lock.json` 的 `dev: true` 标记）后的 `node_modules/`，避免开发分支切换影响已安装的全局插件；当直接通过离线包内 `runtime/` 的 Node 执行安装且未显式传入 `--node` 时，一并复制 `runtime/` 并让 `mcp_config.json` 指向目标插件内的 Node，移走或删除离线包源目录后插件仍可独立运行。
+- 复制 `build/`、`package.json`、`package-lock.json` 与过滤掉 `devDependencies`（按 `package-lock.json` 的 `dev: true` 标记）后的 `node_modules/`，避免开发分支切换影响已安装的全局插件；当直接通过离线包内 `runtime/` 的 Node 执行安装且未显式传入 `--node` 时，仅将该 Node 可执行文件作为单文件受管项复制到目标插件的 `runtime/`（不删除用户在该目录内自建的其他文件），并让 `mcp_config.json` 指向目标插件内的 Node，移走或删除离线包源目录后插件仍可独立运行。
 - 预演与正式安装使用同一目标检查：源与目标不能相同或互相包含（含已有祖先的真实路径）；目标祖先链与自管路径均不得为符号链接或联接。非空目标必须有可读的 JSON 清单且 `name === "ssh-mcp-server"`。
 - 在目标同卷暂存完整的新文件，再逐项备份旧项、用重命名切换，最后发布 MCP 配置与插件清单。任何一步报错则逆序恢复；若回滚也被占用阻止，保留备份并报告路径。技能目录只更新 `SKILL.md` 和 `scripts/set-default-config.mjs`；不动用户新增文件，也不改写 `~/.gemini/config/config.json`。
 
