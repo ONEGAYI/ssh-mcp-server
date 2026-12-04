@@ -515,6 +515,7 @@ it('AGY inventory distinguishes manifestless user files from unmarked workspace 
     const dir = join(root, '.agents/plugins', serverName), mcpPath = join(dir, 'mcp_config.json'), legacyDoc = join(root, 'AGENTS.md');
     const mcp = await readJson(mcpPath);
     mcp.mcpServers.unrelated = { command: process.execPath, args: ['other.js', '--workspace', 'index.js'] };
+    mcp.mcpServers.unrelatedInline = { command: process.execPath, args: ['other.js', '--workspace=./index.js'] };
     await writeFile(mcpPath, JSON.stringify(mcp));
     await writeFile(legacyDoc, legacyV3);
 

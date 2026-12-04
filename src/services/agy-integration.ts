@@ -123,13 +123,13 @@ function workspaceMcpTarget(server: unknown, baseDir: string): string | null | u
   const args = server.args;
   if (!args.every(arg => typeof arg === "string")) return null;
   const wsIndices: number[] = [];
-  const wsValueIndices = new Set<number>();
+  const wsSkip = new Set<number>();
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--workspace") { wsIndices.push(i); wsValueIndices.add(i + 1); }
-    else if (args[i].startsWith("--workspace=")) wsIndices.push(i);
+    if (args[i] === "--workspace") { wsIndices.push(i); wsSkip.add(i); wsSkip.add(i + 1); }
+    else if (args[i].startsWith("--workspace=")) { wsIndices.push(i); wsSkip.add(i); }
   }
   if (!wsIndices.length) return undefined;
-  if (!args.some((arg, i) => !wsValueIndices.has(i) && win32.basename(arg).toLowerCase() === "index.js")) return undefined;
+  if (!args.some((arg, i) => !wsSkip.has(i) && win32.basename(arg).toLowerCase() === "index.js")) return undefined;
   const at = wsIndices[0];
   if (wsIndices.length === 1 && args[at] === "--workspace" && at + 1 < args.length && args[at + 1].length > 0) {
     return isAbsolute(args[at + 1]) ? args[at + 1] : resolve(baseDir, args[at + 1]);
