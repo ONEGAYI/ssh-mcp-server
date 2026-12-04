@@ -2,6 +2,39 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [3.0.0] - 2026-12-04
+
+正式扩展至 **Antigravity (AGY)** 生态，支持在 AGY 中通过项目级工作区插件与自包含全局 setup 插件使用受保护的 SSH 远端开发能力，同时为 SSH 连接库增加可选服务器描述展示。本次版本完全向后兼容存量 ZCode 与 Codex 绑定（默认 `clients` 仍为 `["zcode"]`）。变更见 PR [#58](https://github.com/ONEGAYI/ssh-mcp-server/pull/58)、[#59](https://github.com/ONEGAYI/ssh-mcp-server/pull/59)。
+
+### 新功能
+
+**Antigravity (AGY) 宿主适配**（PR [#59](https://github.com/ONEGAYI/ssh-mcp-server/pull/59)）
+
+- `clients` 扩展支持 `["zcode", "codex", "agy"]` 三宿主组合，不参与绑定 `identity` 哈希，切换或增减宿主不改变既有任务与传输归属。
+- 每个启用 AGY 的绑定在 `<localRoot>/.agents/plugins/<pluginName>/` 下生成独立工作区插件（`plugin.json`、`mcp_config.json`、`hooks.json`），暴露服务名为 `<pluginName>_workspace`，合法大写/下划线 `workspaceId` 自动规范化为无碰撞小写 kebab-case 插件名。
+- 适配 AGY 的 camelCase 钩子输入与 `injectSteps` 输出：`PreInvocation` 基于 `invocationNum === 0` 与会话私有状态防同回合/无变化刷屏，并在首次对话、配置变更、存在未确认任务/传输或步数回退时自动恢复提示；`SessionStart` 扫描远端 `AGENTS.md` 与 `.agents/skills`。
+- 引导文案（恢复钩子、`remote_help`、`job.js --help`）补充 AGY 原生 `run_command` 异步后台任务与 `manage_task` 跟进方式；跨三宿主统一校验同名服务冲突与 `lastBinding`，移除与停用严格保留用户自定义条目及额外文件。
+
+**自包含 AGY 全局插件安装器**（PR [#59](https://github.com/ONEGAYI/ssh-mcp-server/pull/59)）
+
+- 新增 `scripts/install-agy-plugin.mjs`（同步纳入离线包白名单），可从离线包或已构建工作树向 `~/.gemini/config/plugins/ssh-mcp-server/` 安装独立插件，不改写 `~/.gemini/config/config.json`，也不触碰仓库 ZCode 插件清单。
+- 提供 `ssh-mcp-server_setup` MCP、`ssh-mcp-setup` 技能（复用 `~/.ssh-mcp-setup-defaults.json`）、精简规则与正翠绿安全令牌矢量图标 `assets/logo.svg`。
+- 通过离线包自带 `runtime/` Node 默认安装时，将 Node 可执行文件作为单文件受管项复制到目标 `runtime/`，移走或删除离线包源目录后插件仍可独立启动；升级采用同卷暂存切换并支持失败回滚，拒绝源目标重叠、符号链接/联接与外来非空目录。
+
+**SSH 连接库服务器描述展示**（PR [#58](https://github.com/ONEGAYI/ssh-mcp-server/pull/58)）
+
+- SSH MCP JSON 连接库（对象与数组格式及 `--ssh` JSON 入口）支持每台服务器配置可选的 `description` 说明，省略、留空或 `null` 视为未填，非字符串类型按无效配置报错；描述不参与绑定身份计算。
+- `remote_setup` 的 `list_connections` 与缺项询问返回 `descriptions` 映射，原版 `list-servers` 摘要行与结构化 JSON 同步展示服务器说明，且不泄露主机、用户名或认证凭据。
+
+### 其他改进
+
+- 修复 Windows PowerShell 5.1 钩子参数中 Unicode 弯撇号（U+2018–U+201B）路径转义，并保持对存量旧版 Codex 弯引号钩子的认领兼容。
+- 抽取三宿主共用的归属核对（`ownsProfile`）与客户端参数解析（`detectCliClient`），消除多宿主重复实现并修复 `--client=agy` 异常兜底格式与外来不可访问路径 `EACCES` 容错。
+
+> **升级注意**：离线安装请使用 `ssh-mcp-3.0.0-offline.zip` 完整新包，更新前退出共用同一本机状态目录的所有 MCP、CLI 与后台传输驱动；AGY 用户在离线包根目录运行 `.\runtime\node.exe .\scripts\install-agy-plugin.mjs` 即可安装或原地升级全局插件；ZCode 插件用户刷新市场、更新插件后在新任务中运行 `setup` 技能。
+
+> **验收范围**：本版经多轮 Codex 双轴 `/code-review`（Standards + Spec）零阻断收口，覆盖 67 项 AGY 契约测试、离线包删源后 MCP 握手及 `agy plugin validate --strict` 零错误零警告零提示实机验证；真实 AGY 桌面端、ZCode/Codex 列表展示与 CentOS 7 远端工程操作仍待人工验收。
+
 ## [2.6.1] - 2026-11-18
 
 修复状态回收、Windows 本机锁和搜索预算。远端连接失败时，本机不再随每次工具调用重复扫描；工作区已配置的搜索预算也会生效。变更见 PR [#56](https://github.com/ONEGAYI/ssh-mcp-server/pull/56)。
@@ -295,6 +328,7 @@
 - 建立三档测试体系：npm 全量（289 项）、WSL Python 远端套件（七套件）、CentOS 7.9 / Python 3.6.8 真实 VM SSH 门控；远端测试时钟可注入，无需真实等待期限。
 
 <!-- 变更链接 -->
+[3.0.0]: https://github.com/ONEGAYI/ssh-mcp-server/compare/v2.6.1...v3.0.0
 [2.6.1]: https://github.com/ONEGAYI/ssh-mcp-server/compare/v2.6.0...v2.6.1
 [2.6.0]: https://github.com/ONEGAYI/ssh-mcp-server/compare/v2.5.3...v2.6.0
 [2.5.3]: https://github.com/ONEGAYI/ssh-mcp-server/compare/v2.5.2...v2.5.3
