@@ -9,40 +9,44 @@
 
 ## 2. 项目级工作区插件接入（`src/services/agy-integration.ts`）
 
-每个启用 `agy` 的绑定会在 `<localRoot>/.agents/plugins/<serverName>/` 下维护独立插件目录（其中 `serverName = serverNameForWorkspaceId(profile.workspaceId)`）：
+每个启用 `agy` 的绑定使用独立目录 `<localRoot>/.agents/plugins/<pluginName>/`。`agyPluginNameForWorkspaceId` 从原 MCP 服务名派生插件名：若已匹配 `^[a-z0-9][a-z0-9-]*$`，逐字保留；否则转小写、把不合法字符换成连字符、合并连续连字符并去掉首尾连字符，再追加一个连字符与原始 `workspaceId` 的 SHA-256 前 8 个十六进制字符。例如，`lab-1` 仍为 `ssh-workspace-lab-1`，`Lab_1` 则另带短哈希。原始 ID、绑定身份和 ZCode/Codex 服务名不变。
 
 | 文件 | 内容与约束 |
 |---|---|
-| `plugin.json` | 仅包含 AGY 官方字段（`name: serverName`、`displayName`、`version`、`description`），通过 `agy plugin validate --strict` 校验且避免多绑定同名冲突。 |
-| `mcp_config.json` | 在 `mcpServers.workspace` 注册工作区 MCP（无 `type`/`enabled` 冗余字段），AGY 暴露的服务名为 `<serverName>_workspace`。 |
-| `hooks.json` | 顶层 key 为 `serverName`，扁平数组定义 `SessionStart`（`timeout: 65` 秒）与 `PreInvocation`（`timeout: 15` 秒），不使用 `matcher`/`hooks` 分组包装。 |
+| `plugin.json` | 生成 `name: pluginName`、`displayName`、`version`、`description`。 |
+| `mcp_config.json` | 在 `mcpServers.workspace` 注册工作区 MCP（无 `type`/`enabled` 字段），AGY 暴露的服务名为 `<pluginName>_workspace`。 |
+| `hooks.json` | 顶层键为 `pluginName`，扁平数组定义 `SessionStart`（`timeout: 65` 秒）与 `PreInvocation`（`timeout: 15` 秒），不使用 `matcher`/`hooks` 分组。 |
 
 ### 安全与回滚边界
 
-- **前置链接检查**：`lstat` 禁止 `.agents`、`.agents/plugins`、`<serverName>` 以及目标 3 个文件为符号链接或 Windows 目录联接（`SETUP_INVALID_PATH`）。
-- **零越界**：绝不读写 `.agents/skills/`、`.agents/rules/`、`.agents/hooks.json`、`.agents/mcp_config.json` 或其他 `.agents/plugins/*` 目录。
-- **归属与冲突防护**：`mcp_config.json` 通过 `--workspace` 规范路径核对归属；`hooks.json` 通过 `agyHookArgv` 解码并重算命令严格相等后核对 `--workspace` 与 `--client agy`。发现同名外来插件目录或被占用的 `workspace` 槽位时拒绝写入（`SETUP_CONFLICT`）。
-- **原子删除与回滚**：`IntegrationWrite` 支持 `content: undefined` 原子删除与 CAS 回滚；关闭 `agy` 或移除绑定时仅摘除自有条目，保留用户添加的其他 MCP、钩子或额外文件/目录；仅当目录被彻底清空时在全部写入成功后执行非递归 `rmdir`。
+- **跨宿主归属**：configure 同时核对其他宿主可读的同名登记；不同 profile 不得共用同一工作区服务名。归属只认实际脚本位置与 `--workspace` 指向的规范路径：MCP 的 `args[0]` 必须是 `index.js`；命令型钩子解码并重算整条命令后，只认 Node 后面的恢复或会话脚本。ZCode 的 process 钩子没有 Node 参数，从 `args[0]` 认脚本；AGY 钩子另核对 `--client agy`。
+- **存盘与回滚**：写入、删除和回滚前用 `lstat` 从项目根逐级检查父目录和目标，不穿过符号链接或 Windows 联接。删除时打开文件、比较计划中的原文，再核对目录项仍指向刚读取的未变文件，才调用 `unlink`。这不是内核级原子比较删除；后续保存失败时按逆序恢复，已被他人改动的内容不覆盖。`rmdir` 仅在配置与 profile 提交后尝试，目录被占用或非空不影响保存结果。
+- **最后一个绑定**：预览按计划移除的条目计算；实际清理旧文档前，再读取 `.zcode/config.json`、`.codex/config.toml` 和 `.agents/plugins/ssh-workspace-*/` 的当前登记。AGY 插件若仅剩能调用工作区的钩子，也算有绑定。其他宿主的配置只读；配置缺失表示无登记，损坏或无法读取则按 `lastBinding: false` 保留旧版生成文档。不改写其他插件或项目的独立规则、技能和钩子。
+
+### 停用后，什么可以重新启用
+
+- 若摘除自有条目后没有自定义 MCP 或钩子配置，删除 `plugin.json`、`mcp_config.json`、`hooks.json`。用户文件和子目录留在原位，`update` 或 `remove` 的 `note` 会提示。空目录可以直接重新启用；非空且无清单的目录视为外来目录，即使是上次停用留下的，也报 `SETUP_CONFLICT`。先移出用户文件再重试。
+- 若还需承载自定义 MCP 或钩子配置，则保留 `plugin.json` 与非空配置。重新启用时，清单名匹配，且 `mcpServers.workspace` 和 `hooks[pluginName]` 两个保留位置未被外来条目占用，即可合并回写；其他键原样保留。若用户钩子占用了整个同名命名空间，不会静默接管。
 
 ## 3. AGY Hooks 运行时与 Windows 编码
 
 ### Hook 命令编码（`src/services/client-hooks.ts`）
 
-AGY 的 `hooks.json` 仅支持单个 `command` 字段且在 Windows 通过 `cmd /c` 执行。`agyCommandHook(argv)` 在 Windows 下将 `# ssh-mcp-hook <base64(argv)>` 标记与 `& '<arg>' ...`（单引号 `''` 转义）打包进 `powershell.exe -NoProfile -NonInteractive -EncodedCommand <utf16le-base64>`，绕开 `cmd /c` 引号/空格解析并保留 OS UTF-8 stdin/stdout 管道；POSIX 下使用 `# ssh-mcp-hook ... \nexec ...`。
+AGY 的 `hooks.json` 仅支持单个 `command` 字段且在 Windows 通过 `cmd /c` 执行。`agyCommandHook(argv)` 将 argv 标记与 `& '<arg>' ...` 一起以 UTF-16LE Base64 交给 `powershell.exe -NoProfile -NonInteractive -EncodedCommand`。参数中的 ASCII 单引号和 U+2018 至 U+201B 四种弯引号均逐字双写；路径如 `O’Brien 中文 工程` 到达 Node 时保持原样。Codex 的 `commandWindows` 共用这一转义。POSIX 仍使用标记加 `exec`。
 
 ### `PreInvocation` 防刷屏去重（`src/cli/recovery.ts`）
 
 AGY 在同一用户回合内每轮模型调用都会触发 `PreInvocation`，且注入的 `systemMessage` 会保留在对话轨迹中。按实机探针验证，`initialNumSteps` 在单回合内随步数递增，而 `invocationNum` 在每轮用户输入首调模型时重置为 `0`，同回合后续 tool 回调递增 `1, 2...`：
 
-1. 当 `typeof input.invocationNum === "number" && input.invocationNum !== 0` 时，直接输出 `{}` 并退出（同回合后续步骤零刷屏、零状态写入）。
+1. 确认事件是 `PreInvocation` 后，若 `typeof input.invocationNum === "number" && input.invocationNum !== 0`，在查找或加载 profile 之前输出 `{}`。即使配置已移除，同回合后续步骤也不报错、不写状态。
 2. 当 `invocationNum === 0`（或缺失该字段）时，读取 `<identityStateDir>/agy-hooks/<sha256(conversationId)>.json`，并结合以下条件判断是否输出 `{ injectSteps: [{ systemMessage: { systemMessage } }] }`：
    - 首次遇到该 `conversationId`；
-   - 绑定配置摘要 `configDigest` 变化（身份、工作区路径、scope、构建根或 `serverName`）；
+   - 绑定配置摘要 `configDigest` 变化（身份、工作区路径、scope、构建根或插件名）；
    - 本对话存在未确认的任务、大文件传输或损坏登记项（`registryIssues`）；
    - `initialNumSteps <= prev.lastInitialNumSteps`（检测回退或上下文压缩重置）。
-3. 每次 `invocationNum === 0` 原子更新状态文件中的 `lastInitialNumSteps`（及注入时的 `configDigest`、`updatedAt`）；状态文件损坏或读写异常时降级正常注入，不阻断恢复信息传递。
-4. 恢复引导明确标出工作区 MCP 服务名 `<serverName>_workspace`、真实 `sessionId`（`conversationId`），并指导使用 AGY 原生 `run_command`（`WaitMsBeforeAsync` 与 `NotificationTimeoutSeconds`）及 `manage_task`，区分本机 `TaskId` 与远端 `jobId`。
-5. `--client agy` 下任何参数或读取异常兜底均输出 `injectSteps` 格式。
+3. 首步读取状态失败、JSON 损坏或字段无效，均按首次调用正常注入。状态写入失败不改变本次输出：本应注入的仍注入；仅记录 `lastInitialNumSteps` 的静默步骤仍返回 `{}`，不额外注入错误。
+4. 恢复引导标出 `<pluginName>_workspace` 和真实对话标识 `conversationId`，指导使用 AGY 原生 `run_command`（`WaitMsBeforeAsync` 与 `NotificationTimeoutSeconds`）及 `manage_task`，区分本机 `TaskId` 与远端 `jobId`。
+5. 两个钩子都识别 `--client agy` 和 `--client=agy`；其他参数解析失败也返回 AGY 的 `injectSteps` 格式。恢复钩子仅在 AGY 分支对工作目录取真实路径；ZCode/Codex 沿用原有的词法相对路径判断。
 
 ### `SessionStart` 远端注入（`src/services/session-context.ts`、`src/cli/session-start.ts`）
 
@@ -50,13 +54,14 @@ AGY 在同一用户回合内每轮模型调用都会触发 `PreInvocation`，且
 
 ## 4. 全局 AGY 插件安装器（`scripts/install-agy-plugin.mjs`）
 
-从已构建的工作树（需先 `npm run build`）向目标插件目录（默认 `~/.gemini/config/plugins/ssh-mcp-server/`）安装自包含 AGY 插件：
+安装源可以是已构建的工作树，也可以是解压的离线包。离线包的白名单和 `MANIFEST.json` 含安装器、`plugin-skills/setup/scripts/set-default-config.mjs` 和 `package-lock.json`；可直接用包内 Node 安装，无需 npm。默认目标为 `~/.gemini/config/plugins/ssh-mcp-server/`。
 
-- 生成 `plugin.json`、`mcp_config.json`（server key `"setup"`，暴露 `ssh-mcp-server_setup`、`args` 使用 `${PLUGIN_ROOT}/build/index.js --setup`）、极简 `rules/AGENTS.md`（5 行以内）、`skills/ssh-mcp-setup/SKILL.md` 及同步复制的 `set-default-config.mjs`（共享 `~/.ssh-mcp-setup-defaults.json` 与 `SSH_MCP_SETUP_DEFAULTS`）。
+- 生成 `plugin.json`（含 `logo: "assets/logo.svg"`）、`assets/logo.svg`、`mcp_config.json`（server key `"setup"`，暴露 `ssh-mcp-server_setup`、`args` 使用 `${PLUGIN_ROOT}/build/index.js --setup`）、极简 `rules/AGENTS.md`（5 行以内）、`skills/ssh-mcp-setup/SKILL.md` 及同步复制的 `set-default-config.mjs`（共享 `~/.ssh-mcp-setup-defaults.json` 与 `SSH_MCP_SETUP_DEFAULTS`）。
 - 复制 `build/`、`package.json`、`package-lock.json` 与过滤掉 `devDependencies`（按 `package-lock.json` 的 `dev: true` 标记）后的 `node_modules/`，避免开发分支切换影响已安装的全局插件。
-- 拒绝写入符号链接目标，支持幂等覆写自管文件且绝不修改 `~/.gemini/config/config.json`。
+- 预演与正式安装使用同一目标检查：源与目标不能相同或互相包含（含已有祖先的真实路径）；目标祖先链与自管路径均不得为符号链接或联接。非空目标必须有可读的 JSON 清单且 `name === "ssh-mcp-server"`。
+- 在目标同卷暂存完整的新文件，再逐项备份旧项、用重命名切换，最后发布 MCP 配置与插件清单。任何一步报错则逆序恢复；若回滚也被占用阻止，保留备份并报告路径。技能目录只更新 `SKILL.md` 和 `scripts/set-default-config.mjs`；不动用户新增文件，也不改写 `~/.gemini/config/config.json`。
 
 ## 5. 验证与人工验收边界
 
-- **本机自动化契约与 AGY 实机探针**：覆盖 Schema、Windows `cmd /c` UTF-8 hook 往返、`PreInvocation` 回合内/跨回合去重与重注、symlink/冲突/回滚防护、多绑定隔离清理、`install-agy-plugin.mjs` 握手以及 `agy plugin validate --strict` 与真实 `agy` CLI 交互。
+- **本机自动化契约**：覆盖 PowerShell 5.1 路径实跑、钩子去重与降级、三宿主隔离与移除、配置和安装器回滚，以及从离线包安装后与 setup MCP 握手。检测到 `agy.exe` 时，测试对生成的 `Lab_1` 工作区插件和已安装的全局插件执行 `plugin validate <dir> --strict --json`，要求零错误、零警告；未安装 CLI 时只跳过这两项。
 - **待人工验收范围**：真实 AGY 桌面端日常交互体验，以及真实 CentOS 7 远端环境上的完整构建/传输/恢复与 `SessionStart` 远端拉取仍待用户人工验收。

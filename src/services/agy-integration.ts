@@ -1,11 +1,13 @@
 import { lstat, readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SERVER_CONFIG } from "../config/server.js";
-import { serverNameForWorkspaceId } from "../config/workspace.js";
+import { agyPluginNameForWorkspaceId } from "../config/workspace.js";
 import { agyCommandHook, agyHookArgv } from "./client-hooks.js";
-import { IntegrationWrite, ownsProfileArgv } from "./codex-integration.js";
+import { IntegrationWrite, ownsProfile, ownsProfileArgv } from "./codex-integration.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
+
+export { agyPluginNameForWorkspaceId };
 
 function isPlainObject(value: unknown): value is Record<string, any> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -25,7 +27,7 @@ async function assertNotLinkedDirectory(path: string, message: string): Promise<
 async function readPluginFile(path: string): Promise<string | undefined> {
   try {
     const info = await lstat(path);
-    if (info.isSymbolicLink() || info.isDirectory()) throw new RemoteAgentError("SETUP_INVALID_PATH", "AGY plugin files must not be symlinks or directories");
+    if (!info.isFile()) throw new RemoteAgentError("SETUP_INVALID_PATH", "AGY plugin files must be regular files, not links or directories");
     return await readFile(path, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
@@ -42,28 +44,71 @@ function parseOptionalJsonObject(text: string | undefined, label: string): Recor
   return parsed;
 }
 
-async function ownsAgyMcp(entry: unknown, profilePath: string): Promise<boolean> {
-  if (!isPlainObject(entry) || !Array.isArray(entry.args) || entry.args.some(value => typeof value !== "string")) return false;
-  return ownsProfileArgv(entry.args, profilePath, ["index.js"]);
-}
+const eventSpecs = [
+  { event: "SessionStart", executor: "session-start.js", timeout: 65 },
+  { event: "PreInvocation", executor: "recovery.js", timeout: 15 },
+] as const;
 
-async function ownsAgyHook(entry: unknown, profilePath: string, executor: "session-start.js" | "recovery.js"): Promise<boolean> {
+function agyHookArgs(entry: unknown, executor: string): string[] | undefined {
   const argv = agyHookArgv(entry);
-  if (!argv) return false;
+  if (!argv?.[1] || basename(argv[1]) !== executor) return undefined;
   const clientAt = argv.indexOf("--client");
-  if (clientAt < 0 || argv[clientAt + 1] !== "agy") return false;
-  return ownsProfileArgv(argv, profilePath, [executor]);
+  const workspaceAt = argv.indexOf("--workspace");
+  return clientAt >= 2 && argv[clientAt + 1] === "agy" && workspaceAt >= 2 && argv[workspaceAt + 1]
+    ? argv.slice(1) : undefined;
 }
 
-async function hasSiblingWorkspacePlugin(pluginsDir: string, currentServerName: string): Promise<boolean> {
-  try {
-    const entries = await readdir(pluginsDir, { withFileTypes: true });
-    return entries.some(entry => entry.name !== currentServerName && entry.name.startsWith("ssh-workspace-")
-      && (entry.isDirectory() || entry.isSymbolicLink()));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
+async function checkedPluginsDirectory(localRoot: string) {
+  const agentsDir = join(localRoot, ".agents");
+  const pluginsDir = join(agentsDir, "plugins");
+  await assertNotLinkedDirectory(agentsDir, "The project's .agents directory must not be a symlink or junction");
+  return await assertNotLinkedDirectory(pluginsDir, "The project's .agents/plugins directory must not be a symlink or junction")
+    ? pluginsDir : undefined;
+}
+
+function mcpServers(config: Record<string, any>): Record<string, any> {
+  if (config.mcpServers !== undefined && !isPlainObject(config.mcpServers)) {
+    throw new RemoteAgentError("SETUP_INVALID_CONFIG", "AGY mcp_config.json mcpServers must be a JSON object");
   }
+  return { ...config.mcpServers };
+}
+
+async function readPluginRegistration(pluginsDir: string, name: string) {
+  const dir = join(pluginsDir, name);
+  if (!await assertNotLinkedDirectory(dir, "AGY plugin directories must not be links")) return undefined;
+  const manifest = await readPluginFile(join(dir, "plugin.json"));
+  if (manifest === undefined) return undefined; // Leftover user files do not register a binding.
+  parseOptionalJsonObject(manifest, "plugin.json");
+  const servers = mcpServers(parseOptionalJsonObject(await readPluginFile(join(dir, "mcp_config.json")), "mcp_config.json"));
+  return { dir, workspace: servers.workspace };
+}
+
+export async function readAgyWorkspaceSlot(localRoot: string, workspaceId: string) {
+  const dir = await checkedPluginsDirectory(localRoot);
+  return dir && (await readPluginRegistration(dir, agyPluginNameForWorkspaceId(workspaceId)))?.workspace;
+}
+
+function hookList(namespace: Record<string, any>, event: string): any[] {
+  const list = namespace[event];
+  if (list !== undefined && !Array.isArray(list)) throw new RemoteAgentError("SETUP_INVALID_CONFIG", `AGY hooks.json ${event} must be a JSON array`);
+  return list ?? [];
+}
+
+export async function hasAgyWorkspaceBinding(localRoot: string, exceptName?: string): Promise<boolean> {
+  const dir = await checkedPluginsDirectory(localRoot);
+  if (!dir) return false;
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    if (entry.name === exceptName || !entry.name.startsWith("ssh-workspace-") || entry.isFile()) continue;
+    const plugin = await readPluginRegistration(dir, entry.name);
+    if (!plugin) continue;
+    if (plugin.workspace !== undefined) return true;
+    // A partial binding can still invoke recovery even after someone removed its MCP.
+    const ns = parseOptionalJsonObject(await readPluginFile(join(plugin.dir, "hooks.json")), "hooks.json")[entry.name];
+    if (ns === undefined) continue;
+    if (!isPlainObject(ns)) throw new RemoteAgentError("SETUP_INVALID_CONFIG", "Invalid AGY hook namespace: " + entry.name);
+    if (eventSpecs.some(({ event, executor }) => hookList(ns, event).some(h => agyHookArgs(h, executor)))) return true;
+  }
+  return false;
 }
 
 export interface AgyIntegrationPlan {
@@ -84,17 +129,22 @@ export async function planAgyIntegration(
   profile: { localRoot: string; workspaceId: string; bindingName?: string; profilePath: string },
   install: boolean,
 ): Promise<AgyIntegrationPlan> {
-  const serverName = serverNameForWorkspaceId(profile.workspaceId);
-  const agentsDir = join(profile.localRoot, ".agents");
-  const pluginsDir = join(agentsDir, "plugins");
-  const pluginDir = join(pluginsDir, serverName);
+  const pluginName = agyPluginNameForWorkspaceId(profile.workspaceId);
+  const pluginDir = join(profile.localRoot, ".agents", "plugins", pluginName);
   const pluginManifestPath = join(pluginDir, "plugin.json");
   const mcpConfigPath = join(pluginDir, "mcp_config.json");
   const hooksPath = join(pluginDir, "hooks.json");
 
-  await assertNotLinkedDirectory(agentsDir, "The project's .agents directory must not be a symlink or junction");
-  await assertNotLinkedDirectory(pluginsDir, "The project's .agents/plugins directory must not be a symlink or junction");
-  const pluginDirExists = await assertNotLinkedDirectory(pluginDir, `The project's AGY plugin directory (${serverName}) must not be a symlink or junction`);
+  await checkedPluginsDirectory(profile.localRoot);
+  const pluginDirExists = await assertNotLinkedDirectory(pluginDir, `The project's AGY plugin directory (${pluginName}) must not be a symlink or junction`);
+  const entries = pluginDirExists ? await readdir(pluginDir) : [];
+  const unchanged = { writes: [], cleanupDirs: [], pluginDir, pluginManifestPath, mcpConfigPath, hooksPath,
+    mcpServerEntry: false, recoveryHooks: 0, sessionStartHooks: 0, lastBinding: false };
+  if (entries.length && !entries.includes("plugin.json")) {
+    const note = "User files occupy " + pluginDir + " without a plugin.json; move them out before enabling AGY";
+    if (install) throw new RemoteAgentError("SETUP_CONFLICT", note);
+    return { ...unchanged, note };
+  }
 
   const [originalPlugin, originalMcp, originalHooks] = await Promise.all([
     readPluginFile(pluginManifestPath),
@@ -106,35 +156,23 @@ export async function planAgyIntegration(
   const mcpConfig = parseOptionalJsonObject(originalMcp, "mcp_config.json");
   const hooksConfig = parseOptionalJsonObject(originalHooks, "hooks.json");
 
-  if (mcpConfig.mcpServers !== undefined && !isPlainObject(mcpConfig.mcpServers)) {
-    throw new RemoteAgentError("SETUP_INVALID_CONFIG", "AGY mcp_config.json mcpServers must be a JSON object");
-  }
-  const existingMcpServers = isPlainObject(mcpConfig.mcpServers) ? { ...mcpConfig.mcpServers } : {};
-  const ownMcp = await ownsAgyMcp(existingMcpServers.workspace, profile.profilePath);
+  const existingMcpServers = mcpServers(mcpConfig);
+  const ownMcp = await ownsProfile(existingMcpServers.workspace, profile.profilePath, "mcp");
   const foreignMcpSlot = existingMcpServers.workspace !== undefined && !ownMcp;
 
-  const rawHookNamespace = hooksConfig[serverName];
+  const rawHookNamespace = hooksConfig[pluginName];
   if (rawHookNamespace !== undefined && !isPlainObject(rawHookNamespace)) {
-    throw new RemoteAgentError("SETUP_INVALID_CONFIG", `AGY hooks.json entry for ${serverName} must be a JSON object`);
+    throw new RemoteAgentError("SETUP_INVALID_CONFIG", `AGY hooks.json entry for ${pluginName} must be a JSON object`);
   }
   const hookNamespace: Record<string, any> = isPlainObject(rawHookNamespace) ? { ...rawHookNamespace } : {};
   const buildRoot = fileURLToPath(new URL("../", import.meta.url));
-
-  const eventSpecs = [
-    { event: "SessionStart", executor: "session-start.js" as const, timeout: 65 },
-    { event: "PreInvocation", executor: "recovery.js" as const, timeout: 15 },
-  ] as const;
 
   let recoveryHooks = 0;
   let sessionStartHooks = 0;
   const nextHookLists: Record<string, any[]> = {};
 
   for (const { event, executor, timeout } of eventSpecs) {
-    const existing = hookNamespace[event];
-    if (existing !== undefined && !Array.isArray(existing)) {
-      throw new RemoteAgentError("SETUP_INVALID_CONFIG", `AGY hooks.json ${event} must be a JSON array`);
-    }
-    const list = existing ?? [];
+    const list = hookList(hookNamespace, event);
     const generated = {
       ...agyCommandHook([
         process.execPath,
@@ -147,7 +185,7 @@ export async function planAgyIntegration(
     const kept: any[] = [];
     let placed = false;
     for (const candidate of list) {
-      if (await ownsAgyHook(candidate, profile.profilePath, executor)) {
+      if (await ownsProfileArgv(agyHookArgs(candidate, executor), profile.profilePath, [executor])) {
         if (event === "PreInvocation") recoveryHooks++;
         else sessionStartHooks++;
         if (install && !placed) {
@@ -159,26 +197,32 @@ export async function planAgyIntegration(
       }
     }
     if (install && !placed) kept.push(generated);
-    if (existing !== undefined || install) nextHookLists[event] = kept;
+    if (hookNamespace[event] !== undefined || install) nextHookLists[event] = kept;
   }
 
+  const label = profile.bindingName ?? profile.workspaceId;
+  const manifestFields = { name: pluginName, displayName: `SSH Workspace (${label})`, version: SERVER_CONFIG.version,
+    description: `Guarded SSH workspace binding (${label})` };
+  // A generated manifest is still ours if both registration maps were emptied by hand.
+  // A bare third-party manifest with nothing but a matching name isn't evidence of ownership.
+  const knownManifest = pluginConfig.displayName === manifestFields.displayName && pluginConfig.description === manifestFields.description;
   const hasAnyOwn = ownMcp || recoveryHooks > 0 || sessionStartHooks > 0;
-  const foreignPluginManifest = originalPlugin !== undefined && (pluginConfig.name !== serverName || !hasAnyOwn);
-  const siblingExists = await hasSiblingWorkspacePlugin(pluginsDir, serverName);
+  const hasCustomConfig = Object.keys(existingMcpServers).length > 0 || Object.keys(mcpConfig).some(k => k !== "mcpServers")
+    || Object.keys(hooksConfig).length > 0;
+  const foreignPluginManifest = originalPlugin !== undefined &&
+    (pluginConfig.name !== pluginName || (!hasAnyOwn && !hasCustomConfig && !knownManifest));
 
   if (install) {
     if (foreignPluginManifest) {
       throw new RemoteAgentError("SETUP_CONFLICT", `A different AGY plugin already occupies ${pluginDir}`);
     }
     if (foreignMcpSlot) {
-      throw new RemoteAgentError("SETUP_CONFLICT", `A different AGY MCP server already uses 'workspace' inside ${serverName}`);
+      throw new RemoteAgentError("SETUP_CONFLICT", `A different AGY MCP server already uses 'workspace' inside ${pluginName}`);
     }
-    const nextPlugin = {
-      name: serverName,
-      displayName: profile.bindingName ? `SSH Workspace (${profile.bindingName})` : `SSH Workspace (${profile.workspaceId})`,
-      version: SERVER_CONFIG.version,
-      description: `Guarded SSH workspace binding (${profile.bindingName ?? profile.workspaceId})`,
-    };
+    if (Object.values(hookNamespace).some(list => !Array.isArray(list) || list.length > 0) && recoveryHooks + sessionStartHooks === 0) {
+      throw new RemoteAgentError("SETUP_CONFLICT", "A different AGY hook already occupies the " + pluginName + " namespace");
+    }
+    const nextPlugin = { ...pluginConfig, ...manifestFields };
     const nextPluginText = JSON.stringify(nextPlugin, null, 2) + "\n";
     const nextMcp = {
       ...mcpConfig,
@@ -192,7 +236,7 @@ export async function planAgyIntegration(
     };
     const nextMcpText = JSON.stringify(nextMcp, null, 2) + "\n";
     const nextNamespace = { ...hookNamespace, ...nextHookLists };
-    const nextHooksText = JSON.stringify({ ...hooksConfig, [serverName]: nextNamespace }, null, 2) + "\n";
+    const nextHooksText = JSON.stringify({ ...hooksConfig, [pluginName]: nextNamespace }, null, 2) + "\n";
 
     const writes: IntegrationWrite[] = [];
     if (nextPluginText !== originalPlugin) writes.push({ path: pluginManifestPath, original: originalPlugin, content: nextPluginText });
@@ -205,79 +249,50 @@ export async function planAgyIntegration(
     };
   }
 
-  // Uninstall / unhook path (`install === false`).
   if (foreignPluginManifest) {
-    return {
-      writes: [], cleanupDirs: [], pluginDir, pluginManifestPath, mcpConfigPath, hooksPath,
-      mcpServerEntry: false, recoveryHooks: 0, sessionStartHooks: 0,
-      lastBinding: false,
-      note: `an unrelated AGY plugin exists at ${pluginDir}; it was left untouched`,
-    };
+    return { ...unchanged, note: `an unrelated AGY plugin exists at ${pluginDir}; it was left untouched` };
   }
 
   const writes: IntegrationWrite[] = [];
-  let note: string | undefined;
+  const notes: string[] = [];
+  const nextMcp = { ...mcpConfig };
+  if (ownMcp) delete existingMcpServers.workspace;
+  if (Object.keys(existingMcpServers).length) nextMcp.mcpServers = existingMcpServers;
+  else delete nextMcp.mcpServers;
+  if (foreignMcpSlot) notes.push(`an entry uses the generated name ${pluginName}/workspace but points at a different workspace; it was left untouched`);
 
-  let mcpWillBeGone = originalMcp === undefined;
-  if (ownMcp) {
-    delete existingMcpServers.workspace;
-    const hasOtherMcpKeys = Object.keys(existingMcpServers).length > 0;
-    const hasOtherRootKeys = Object.keys(mcpConfig).some(key => key !== "mcpServers");
-    if (!hasOtherMcpKeys && !hasOtherRootKeys) {
-      writes.push({ path: mcpConfigPath, original: originalMcp, content: undefined });
-      mcpWillBeGone = true;
-    } else {
-      const nextMcp: Record<string, any> = { ...mcpConfig };
-      if (hasOtherMcpKeys) nextMcp.mcpServers = existingMcpServers;
-      else delete nextMcp.mcpServers;
-      const nextMcpText = JSON.stringify(nextMcp, null, 2) + "\n";
-      if (nextMcpText !== originalMcp) writes.push({ path: mcpConfigPath, original: originalMcp, content: nextMcpText });
-    }
-  } else if (foreignMcpSlot) {
-    note = `an entry uses the generated name ${serverName}/workspace but points at a different workspace; it was left untouched`;
+  const nextNamespace = { ...hookNamespace };
+  for (const [event, kept] of Object.entries(nextHookLists)) {
+    if (kept.length) nextNamespace[event] = kept;
+    else delete nextNamespace[event];
   }
+  const nextHooks = { ...hooksConfig };
+  if (Object.keys(nextNamespace).length) nextHooks[pluginName] = nextNamespace;
+  else delete nextHooks[pluginName];
 
-  let hooksWillBeGone = originalHooks === undefined;
-  if (recoveryHooks > 0 || sessionStartHooks > 0) {
-    const nextNamespace = { ...hookNamespace };
-    for (const { event } of eventSpecs) {
-      const kept = nextHookLists[event];
-      if (!kept) continue;
-      if (kept.length) nextNamespace[event] = kept;
-      else delete nextNamespace[event];
-    }
-    const nextHooks = { ...hooksConfig };
-    if (Object.keys(nextNamespace).length) nextHooks[serverName] = nextNamespace;
-    else delete nextHooks[serverName];
-    if (Object.keys(nextHooks).length === 0) {
-      writes.push({ path: hooksPath, original: originalHooks, content: undefined });
-      hooksWillBeGone = true;
-    } else {
-      const nextHooksText = JSON.stringify(nextHooks, null, 2) + "\n";
-      if (nextHooksText !== originalHooks) writes.push({ path: hooksPath, original: originalHooks, content: nextHooksText });
-    }
+  // Don't reformat user-only files. Empty generated containers, including ones
+  // the user already emptied, have no host registration and need no manifest.
+  for (const [path, original, remaining, changed] of [
+    [mcpConfigPath, originalMcp, nextMcp, ownMcp],
+    [hooksPath, originalHooks, nextHooks, recoveryHooks + sessionStartHooks > 0],
+  ] as const) {
+    if (original === undefined) continue;
+    if (!Object.keys(remaining).length) writes.push({ path, original, content: undefined });
+    else if (changed) writes.push({ path, original, content: JSON.stringify(remaining, null, 2) + "\n" });
   }
-
-  let hasExtraEntries = false;
-  if (pluginDirExists) {
-    const dirEntries = await readdir(pluginDir);
-    hasExtraEntries = dirEntries.some(name => name !== "plugin.json" && name !== "mcp_config.json" && name !== "hooks.json");
-  }
-
   const cleanupDirs: string[] = [];
-  if (mcpWillBeGone && hooksWillBeGone && !hasExtraEntries) {
-    if (originalPlugin !== undefined && pluginConfig.name === serverName && hasAnyOwn) {
-      writes.push({ path: pluginManifestPath, original: originalPlugin, content: undefined });
-      cleanupDirs.push(pluginDir);
-    } else if (originalPlugin === undefined && pluginDirExists) {
-      cleanupDirs.push(pluginDir);
-    }
+  const removeManifest = !Object.keys(nextMcp).length && !Object.keys(nextHooks).length;
+  if (removeManifest) {
+    if (originalPlugin !== undefined) writes.push({ path: pluginManifestPath, original: originalPlugin, content: undefined });
+    if (pluginDirExists) cleanupDirs.push(pluginDir);
   }
-
+  if (entries.some(name => !["plugin.json", "mcp_config.json", "hooks.json"].includes(name))) {
+    notes.push(`User files were kept in ${pluginDir}` + (removeManifest ? "; move them out before re-enabling AGY" : ""));
+  }
   return {
     writes, cleanupDirs, pluginDir, pluginManifestPath, mcpConfigPath, hooksPath,
     mcpServerEntry: ownMcp, recoveryHooks, sessionStartHooks,
-    lastBinding: !siblingExists && !foreignMcpSlot,
-    ...(note ? { note } : {}),
+    lastBinding: !foreignMcpSlot && !await hasAgyWorkspaceBinding(profile.localRoot, pluginName).catch(() => true),
+    ...(notes.length ? { note: notes.join("; ") } : {}),
   };
 }

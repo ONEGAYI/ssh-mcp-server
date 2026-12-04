@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { cp, copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -17,11 +17,11 @@ if (values.help) {
     await cp(join(source, name), join(output, name), { recursive: true, dereference: true,
       filter: entry => !entry.includes('.artifacts') });
   }
-  for (const name of ['package.json', 'package-lock.json', 'LICENSE', 'README.md']) {
+  for (const name of ['package.json', 'package-lock.json', 'LICENSE', 'README.md',
+    'scripts/setup-workspace.mjs', 'scripts/install-agy-plugin.mjs', 'plugin-skills/setup/scripts/set-default-config.mjs']) {
+    await mkdir(dirname(join(output, name)), { recursive: true });
     await copyFile(join(source, name), join(output, name));
   }
-  await mkdir(join(output, 'scripts'));
-  await copyFile(join(source, 'scripts', 'setup-workspace.mjs'), join(output, 'scripts', 'setup-workspace.mjs'));
   await mkdir(join(output, 'runtime'));
   const executable = process.platform === 'win32' ? 'node.exe' : 'node';
   await copyFile(process.execPath, join(output, 'runtime', executable));

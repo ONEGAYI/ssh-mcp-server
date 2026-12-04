@@ -3,17 +3,9 @@ import { parseArgs } from "node:util";
 import { clientSchema, WorkspaceClient } from "../config/workspace.js";
 import { formatSessionStartOutput, sessionStartContext } from "../services/session-context.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
+import { detectCliClient } from "../services/client-hooks.js";
 
-function detectClientFromArgv(argv: string[]): WorkspaceClient {
-  const index = argv.indexOf("--client");
-  if (index >= 0 && index + 1 < argv.length) {
-    const parsed = clientSchema.safeParse(argv[index + 1]);
-    if (parsed.success) return parsed.data;
-  }
-  return "zcode";
-}
-
-let activeClient: WorkspaceClient = detectClientFromArgv(process.argv.slice(2));
+let activeClient: WorkspaceClient = detectCliClient(process.argv.slice(2));
 
 async function main() {
   const { values } = parseArgs({ options: { workspace: { type: "string" }, client: { type: "string" }, help: { type: "boolean" } } });

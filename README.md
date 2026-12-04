@@ -136,7 +136,7 @@ Agent 会先调用工具获取缺项，再向你询问：
 信息齐全后，Agent 再次调用 `remote_setup`，工具会自动：
 
 - 生成本机工作区的 `.ssh-mcp-workspace.json`；提供 `bindingName` 时生成独立的 `.ssh-mcp-workspace.<名称>.json`。
-- 默认合并 ZCode 项目 `.zcode/config.json`；指定 `clients: ["zcode", "codex"]` 时同时接入 Codex 的 `.codex/config.toml` 和 `.codex/hooks.json`；包含 `"agy"`（如 `clients: ["agy"]`）时在 `.agents/plugins/ssh-workspace-<id>/` 下生成自包含的 AGY 工作区插件（`plugin.json`、`mcp_config.json`、`hooks.json`，暴露服务名 `<serverName>_workspace`）。每绑定独立登记 MCP、恢复钩子及默认关闭的会话规则注入钩子，保留已有服务和自有钩子。
+- 默认合并 ZCode 项目 `.zcode/config.json`；指定 `clients: ["zcode", "codex"]` 时同时接入 Codex 的 `.codex/config.toml` 和 `.codex/hooks.json`。包含 `"agy"` 时，每个绑定在 `.agents/plugins/<插件名>/` 生成自己的工作区插件，MCP 服务名为 `<插件名>_workspace`。自动生成的名称不变；若显式 ID 含大写字母或下划线（如 `Lab_1`），AGY 插件名转为小写连字符形式并带短哈希，以 setup 返回和恢复提示中的服务名为准。每个绑定独立登记恢复钩子，会话规则注入默认关闭。
 - 操作指引由工作区 MCP 的 `remote_help` 按需提供，不再生成本机 markdown。
 - 在直接提供私钥路径／SSH agent 的模式下，生成 `.ssh-mcp-connection.json`（命名绑定为 `.ssh-mcp-connection.<名称>.json`）；只记录连接参数，不复制私钥。建议把 `.ssh-mcp-*.json` 与 `.agents/plugins/ssh-workspace-*/` 加入本项目 `.gitignore`——它们含本机路径或认证参数，不宜入库（setup 不代改 .gitignore）。旧版本曾生成的 AGENTS.md / CLAUDE.md / SSH-WORKSPACE-GUIDE.md，若内容仍与已知生成文本一致，会在重新 configure 时自动回收并在返回中报告；用户改过的文件保留不动。
 
@@ -152,15 +152,18 @@ setup 服务负责绑定的创建与维护；日常文件和任务操作使用�
 
 ### 注册 AGY 全局 setup 插件
 
-在仓库根目录安装依赖并构建后，可执行以下脚本将自包含的全局 `ssh-mcp-server` 插件安装到 `~/.gemini/config/plugins/ssh-mcp-server/`（暴露 `ssh-mcp-server_setup` MCP、`ssh-mcp-setup` 技能与极简全局规则，不改写 `~/.gemini/config/config.json`）：
+在解压后的 Windows 离线包根目录运行。第一行仅预览，第二行安装；不需要 npm 或联网：
 
 ```powershell
-npm ci
-npm run build
-node scripts/install-agy-plugin.mjs
+.\runtime\node.exe .\scripts\install-agy-plugin.mjs --dry-run
+.\runtime\node.exe .\scripts\install-agy-plugin.mjs
 ```
 
-支持 `--target <dir>`、`--node <path>`、`--config-file <path>` 与 `--dry-run`。安装后在 AGY 中即可通过 `remote_setup` 传入 `clients: ["agy"]` 完成项目绑定；真实 CentOS 7 与 AGY 桌面端日常交互待人工验收。
+默认安装到 `~/.gemini/config/plugins/ssh-mcp-server/`，提供 `ssh-mcp-server_setup` 和 `ssh-mcp-setup` 技能，不改写全局 `config.json`。默认用执行安装器的 Node 启动服务，请保留离线包的固定路径；也可用 `--node <path>` 指定长期可用的 Node，用 `--config-file <path>` 指定连接库。源码开发者可在已构建的工作树运行 `node scripts/install-agy-plugin.mjs`。
+
+自选 `--target <dir>` 时，请使用与安装源互不包含的独立目录。安装器拒绝链接、联接和其他插件的非空目录。升级会替换插件的 `build/`、生产依赖和自管文件，保留用户在技能目录内新增的文件。安装后，让 AGY 调用 `remote_setup` 并传入 `clients: ["agy"]` 完成项目绑定。
+
+**停用与重新启用**：从绑定的 `clients` 移除 `agy` 后，自定义 MCP 或钩子仍需清单时，插件会保留；再次启用会补回空闲的工作区服务和钩子位置。若只剩自己的文件，setup 会删掉三份生成配置，报告保留目录；再次启用前请先把这些文件移出，而不要覆盖非空的无清单目录。真实 AGY 桌面和 CentOS 7 的日常操作仍待人工验收。
 
 ## 5. 添加更多绑定与解除目录边界
 

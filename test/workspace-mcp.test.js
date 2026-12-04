@@ -10,7 +10,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { loadWorkspaceConfig } from '../build/config/workspace.js';
 import { TaskService } from '../build/services/task-service.js';
 
-it('workspace MCP advertises guarded file tools without the legacy unguarded upload', async () => {
+it('workspace MCP advertises guarded file tools without the legacy unguarded upload', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'ssh-mcp-tools-'));
   const client = new Client({ name: 'contract-test', version: '1' });
   try {
@@ -21,6 +21,7 @@ it('workspace MCP advertises guarded file tools without the legacy unguarded upl
     const tools = await client.listTools();
     // Always-loaded definitions stay compact; detailed workflows live in remote_help.
     const definitionBytes = Buffer.byteLength(JSON.stringify(tools.tools), 'utf8');
+    t.diagnostic(`workspace tool definitions: ${definitionBytes} bytes (16 KiB budget)`);
     assert.ok(definitionBytes <= 16 * 1024, `workspace tool definitions exceed 16 KiB: ${definitionBytes}`);
     const fields = name => Object.keys(tools.tools.find(tool => tool.name === name).inputSchema.properties).sort();
     assert.deepEqual(fields('remote_list'), ['cursor', 'limit', 'path', 'pattern', 'sessionId']);

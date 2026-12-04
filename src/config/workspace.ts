@@ -46,6 +46,15 @@ export function serverNameForWorkspaceId(workspaceId: string): string {
   return "ssh-workspace-" + workspaceId.replace(/[^a-zA-Z0-9_-]/g, "-");
 }
 
+/** AGY plugin names are lowercase kebab-case. Preserve existing valid names; hash the
+ * original ID only when folding would otherwise alias a different binding. */
+export function agyPluginNameForWorkspaceId(workspaceId: string): string {
+  const name = serverNameForWorkspaceId(workspaceId);
+  if (/^[a-z0-9][a-z0-9-]*$/.test(name)) return name;
+  const slug = name.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+  return slug + "-" + createHash("sha256").update(workspaceId).digest("hex").slice(0, 8);
+}
+
 /** The per-binding local state directory both task and transfer registrations
  * live under; setup's remove action deletes exactly this directory. */
 export function identityStateDirectory(localStateDir: string, identity: string): string {

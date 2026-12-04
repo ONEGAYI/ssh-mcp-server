@@ -4,24 +4,16 @@ import { access, mkdir, readFile, realpath, rename, unlink, writeFile } from "no
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { clientSchema, identityStateDirectory, loadWorkspaceConfig, serverNameForWorkspaceId, WorkspaceClient } from "../config/workspace.js";
+import { agyPluginNameForWorkspaceId, clientSchema, identityStateDirectory, loadWorkspaceConfig, serverNameForWorkspaceId, WorkspaceClient } from "../config/workspace.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
 import { TaskService } from "../services/task-service.js";
 import { TransferService } from "../services/transfer-service.js";
+import { detectCliClient } from "../services/client-hooks.js";
 
 interface AgyHookState {
-  configDigest?: string;
+  configDigest: string;
   lastInitialNumSteps?: number;
   updatedAt?: string;
-}
-
-function detectClientFromArgv(argv: string[]): WorkspaceClient {
-  const index = argv.indexOf("--client");
-  if (index >= 0 && index + 1 < argv.length) {
-    const parsed = clientSchema.safeParse(argv[index + 1]);
-    if (parsed.success) return parsed.data;
-  }
-  return "zcode";
 }
 
 function formatRecoveryOutput(client: WorkspaceClient, text: string): string {
@@ -46,7 +38,7 @@ async function findProfile(cwd: string): Promise<string | undefined> {
   }
 }
 
-let activeClient: WorkspaceClient = detectClientFromArgv(process.argv.slice(2));
+let activeClient: WorkspaceClient = detectCliClient(process.argv.slice(2));
 
 async function main() {
   const { values } = parseArgs({ options: { workspace: { type: "string" }, client: { type: "string" }, help: { type: "boolean" } } });
@@ -65,7 +57,8 @@ async function main() {
   let sessionId: string;
   let cwd: string;
   if (client === "agy") {
-    if (!input || typeof input !== "object" || input.hookEventName !== "PreInvocation" ||
+    if (!input || input.hookEventName !== "PreInvocation" ||
+        (typeof input.invocationNum === "number" && input.invocationNum !== 0) ||
         typeof input.cwd !== "string" || !isAbsolute(input.cwd) ||
         typeof input.conversationId !== "string" || !input.conversationId ||
         input.conversationId.length > 256 || input.conversationId.includes("\0")) {
@@ -87,13 +80,10 @@ async function main() {
   if (!profile) { console.log("{}"); return; }
   const config = await loadWorkspaceConfig(profile);
   if (!config.clients.includes(client)) { console.log("{}"); return; }
-  const [rootDir, cwdDir] = await Promise.all([canonicalOrResolve(config.localRoot), canonicalOrResolve(cwd)]);
-  const within = relative(rootDir, cwdDir);
+  const within = client === "agy"
+    ? relative(...await Promise.all([canonicalOrResolve(config.localRoot), canonicalOrResolve(cwd)]))
+    : relative(config.localRoot, resolve(cwd));
   if (isAbsolute(within) || within === ".." || within.startsWith(".." + sep)) { console.log("{}"); return; }
-  // Skip follow-up model calls within the same AGY user turn before querying or updating state.
-  if (client === "agy" && typeof input.invocationNum === "number" && !Number.isNaN(input.invocationNum) && input.invocationNum !== 0) {
-    console.log("{}"); return;
-  }
   // Recovery discovery deliberately performs no network calls.
   const offline = {
     async call<T>(): Promise<T> { throw new Error("No remote calls from recovery discovery"); },
@@ -107,7 +97,7 @@ async function main() {
   // #15): the durable ids, never a fresh transfer, are what recovery reattaches.
   const transfers = new TransferService(offline, config, offline);
   const pendingTransfers = await transfers.pending(sessionId);
-  const serverName = serverNameForWorkspaceId(config.workspaceId);
+  const serverName = client === "agy" ? agyPluginNameForWorkspaceId(config.workspaceId) : serverNameForWorkspaceId(config.workspaceId);
   const buildRoot = fileURLToPath(new URL("../", import.meta.url));
   if (client === "agy") {
     const configDigest = createHash("sha256").update(JSON.stringify({
@@ -122,7 +112,9 @@ async function main() {
     let prev: AgyHookState | undefined;
     try {
       const parsed = JSON.parse(await readFile(stateFile, "utf8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) prev = parsed as AgyHookState;
+      if (typeof parsed?.configDigest === "string" &&
+          (parsed.lastInitialNumSteps === undefined || Number.isFinite(parsed.lastInitialNumSteps)) &&
+          (parsed.updatedAt === undefined || typeof parsed.updatedAt === "string")) prev = parsed;
     } catch { prev = undefined; }
     const initialNumSteps = typeof input.initialNumSteps === "number" && Number.isFinite(input.initialNumSteps)
       ? input.initialNumSteps : undefined;
@@ -130,7 +122,7 @@ async function main() {
       && initialNumSteps <= prev.lastInitialNumSteps;
     const shouldInject = !prev || prev.configDigest !== configDigest || hasPendingOrIssues || stepRegressed;
     const nextState: AgyHookState = {
-      configDigest: shouldInject ? configDigest : prev?.configDigest,
+      configDigest,
       ...(initialNumSteps !== undefined ? { lastInitialNumSteps: initialNumSteps }
         : (typeof prev?.lastInitialNumSteps === "number" ? { lastInitialNumSteps: prev.lastInitialNumSteps } : {})),
       updatedAt: new Date().toISOString(),
@@ -138,10 +130,12 @@ async function main() {
     try {
       await mkdir(dirname(stateFile), { recursive: true });
       const temp = `${stateFile}.${process.pid}.${randomUUID()}.tmp`;
-      await writeFile(temp, JSON.stringify(nextState, null, 2) + "\n", "utf8");
-      try { await rename(temp, stateFile); }
+      try {
+        await writeFile(temp, JSON.stringify(nextState, null, 2) + "\n", "utf8");
+        await rename(temp, stateFile);
+      }
       catch (error) { await unlink(temp).catch(() => undefined); throw error; }
-    } catch { /* State persistence failure must not block hook output. */ }
+    } catch { /* Losing a checkpoint neither suppresses needed guidance nor turns a quiet step into an error injection. */ }
     if (!shouldInject) { console.log("{}"); return; }
   }
   const commandPrefix = [process.execPath, fileURLToPath(new URL("./job.js", import.meta.url))];

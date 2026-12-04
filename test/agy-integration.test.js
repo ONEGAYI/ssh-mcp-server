@@ -6,17 +6,71 @@ import fs from 'node:fs/promises';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { clientSchema, clientsSchema, identityStateDirectory, loadWorkspaceConfig } from '../build/config/workspace.js';
 import { SERVER_CONFIG } from '../build/config/server.js';
-import { agyCommandHook, agyHookArgv } from '../build/services/client-hooks.js';
+import { agyCommandHook, agyHookArgv, commandHook, hookArgv } from '../build/services/client-hooks.js';
+import { ownsProfile } from '../build/services/codex-integration.js';
+import { removeWorkspaceBinding } from '../build/services/workspace-setup.js';
 import { sessionStartContext } from '../build/services/session-context.js';
 import { setupFromTool } from '../build/core/setup-server.js';
 import { TaskService } from '../build/services/task-service.js';
 import { legacyV3 } from './legacy-doc-generations.mjs';
+
+const repo = fileURLToPath(new URL('../', import.meta.url));
+const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
+const missing = path => assert.rejects(lstat(path), { code: 'ENOENT' });
+const nodeRun = (args, options) => spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 15000, ...options });
+
+async function project(t) {
+  const root = await mkdtemp(join(tmpdir(), 'agy-r1-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const ssh = join(root, 'ssh.json');
+  await writeFile(ssh, JSON.stringify({ vm: { host: '127.0.0.1', port: 1, username: 'test', password: 'fixture' } }));
+  const setup = (clients, extra = {}) => setupFromTool({ localRoot: root, sshConfigFile: ssh, connectionName: 'vm',
+    remoteRoot: '/work', remoteStateDir: '/state', localStateDir: join(root, 'state'), clients, ...extra });
+  const update = async (clients, bindingName) => {
+    const args = { localRoot: root, bindingName };
+    const { revision } = await setupFromTool({ ...args, action: 'inspect' });
+    return setupFromTool({ ...args, action: 'update', revision, clients });
+  };
+  return { root, setup, update };
+}
+
+function cliOutput(cli, args, input, nodeFlags = []) {
+  const result = nodeRun([...nodeFlags, join(repo, 'build/cli', cli + '.js'), ...args], { input: JSON.stringify(input) });
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+async function withFsMock(method, replacement, run) {
+  const stub = mock.method(fs, method, replacement(fs[method]));
+  syncBuiltinESMExports();
+  try { return await run(); }
+  finally { stub.mock.restore(); syncBuiltinESMExports(); }
+}
+
+async function validateWithAgy(t, dir, name) {
+  const installed = process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'agy/bin/agy.exe');
+  const candidates = [installed, ...(process.env.PATH ?? '').split(delimiter).filter(Boolean).map(dir => join(dir, 'agy.exe'))];
+  let exe;
+  for (const candidate of candidates) {
+    if (!candidate || !await stat(candidate).then(info => info.isFile(), () => false)) continue;
+    if (candidate !== installed && spawnSync(candidate, ['plugin', 'validate', '--help'], { timeout: 10000 }).status !== 0) continue;
+    exe = candidate;
+    break;
+  }
+  if (!exe) return t.skip('agy.exe not installed');
+  const run = spawnSync(exe, ['plugin', 'validate', dir, '--strict', '--json'], { encoding: 'utf8', timeout: 20000 });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  const report = JSON.parse(run.stdout);
+  assert.equal(report.name, name);
+  assert.deepEqual(report.findings.filter(f => ['error', 'warning'].includes(f.severity)), []);
+  t.diagnostic(`AGY strict validation: ${report.name}, 0 errors, 0 warnings`);
+}
 
 function runHookCommand(command, inputObject) {
   const input = JSON.stringify(inputObject);
@@ -32,6 +86,217 @@ it('schema defaults to zcode, accepts 3 unique clients including agy, and reject
   assert.throws(() => clientsSchema.parse(['agy', 'agy']));
   assert.throws(() => clientsSchema.parse(['zcode', 'codex', 'agy', 'zcode']));
   assert.throws(() => clientSchema.parse('unknown'));
+});
+
+it('Windows PowerShell 5.1 passes smart apostrophes and Chinese paths through AGY and Codex unchanged', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows PowerShell 5.1 required');
+  const { root } = await project(t);
+  const script = join(root, 'O’Brien 中文 空格.cjs');
+  await writeFile(script, 'process.stdout.write(JSON.stringify(process.argv.slice(2)))');
+  const paths = ["O'Brien", 'O‘Brien', 'O’Brien', 'O‚Brien', 'O‛Brien'].map(name => join(root, name + ' 中文 空格'));
+  const argv = [process.execPath, script, ...paths];
+  const agy = agyCommandHook(argv, 'win32'), codex = commandHook(argv);
+  assert.deepEqual(agyHookArgv(agy), argv);
+  assert.deepEqual(hookArgv(codex), argv);
+  for (const command of [agy.command, codex.commandWindows]) {
+    const result = runHookCommand(command, {});
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), paths);
+  }
+});
+
+it('Lab_1 uses a distinct kebab-case name for its plugin directory, manifest, hooks and recovery MCP', async t => {
+  const { root, setup } = await project(t);
+  const pluginName = 'ssh-workspace-lab-1-' + createHash('sha256').update('Lab_1').digest('hex').slice(0, 8);
+  const { agyPluginNameForWorkspaceId: name } = await import('../build/services/agy-integration.js');
+  assert.equal(name('Lab_1'), pluginName);
+  assert.equal(name('lab-1'), 'ssh-workspace-lab-1');
+  assert.equal(name('lab--1'), 'ssh-workspace-lab--1', 'already valid names stay byte-for-byte');
+  assert.match(name('Lab__1--'), /^ssh-workspace-lab-1-[0-9a-f]{8}$/);
+  const a = await setup(['agy'], { workspaceId: 'Lab_1', bindingName: 'a' });
+  assert.ok(a.instructions.includes(pluginName + '_workspace'));
+  const b = await setup(['agy'], { workspaceId: 'lab-1', bindingName: 'b' });
+  const dir = join(root, '.agents/plugins', pluginName);
+  assert.equal((await readJson(join(dir, 'plugin.json'))).name, pluginName);
+  const hooks = await readJson(join(dir, 'hooks.json'));
+  assert.deepEqual(Object.keys(hooks), [pluginName]);
+  assert.equal((await readJson(join(dir, 'mcp_config.json'))).mcpServers.workspace.args.at(-1), a.profilePath);
+  assert.equal((await readJson(join(root, '.agents/plugins', b.serverName, 'plugin.json'))).name, b.serverName);
+  const recovery = cliOutput('recovery', ['--client=agy', '--workspace', a.profilePath],
+    { hookEventName: 'PreInvocation', cwd: root, conversationId: 'lab', invocationNum: 0 });
+  assert.ok(recovery.injectSteps[0].systemMessage.systemMessage.includes(pluginName + '_workspace'));
+  await t.test('AGY CLI strict validation of the generated Lab_1 workspace', st => validateWithAgy(st, dir, pluginName));
+});
+
+it('disable keeps user files but removes all three plugin files; nonempty manifestless directories cannot be claimed', async t => {
+  const { root, setup, update } = await project(t);
+  const { serverName } = await setup(['agy']);
+  const dir = join(root, '.agents/plugins', serverName);
+  await mkdir(join(dir, 'notes'));
+  await writeFile(join(dir, 'notes/user.txt'), 'mine');
+  const off = await update(['zcode']);
+  assert.match(off.note, /user files/i);
+  assert.deepEqual(await readdir(dir), ['notes']);
+  await assert.rejects(update(['agy']), { code: 'SETUP_CONFLICT', message: /plugin\.json/ });
+  assert.equal(await readFile(join(dir, 'notes/user.txt'), 'utf8'), 'mine');
+  await fs.rename(join(dir, 'notes'), join(root, 'notes'));
+  await update(['agy']); // An existing but empty directory is available.
+  await writeFile(join(dir, 'keep.txt'), 'keep');
+  const { revision } = await setupFromTool({ localRoot: root, action: 'inspect' });
+  const removed = await setupFromTool({ localRoot: root, action: 'remove', revision });
+  assert.match(removed.unhooked.agy.note, /user files/i);
+  assert.deepEqual(await readdir(dir), ['keep.txt']);
+});
+
+it('disable with custom MCP or hook entries retains a usable manifest and re-enables only into free slots', async t => {
+  const { root, setup, update } = await project(t);
+  const { serverName } = await setup(['agy']);
+  const dir = join(root, '.agents/plugins', serverName);
+  const mcp = join(dir, 'mcp_config.json'), hooks = join(dir, 'hooks.json');
+  const custom = { command: 'my-tool', args: [] };
+  const other = { SessionStart: [{ type: 'command', command: 'user-script' }] };
+  const m = await readJson(mcp), h = await readJson(hooks);
+  m.mcpServers.custom = custom; h.other = other;
+  await writeFile(mcp, JSON.stringify(m)); await writeFile(hooks, JSON.stringify(h));
+  await update(['zcode']);
+  assert.equal((await readJson(join(dir, 'plugin.json'))).name, serverName);
+  assert.deepEqual(await readJson(mcp), { mcpServers: { custom } });
+  assert.deepEqual(await readJson(hooks), { other });
+  // Both the MCP slot and the hook namespace are reserved. Don't adopt a foreign occupant.
+  await writeFile(mcp, JSON.stringify({ mcpServers: { custom, workspace: custom } }));
+  await assert.rejects(update(['agy']), { code: 'SETUP_CONFLICT' });
+  await writeFile(mcp, JSON.stringify({ mcpServers: { custom } }));
+  await writeFile(hooks, JSON.stringify({ other, [serverName]: other }));
+  await assert.rejects(update(['agy']), { code: 'SETUP_CONFLICT' });
+  await writeFile(hooks, JSON.stringify({ other, [serverName]: { SessionStart: [] } }));
+  await update(['agy']);
+  assert.deepEqual((await readJson(mcp)).mcpServers.custom, custom);
+  assert.deepEqual((await readJson(hooks)).other, other);
+  assert.equal((await readJson(hooks))[serverName].PreInvocation.length, 1);
+});
+
+it('disable removes generated files even when the two registration maps were already emptied', async t => {
+  const { root, setup, update } = await project(t);
+  const { serverName } = await setup(['agy']);
+  const dir = join(root, '.agents/plugins', serverName);
+  await writeFile(join(dir, 'mcp_config.json'), '{"mcpServers":{}}');
+  await writeFile(join(dir, 'hooks.json'), '{}');
+  await update(['zcode']);
+  await missing(dir);
+});
+
+it('different single-host bindings share one lastBinding decision and reject the same ID across hosts', async t => {
+  for (const [first, second] of [['agy', 'zcode'], ['zcode', 'agy'], ['codex', 'agy'], ['agy', 'codex']]) {
+    await t.test(first + ' then ' + second, async st => {
+      const { root, setup } = await project(st);
+      const a = await setup([first], { bindingName: 'a', workspaceId: 'Lab_1' });
+      await assert.rejects(setup([second], { bindingName: 'b', workspaceId: 'Lab_1' }), { code: 'SETUP_CONFLICT' });
+      await missing(join(root, '.ssh-mcp-workspace.b.json'));
+      const b = await setup([second], { bindingName: 'b', workspaceId: 'other' });
+      await writeFile(join(root, 'AGENTS.md'), legacyV3);
+      const preview = await removeWorkspaceBinding(a.profilePath);
+      assert.equal(preview.wouldRemove.lastBinding, false);
+      assert.equal((await removeWorkspaceBinding(a.profilePath, preview.revision)).lastBinding, false);
+      assert.equal(await readFile(join(root, 'AGENTS.md'), 'utf8'), legacyV3);
+      const last = await removeWorkspaceBinding(b.profilePath);
+      assert.equal(last.wouldRemove.lastBinding, true);
+      assert.equal((await removeWorkspaceBinding(b.profilePath, last.revision)).lastBinding, true);
+      await missing(join(root, 'AGENTS.md'));
+    });
+  }
+});
+
+it('lastBinding checks live registrations before reclaim even if another binding appeared during removal', async t => {
+  const { root, setup } = await project(t);
+  const { profilePath } = await setup(['zcode']);
+  await writeFile(join(root, 'AGENTS.md'), legacyV3);
+  const preview = await removeWorkspaceBinding(profilePath);
+  assert.equal(preview.wouldRemove.lastBinding, true);
+  const zcode = join(root, '.zcode/config.json');
+  const removed = await withFsMock('unlink', real => async path => {
+    await real(path);
+    if (path === profilePath) {
+      const config = await readJson(zcode);
+      config.mcp.servers['ssh-workspace-other'] = { command: 'node', args: ['index.js', '--workspace', 'other.json'] };
+      await writeFile(zcode, JSON.stringify(config));
+    }
+  }, () => removeWorkspaceBinding(profilePath, preview.revision));
+  assert.equal(removed.lastBinding, false);
+  assert.equal(await readFile(join(root, 'AGENTS.md'), 'utf8'), legacyV3);
+});
+
+it('lastBinding stays conservative for a sibling AGY plugin with only recovery hooks or unreadable hooks', async t => {
+  const { root, setup } = await project(t);
+  const a = await setup(['agy'], { bindingName: 'a' });
+  const b = await setup(['zcode'], { bindingName: 'b' });
+  const dir = join(root, '.agents/plugins', a.serverName);
+  await fs.unlink(join(dir, 'mcp_config.json'));
+  assert.equal((await removeWorkspaceBinding(b.profilePath)).wouldRemove.lastBinding, false);
+  await writeFile(join(dir, 'hooks.json'), '{broken');
+  assert.equal((await removeWorkspaceBinding(b.profilePath)).wouldRemove.lastBinding, false);
+  await writeFile(join(dir, 'hooks.json'), '{"user":{}}');
+  assert.equal((await removeWorkspaceBinding(b.profilePath)).wouldRemove.lastBinding, true, 'valid user-only plugin is not an SSH registration');
+});
+
+it('ownership checks the actual script operand rather than later arguments', async t => {
+  const { root } = await project(t), profile = join(root, 'workspace.json');
+  const flag = ['--workspace', profile];
+  assert.equal(await ownsProfile({ args: ['other.js', 'index.js', ...flag] }, profile), false);
+  assert.equal(await ownsProfile(commandHook(['node', 'other.js', 'recovery.js', ...flag]), profile), false);
+  assert.equal(await ownsProfile({ args: ['index.js', ...flag] }, profile), true);
+  assert.equal(await ownsProfile({ type: 'process', args: ['recovery.js', ...flag] }, profile), true);
+  assert.equal(await ownsProfile({ args: ['recovery.js', ...flag] }, profile), true, 'legacy script-first process hook');
+  assert.equal(await ownsProfile({ args: ['recovery.js', ...flag] }, profile, 'mcp'), false);
+  assert.equal(await ownsProfile(commandHook(['node', 'session-start.js', ...flag]), profile), true);
+});
+
+it('AGY follow-up skips a missing profile; both hook CLIs retain --client=agy format on argument errors', async t => {
+  const { root } = await project(t);
+  const args = ['--workspace', join(root, 'missing.json'), '--client=agy'];
+  const input = { hookEventName: 'PreInvocation', cwd: root, conversationId: 'c', invocationNum: 1 };
+  assert.deepEqual(cliOutput('recovery', args, input), {});
+  for (const cli of ['recovery', 'session-start']) {
+    const error = cliOutput(cli, [...args, '--unknown-flag'], input);
+    assert.ok(error.injectSteps[0].systemMessage.systemMessage);
+    assert.equal(error.hookSpecificOutput, undefined);
+  }
+});
+
+it('ZCode/Codex recovery keeps lexical cwd boundaries; AGY uses the real directory', async t => {
+  const { root, setup } = await project(t);
+  const projectDir = join(root, 'project'), external = join(root, 'external');
+  await mkdir(projectDir); await mkdir(external);
+  const cwd = join(projectDir, 'linked');
+  await symlink(external, cwd, process.platform === 'win32' ? 'junction' : 'dir');
+  const { profilePath } = await setup(['zcode', 'codex', 'agy'], { localRoot: projectDir });
+  for (const client of ['zcode', 'codex']) {
+    const output = cliOutput('recovery', ['--client', client, '--workspace', profilePath],
+      { hook_event_name: 'UserPromptSubmit', session_id: 'via-link', cwd });
+    assert.match(output.hookSpecificOutput.additionalContext, /via-link/);
+  }
+  assert.deepEqual(cliOutput('recovery', ['--client', 'agy', '--workspace', profilePath],
+    { hookEventName: 'PreInvocation', conversationId: 'via-link', cwd }), {});
+});
+
+it('unreadable AGY state injects normal guidance, but failed step-only persistence stays silent', async t => {
+  const { root, setup } = await project(t);
+  const { profilePath } = await setup(['agy']);
+  const args = ['--workspace', profilePath, '--client=agy'];
+  const input = { hookEventName: 'PreInvocation', conversationId: 'state', cwd: root, invocationNum: 0, initialNumSteps: 1 };
+  const config = await loadWorkspaceConfig(profilePath);
+  const state = join(identityStateDirectory(config.localStateDir, config.identity), 'agy-hooks',
+    createHash('sha256').update('state').digest('hex') + '.json');
+  assert.match(cliOutput('recovery', args, input).injectSteps[0].systemMessage.systemMessage, /MCP/);
+  // Force a late write error without relying on POSIX chmod or Windows share modes.
+  const fault = join(root, 'deny-state.mjs');
+  await writeFile(fault, "import fs from 'node:fs/promises'; import { syncBuiltinESMExports } from 'node:module';\n" +
+    "const rename = fs.rename; fs.rename = (a,b) => b === " + JSON.stringify(state) +
+    " ? Promise.reject(new Error('locked state')) : rename(a,b); syncBuiltinESMExports();");
+  assert.deepEqual(cliOutput('recovery', args, { ...input, initialNumSteps: 10 }, ['--import', pathToFileURL(fault).href]), {});
+  assert.equal((await readJson(state)).lastInitialNumSteps, 1);
+  const malformed = { ...await readJson(state), lastInitialNumSteps: 'bad' };
+  await writeFile(state, JSON.stringify(malformed));
+  assert.match(cliOutput('recovery', args, { ...input, initialNumSteps: 20 }).injectSteps[0].systemMessage.systemMessage, /MCP/);
 });
 
 it('agyCommandHook and agyHookArgv reject forged markers and survive Windows cmd /c UTF-8 round-trips', () => {
@@ -121,7 +386,7 @@ it('AGY-only integration creates isolated workspace plugin, ignores broken ZCode
     assert.deepEqual(inspected.config.clients, ['agy']);
     const removed = await setupFromTool({ action: 'remove', localRoot: root, revision: inspected.revision });
     assert.equal(removed.status, 'removed');
-    assert.equal(removed.lastBinding, true);
+    assert.equal(removed.lastBinding, false, 'unreadable other-host configs cannot authorize legacy doc cleanup');
     assert.deepEqual(removed.unhooked.agy, { mcpServerEntry: true, recoveryHooks: 1, sessionStartHooks: 1 });
     await assert.rejects(lstat(pluginDir), { code: 'ENOENT' });
     for (const [file, content] of preservedFiles) assert.equal(await readFile(file, 'utf8'), content);
@@ -181,7 +446,9 @@ it('AGY remove preserves custom MCP servers, custom hooks, and extra files insid
     const removed = await setupFromTool({ action: 'remove', localRoot: root, revision: inspected.revision });
     assert.equal(removed.status, 'removed');
     assert.equal(removed.lastBinding, true);
-    assert.deepEqual(removed.unhooked.agy, { mcpServerEntry: true, recoveryHooks: 1, sessionStartHooks: 1 });
+    const { note, ...counts } = removed.unhooked.agy;
+    assert.match(note, /user files/i);
+    assert.deepEqual(counts, { mcpServerEntry: true, recoveryHooks: 1, sessionStartHooks: 1 });
 
     // plugin.json, user MCP server, user hooks, and extra skill directory must remain.
     assert.ok(await readFile(join(pluginDir, 'plugin.json'), 'utf8'));
@@ -296,6 +563,77 @@ it('AGY integration rejects symlinks, foreign plugin collisions, invalid JSON, a
     assert.equal(squatRemoved.lastBinding, false);
     assert.ok(await readFile(mcpFile, 'utf8'));
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('saving a host switch rechecks parent links for both writes and deletes, and rolls back earlier saves', async t => {
+  for (const enabling of [true, false]) await t.test(enabling ? 'write' : 'delete', async st => {
+    const { root, setup, update } = await project(st);
+    await setup(enabling ? ['zcode'] : ['zcode', 'agy']);
+    const zcode = join(root, '.zcode/config.json'), before = await readFile(zcode, 'utf8');
+    const parent = join(root, '.agents');
+    let afterFirstSave = false, caught = false;
+    await withFsMock('rename', real => async (from, to) => {
+      await real(from, to);
+      if (to === zcode) afterFirstSave = true;
+    }, () => withFsMock('lstat', real => async (path, ...args) => {
+      if (path === parent && afterFirstSave) {
+        caught = true;
+        return { isSymbolicLink: () => true, isDirectory: () => false };
+      }
+      return real(path, ...args);
+    }, () => assert.rejects(update(enabling ? ['agy'] : ['codex']), { code: 'SETUP_INVALID_PATH' })));
+    assert.equal(caught, true);
+    assert.equal(await readFile(zcode, 'utf8'), before);
+    assert.deepEqual((await setupFromTool({ action: 'inspect', localRoot: root })).config.clients,
+      enabling ? ['zcode'] : ['zcode', 'agy']);
+  });
+});
+
+it('deletion compares the opened file to the current directory entry before unlink', async t => {
+  const { root, setup, update } = await project(t);
+  const { serverName } = await setup(['agy']);
+  const dir = join(root, '.agents/plugins', serverName);
+  const target = join(dir, 'hooks.json');
+  let replaced = false;
+  await withFsMock('open', real => async (path, flags, ...rest) => {
+    const handle = await real(path, flags, ...rest);
+    if (path === target && !replaced) {
+      const read = handle.readFile.bind(handle);
+      handle.readFile = async (...args) => {
+        const original = await read(...args);
+        // Editing through another handle also works on Windows, where renaming
+        // over the open destination may be refused before it reaches our CAS.
+        await writeFile(target, '{"user":"edited during save"}\n');
+        replaced = true;
+        return original;
+      };
+    }
+    return handle;
+  }, () => assert.rejects(update(['zcode']), { code: 'SETUP_CONFLICT' }));
+  assert.equal(replaced, true);
+  assert.equal((await readJson(target)).user, 'edited during save');
+  assert.ok((await readJson(join(dir, 'mcp_config.json'))).mcpServers.workspace);
+  assert.deepEqual((await setupFromTool({ action: 'inspect', localRoot: root })).config.clients, ['agy']);
+});
+
+it('rmdir is best effort and happens after the profile update or removal commits', async t => {
+  for (const remove of [false, true]) await t.test(remove ? 'remove' : 'update', async st => {
+    const { root, setup, update } = await project(st);
+    const { serverName, profilePath } = await setup(['agy']);
+    const dir = join(root, '.agents/plugins', serverName);
+    const { revision } = await removeWorkspaceBinding(profilePath);
+    let profileAtCleanup;
+    await withFsMock('rmdir', real => async (path, ...args) => {
+      if (path !== dir) return real(path, ...args);
+      profileAtCleanup = await readJson(profilePath).then(p => p.clients, e => e.code);
+      throw Object.assign(new Error('directory busy'), { code: 'EBUSY' });
+    }, async () => {
+      const out = remove ? await removeWorkspaceBinding(profilePath, revision) : await update(['zcode']);
+      assert.equal(out.status, remove ? 'removed' : 'updated');
+    });
+    assert.deepEqual(profileAtCleanup, remove ? 'ENOENT' : ['zcode']);
+    assert.deepEqual(await readdir(dir), []);
+  });
 });
 
 it('AGY PreInvocation recovery hook runs via shell, deduplicates within turns, re-injects on config/pending/step-reset, and formats errors as injectSteps', async () => {
@@ -462,20 +800,98 @@ it('AGY SessionStart scans only AGENTS.md and .agents/skills and outputs injectS
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-it('install-agy-plugin builds a self-contained AGY global plugin that validates and shakes hands over MCP', async () => {
+// Keep destructive refusal cases on a miniature disposable source tree, never on the checkout.
+async function installerFixture(t) {
+  const { root } = await project(t);
+  const src = join(root, 'source');
+  for (const dir of ['scripts', 'build', 'node_modules/demo', 'plugin-skills/setup/scripts']) {
+    await mkdir(join(src, dir), { recursive: true });
+  }
+  await fs.copyFile(join(repo, 'scripts/install-agy-plugin.mjs'), join(src, 'scripts/install-agy-plugin.mjs'));
+  for (const [file, text] of Object.entries({ 'build/index.js': 'new build', 'node_modules/demo/data': 'new deps',
+    'plugin-skills/setup/scripts/set-default-config.mjs': '// new skill', 'package.json': '{"version":"2.0.0"}',
+    'package-lock.json': '{"packages":{"node_modules/demo":{}}}' })) await writeFile(join(src, file), text);
+  const run = (target, options = [], nodeFlags = []) => nodeRun([...nodeFlags, join(src, 'scripts/install-agy-plugin.mjs'),
+    '--target', target, ...options], { cwd: src });
+  return { root, src, run };
+}
+
+it('installer refuses overlapping targets, linked ancestors and non-owned directories even in dry-run', async t => {
+  const { root, src, run } = await installerFixture(t);
+  const foreign = join(root, 'foreign'), linked = join(root, 'linked'), owned = join(root, 'owned');
+  await mkdir(foreign); await writeFile(join(foreign, 'mine'), 'keep');
+  await symlink(foreign, linked, process.platform === 'win32' ? 'junction' : 'dir');
+  await mkdir(owned); await writeFile(join(owned, 'plugin.json'), '{"name":"ssh-mcp-server"}');
+  await mkdir(join(owned, 'skills/ssh-mcp-setup'), { recursive: true });
+  await symlink(foreign, join(owned, 'skills/ssh-mcp-setup/scripts'), process.platform === 'win32' ? 'junction' : 'dir');
+  for (const options of [['--dry-run'], []]) {
+    for (const [path, reason] of [['.', /source/i], [join(src, 'child'), /source/i], [root, /source/i],
+      [join(linked, 'child'), /link|junction/i], [owned, /link|junction/i], [foreign, /plugin\.json|owned/i]]) {
+      const result = run(path, options);
+      assert.equal(result.status, 1, path + ': ' + result.stdout);
+      assert.match(result.stderr, reason);
+    }
+  }
+  for (const manifest of ['{invalid', '{"name":"other"}']) {
+    await writeFile(join(foreign, 'plugin.json'), manifest);
+    assert.equal(run(foreign).status, 1);
+    assert.equal(await readFile(join(foreign, 'plugin.json'), 'utf8'), manifest);
+  }
+  assert.equal(await readFile(join(foreign, 'mine'), 'utf8'), 'keep');
+  await missing(join(src, 'child')); await missing(join(foreign, 'child'));
+});
+
+it('installer restores the previous runtime pair when the second staged directory cannot be published', async t => {
+  const { root, run } = await installerFixture(t);
+  const target = join(root, 'installed');
+  assert.equal(run(target).status, 0);
+  await writeFile(join(target, 'build/index.js'), 'old build');
+  await writeFile(join(target, 'node_modules/demo/data'), 'old deps');
+  const before = await readFile(join(target, 'plugin.json'), 'utf8');
+  const fault = join(root, 'fail-publish.mjs');
+  await writeFile(fault, "import fs from 'node:fs/promises'; import {syncBuiltinESMExports} from 'node:module';\n" +
+    "let failed = false; const rename = fs.rename; fs.rename = async (a,b) => { if (!failed && b === " +
+    JSON.stringify(join(target, 'node_modules')) + ") { failed = true; throw new Error('fixture publish failure'); }" +
+    " return rename(a,b); }; syncBuiltinESMExports();");
+  const result = run(target, [], ['--import', pathToFileURL(fault).href]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /fixture publish failure/);
+  assert.equal(await readFile(join(target, 'build/index.js'), 'utf8'), 'old build');
+  assert.equal(await readFile(join(target, 'node_modules/demo/data'), 'utf8'), 'old deps');
+  assert.equal(await readFile(join(target, 'plugin.json'), 'utf8'), before);
+});
+
+it('offline package installs a self-contained AGY global plugin that validates and shakes hands over MCP', async t => {
   const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-install-agy-'));
   const target = join(root, 'plugin');
-  const script = fileURLToPath(new URL('../scripts/install-agy-plugin.mjs', import.meta.url));
+  const packed = join(root, 'offline');
+  const script = join(packed, 'scripts/install-agy-plugin.mjs');
   const defaultsPath = join(root, 'defaults.json');
   try {
+    const pack = nodeRun([join(repo, 'scripts/package-offline.mjs'), '--output', packed], { timeout: 180000 });
+    assert.equal(pack.status, 0, pack.stderr || pack.error?.message);
+    const manifest = await readJson(join(packed, 'MANIFEST.json'));
+    for (const file of ['package-lock.json', 'scripts/install-agy-plugin.mjs', 'plugin-skills/setup/scripts/set-default-config.mjs']) {
+      assert.equal(manifest.files.find(f => f.path === file)?.bytes, (await stat(join(packed, file))).size);
+    }
+    const runtime = join(packed, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node');
+    const dry = spawnSync(runtime, [script, '--target', target, '--dry-run'], { encoding: 'utf8' });
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.equal(JSON.parse(dry.stdout).dryRun, true);
+    await missing(target);
     const ssh = join(root, 'ssh.json');
     await writeFile(ssh, JSON.stringify({ lab: { host: '127.0.0.1', port: 22, username: 'test', password: 'secret' } }));
-    const install = spawnSync(process.execPath, [script, '--target', target, '--config-file', ssh], { encoding: 'utf8', timeout: 30000 });
+    const install = spawnSync(runtime, [script, '--target', target, '--config-file', ssh], { encoding: 'utf8', timeout: 60000 });
     assert.equal(install.status, 0, install.stdout + '\n' + install.stderr);
 
     const plugin = JSON.parse(await readFile(join(target, 'plugin.json'), 'utf8'));
     assert.equal(plugin.name, 'ssh-mcp-server');
     assert.equal(plugin.version, SERVER_CONFIG.version);
+    assert.equal(plugin.logo, 'assets/logo.svg');
+    const logoSvg = await readFile(join(target, 'assets/logo.svg'), 'utf8');
+    assert.match(logoSvg, /^<svg\b/);
+    assert.match(logoSvg, /#16A34A/);
+    await t.test('AGY CLI strict validation of the installed global plugin', st => validateWithAgy(st, target, plugin.name));
     const mcpConfig = JSON.parse(await readFile(join(target, 'mcp_config.json'), 'utf8'));
     assert.equal(mcpConfig.mcpServers.setup.args[0], '${PLUGIN_ROOT}/build/index.js');
     assert.deepEqual(mcpConfig.mcpServers.setup.args.slice(1), ['--setup', '--config-file', ssh]);
@@ -492,9 +908,12 @@ it('install-agy-plugin builds a self-contained AGY global plugin that validates 
 
     // Preserve unrelated user files across idempotent reinstall.
     await writeFile(join(target, 'user-note.txt'), 'keep me');
-    const reinstall = spawnSync(process.execPath, [script, '--target', target, '--config-file', ssh], { encoding: 'utf8', timeout: 30000 });
+    const userSkill = join(target, 'skills/ssh-mcp-setup/scripts/user-note.txt');
+    await writeFile(userSkill, 'keep skill addition');
+    const reinstall = spawnSync(runtime, [script, '--target', target, '--config-file', ssh], { encoding: 'utf8', timeout: 60000 });
     assert.equal(reinstall.status, 0, reinstall.stderr);
     assert.equal(await readFile(join(target, 'user-note.txt'), 'utf8'), 'keep me');
+    assert.equal(await readFile(userSkill, 'utf8'), 'keep skill addition');
 
     // Reject symlink target.
     const symlinkTarget = join(root, 'linked-target');

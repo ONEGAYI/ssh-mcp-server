@@ -1,14 +1,14 @@
 import { link, lstat, mkdir, open, readFile, realpath, rename, rm, rmdir, unlink } from "node:fs/promises";
 import { randomUUID, createHash } from "node:crypto";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { identityStateDirectory, loadWorkspaceConfig, profileSchema, serverNameForWorkspaceId, WorkspaceConfig } from "../config/workspace.js";
+import { agyPluginNameForWorkspaceId, identityStateDirectory, loadWorkspaceConfig, profileSchema, serverNameForWorkspaceId, WorkspaceConfig } from "../config/workspace.js";
 import { TaskService } from "./task-service.js";
 import { TransferService } from "./transfer-service.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 import { WorkspaceClient } from "../config/workspace.js";
-import { IntegrationWrite, ownsProfile, planCodexIntegration } from "./codex-integration.js";
-import { planAgyIntegration } from "./agy-integration.js";
+import { IntegrationWrite, ownsProfile, planCodexIntegration, readCodexConfig } from "./codex-integration.js";
+import { hasAgyWorkspaceBinding, planAgyIntegration, readAgyWorkspaceSlot } from "./agy-integration.js";
 
 async function readOptional(path: string): Promise<string | undefined> {
   try { return await readFile(path, "utf8"); }
@@ -19,10 +19,29 @@ export function revisionOf(content: string): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
-export async function writeAtomic(path: string, content: string, expected?: string): Promise<void> {
-  try {
-    if ((await lstat(path)).isSymbolicLink()) throw new RemoteAgentError("SETUP_INVALID_PATH", "Setup will not replace a linked configuration file");
-  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+/** Check each existing component in order without following a junction to inspect its children. */
+async function checkIntegrationPath(localRoot: string, path: string, directory = false) {
+  const root = resolve(localRoot);
+  const sub = relative(root, path);
+  if (!sub || isAbsolute(sub) || sub === ".." || sub.startsWith(".." + sep)) {
+    throw new RemoteAgentError("SETUP_INVALID_PATH", "Integration target must be inside the project root");
+  }
+  let current = root;
+  const parts = sub.split(sep);
+  for (let i = 0; i <= parts.length; i++) {
+    try {
+      const info = await lstat(current);
+      const expectDirectory = i < parts.length || directory;
+      if (info.isSymbolicLink() || !(expectDirectory ? info.isDirectory() : info.isFile())) {
+        throw new RemoteAgentError("SETUP_INVALID_PATH", "Expected an unlinked integration path: " + current);
+      }
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+    if (i < parts.length) current = join(current, parts[i]);
+  }
+}
+
+export async function writeAtomic(path: string, content: string, expected?: string, localRoot = dirname(path)): Promise<void> {
+  await checkIntegrationPath(localRoot, path);
   const before = await readOptional(path);
   if (before !== expected) throw new RemoteAgentError("SETUP_CONFLICT", "Configuration changed; inspect it and retry setup");
   if (before === content) return;
@@ -30,6 +49,7 @@ export async function writeAtomic(path: string, content: string, expected?: stri
   try {
     const stream = await open(temporary, "wx", 0o600);
     try { await stream.writeFile(content); await stream.sync(); } finally { await stream.close(); }
+    await checkIntegrationPath(localRoot, path);
     if (await readOptional(path) !== before) throw new RemoteAgentError("SETUP_CONFLICT", "Configuration changed before saving; retry setup");
     if (before === undefined) {
       try { await link(temporary, path); }
@@ -38,25 +58,34 @@ export async function writeAtomic(path: string, content: string, expected?: stri
         throw error;
       }
     } else await rename(temporary, path);
-  } finally { await unlink(temporary).catch(error => { if (error.code !== "ENOENT") throw error; }); }
+  } finally {
+    await checkIntegrationPath(localRoot, temporary);
+    await unlink(temporary).catch(error => { if (error.code !== "ENOENT") throw error; });
+  }
 }
 
-async function deleteAtomic(path: string, expected?: string): Promise<boolean> {
+async function deleteAtomic(localRoot: string, path: string, expected?: string): Promise<boolean> {
+  const conflict = () => new RemoteAgentError("SETUP_CONFLICT", "Configuration changed before deleting; inspect it and retry setup");
   try {
-    if ((await lstat(path)).isSymbolicLink()) throw new RemoteAgentError("SETUP_INVALID_PATH", "Setup will not delete a linked configuration file");
+    await checkIntegrationPath(localRoot, path);
+    const file = await open(path, "r");
+    try {
+      // Compare the planned bytes on an open handle. Immediately before unlink,
+      // recheck the parent chain and that the name still denotes the unchanged
+      // file we read. Node has no atomic compare-and-unlink syscall.
+      const before = await file.stat({ bigint: true });
+      if (!before.isFile() || await file.readFile("utf8") !== expected) throw conflict();
+      await checkIntegrationPath(localRoot, path);
+      const current = await lstat(path, { bigint: true });
+      if (current.dev !== before.dev || current.ino !== before.ino || current.size !== before.size ||
+          current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs) throw conflict();
+      await unlink(path);
+    } finally { await file.close(); }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      if (expected !== undefined) throw new RemoteAgentError("SETUP_CONFLICT", "Configuration changed; inspect it and retry setup");
+      if (expected !== undefined) throw conflict();
       return false;
     }
-    throw error;
-  }
-  const before = await readOptional(path);
-  if (before !== expected) throw new RemoteAgentError("SETUP_CONFLICT", "Configuration changed; inspect it and retry setup");
-  if (before === undefined) return false;
-  try { await unlink(path); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new RemoteAgentError("SETUP_CONFLICT", "Configuration changed before deleting; retry setup");
     throw error;
   }
   return true;
@@ -64,15 +93,16 @@ async function deleteAtomic(path: string, expected?: string): Promise<boolean> {
 
 /** A host switch changes several files. Restore only writes still containing
  * our exact output; concurrent edits are reported rather than overwritten. */
-async function applyIntegrationWrites(writes: IntegrationWrite[]) {
+async function applyIntegrationWrites(localRoot: string, writes: IntegrationWrite[]) {
   const saved: IntegrationWrite[] = [];
   try {
     for (const write of writes) {
       if (write.content === undefined) {
-        if (await deleteAtomic(write.path, write.original)) saved.push(write);
+        if (await deleteAtomic(localRoot, write.path, write.original)) saved.push(write);
       } else {
+        await checkIntegrationPath(localRoot, write.path);
         await mkdir(dirname(write.path), { recursive: true });
-        await writeAtomic(write.path, write.content, write.original);
+        await writeAtomic(write.path, write.content, write.original, localRoot);
         if (write.content !== write.original) saved.push(write);
       }
     }
@@ -81,12 +111,12 @@ async function applyIntegrationWrites(writes: IntegrationWrite[]) {
     for (const write of saved.reverse()) {
       try {
         if (write.content === undefined) {
-          if (write.original !== undefined) await writeAtomic(write.path, write.original, undefined);
+          // Restore a deletion only while the slot is still absent (exclusive link on create).
+          if (write.original !== undefined) await writeAtomic(write.path, write.original, undefined, localRoot);
         } else if (write.original !== undefined) {
-          await writeAtomic(write.path, write.original, write.content);
+          await writeAtomic(write.path, write.original, write.content, localRoot);
         } else {
-          if (await readOptional(write.path) !== write.content) throw new RemoteAgentError("SETUP_CONFLICT", "Configuration changed before rollback");
-          await unlink(write.path);
+          await deleteAtomic(localRoot, write.path, write.content);
         }
       } catch (rollbackError) {
         failures.push(`${write.path} (${(rollbackError as NodeJS.ErrnoException).code ?? "unknown"})`);
@@ -97,13 +127,10 @@ async function applyIntegrationWrites(writes: IntegrationWrite[]) {
   }
 }
 
-async function cleanupEmptyDirectories(dirs: string[]) {
+async function cleanupEmptyDirectories(localRoot: string, dirs: string[]) {
   for (const dir of dirs) {
-    try { await rmdir(dir); }
-    catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
-    }
+    // Post-commit housekeeping only. A busy or user-populated directory is safe to leave.
+    try { await checkIntegrationPath(localRoot, dir, true); await rmdir(dir); } catch { /* keep directory */ }
   }
 }
 
@@ -119,17 +146,25 @@ export interface IntegrationProfile {
 
 /** Reads and structurally validates the project ZCode config; setup merges into
  * it and remove unhooks from it, so both surfaces enforce the same shape. */
-async function readProjectConfig(configPath: string): Promise<{ original: string | undefined; config: Record<string, any> }> {
-  try {
-    if ((await lstat(dirname(configPath))).isSymbolicLink()) throw new RemoteAgentError("SETUP_INVALID_PATH", "The project's .zcode directory must not be a symlink or junction");
-  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+async function readZcodeConfig(configPath: string): Promise<{ original: string | undefined; config: Record<string, any> }> {
+  await checkIntegrationPath(dirname(dirname(configPath)), configPath);
   const original = await readOptional(configPath);
   let config: Record<string, any>;
   try {
     config = original === undefined ? {} : JSON.parse(original);
     if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error();
   } catch { throw new RemoteAgentError("SETUP_INVALID_CONFIG", "The existing project ZCode config is not a JSON object; it was not overwritten"); }
-  for (const section of [config.mcp, config.mcp?.servers, config.hooks, config.hooks?.events]) {
+  for (const section of [config.mcp, config.mcp?.servers]) {
+    if (section !== undefined && (!section || typeof section !== "object" || Array.isArray(section))) {
+      throw new RemoteAgentError("SETUP_INVALID_CONFIG", "Existing ZCode MCP sections must be JSON objects");
+    }
+  }
+  return { original, config };
+}
+
+async function readProjectConfig(configPath: string) {
+  const { original, config } = await readZcodeConfig(configPath);
+  for (const section of [config.hooks, config.hooks?.events]) {
     if (section !== undefined && (!section || typeof section !== "object" || Array.isArray(section))) {
       throw new RemoteAgentError("SETUP_INVALID_CONFIG", "Existing MCP and hook configuration sections must be JSON objects");
     }
@@ -143,6 +178,19 @@ async function readProjectConfig(configPath: string): Promise<{ original: string
   return { original, config };
 }
 
+const registered = (servers: unknown) => Object.keys(servers ?? {}).some(name => name.startsWith("ssh-workspace-"));
+
+/** Managed hosts supply their post-removal plans; inventory the other hosts read-only.
+ * An unreadable inventory cannot authorize deletion of project-wide legacy docs. */
+async function lastProjectBinding(root: string, projected: Partial<Record<WorkspaceClient, boolean>> = {}) {
+  const free = await Promise.all([
+    projected.zcode ?? readZcodeConfig(join(root, ".zcode", "config.json")).then(({ config }) => !registered(config.mcp?.servers)).catch(() => false),
+    projected.codex ?? readCodexConfig(join(root, ".codex", "config.toml")).then(({ parsed }) => !registered(parsed.mcp_servers)).catch(() => false),
+    projected.agy ?? hasAgyWorkspaceBinding(root).then(found => !found).catch(() => false),
+  ]);
+  return free.every(Boolean);
+}
+
 export async function setupWorkspaceIntegration(profile: IntegrationProfile, apply: boolean, profileWrite?: IntegrationWrite) {
   const buildRoot = fileURLToPath(new URL("../", import.meta.url));
   const configPath = join(profile.localRoot, ".zcode", "config.json");
@@ -154,6 +202,19 @@ export async function setupWorkspaceIntegration(profile: IntegrationProfile, app
   const agy = clients.includes("agy") || profile.previousClients?.includes("agy")
     ? await planAgyIntegration(profile, clients.includes("agy")) : undefined;
   const serverName = serverNameForWorkspaceId(profile.workspaceId);
+  // Don't require repair of an unrelated host config. Do reject any readable
+  // same-name registration for another profile before writing to the selected hosts.
+  const otherSlots = await Promise.all([
+    manageZcode ? undefined : readZcodeConfig(configPath).then(({ config }) => config.mcp?.servers?.[serverName]).catch(() => undefined),
+    codex ? undefined : readCodexConfig(join(profile.localRoot, ".codex", "config.toml"))
+      .then(({ parsed }) => (parsed.mcp_servers as Record<string, unknown> | undefined)?.[serverName]).catch(() => undefined),
+    agy ? undefined : readAgyWorkspaceSlot(profile.localRoot, profile.workspaceId).catch(() => undefined),
+  ]);
+  for (const slot of otherSlots) {
+    if (slot !== undefined && !await ownsProfile(slot, profile.profilePath, "mcp")) {
+      throw new RemoteAgentError("SETUP_CONFLICT", "Another host already uses this workspaceId for a different profile: " + serverName);
+    }
+  }
   const events = config.hooks?.events ?? {};
   for (const event of ["UserPromptSubmit", "SessionStart"]) {
     const hook = { type: "process", command: process.execPath,
@@ -164,7 +225,7 @@ export async function setupWorkspaceIntegration(profile: IntegrationProfile, app
     for (const group of events[event] ?? []) {
       const kept = [];
       for (const candidate of group.hooks) {
-        if (await ownsProfile(candidate, profile.profilePath)) {
+        if (await ownsProfile(candidate, profile.profilePath, "hook")) {
           if (clients.includes("zcode") && !placed) { kept.push(hook); placed = true; }
         } else kept.push(candidate);
       }
@@ -175,7 +236,7 @@ export async function setupWorkspaceIntegration(profile: IntegrationProfile, app
   }
   const mcpServer = { command: process.execPath, args: [join(buildRoot, "index.js"), "--workspace", profile.profilePath] };
   const previous = config.mcp?.servers?.[serverName];
-  if (previous && !await ownsProfile(previous, profile.profilePath)) {
+  if (previous !== undefined && !await ownsProfile(previous, profile.profilePath, "mcp")) {
     throw new RemoteAgentError("SETUP_CONFLICT", "A different MCP server already uses the generated name; choose another workspaceId");
   }
   const servers = { ...config.mcp?.servers };
@@ -196,15 +257,18 @@ export async function setupWorkspaceIntegration(profile: IntegrationProfile, app
       ...(agy?.writes ?? []),
       ...(profileWrite ? [profileWrite] : []),
     ];
-    await applyIntegrationWrites(writes);
-    await cleanupEmptyDirectories(agy?.cleanupDirs ?? []);
+    await applyIntegrationWrites(profile.localRoot, writes);
+    await cleanupEmptyDirectories(profile.localRoot, agy?.cleanupDirs ?? []);
     if (!profileWrite) legacyDocs = await cleanupLegacyGeneratedDocs(profile.localRoot);
   }
   return { applied: apply, configPath, config: updated, serverName, mcpServer,
     clients, ...(codex ? { codex: { configPath: codex.configPath, hooksPath: codex.hooksPath } } : {}),
-    ...(agy ? { agy: { pluginDir: agy.pluginDir, pluginManifestPath: agy.pluginManifestPath, mcpConfigPath: agy.mcpConfigPath, hooksPath: agy.hooksPath } } : {}),
+    ...(agy ? { agy: { pluginDir: agy.pluginDir, pluginManifestPath: agy.pluginManifestPath, mcpConfigPath: agy.mcpConfigPath, hooksPath: agy.hooksPath,
+      ...(agy.note ? { note: agy.note } : {}) } } : {}),
     ...(legacyDocs ? { legacyDocs } : {}),
-    note: "Project integration is prepared. Reopen or reload the project to load new MCP and hooks. Review and trust hooks in each selected client (Codex: /hooks and project trust). ZCode integration targets the user's verified 3.14.x project-hook support; versions ignoring project hooks need another supported registration source. AGY integration writes a self-contained workspace plugin under .agents/plugins/ssh-workspace-*/ exposing <serverName>_workspace. No global config was changed. Suggest adding .ssh-mcp-*.json and .agents/plugins/ssh-workspace-*/ to .gitignore; setup does not edit .gitignore." };
+    note: "Project integration is prepared. Reopen or reload the project to load new MCP and hooks. Review and trust hooks in each selected client (Codex: /hooks and project trust). ZCode integration targets the user's verified 3.14.x project-hook support; versions ignoring project hooks need another supported registration source." +
+      (clients.includes("agy") ? ` AGY workspace MCP: ${agyPluginNameForWorkspaceId(profile.workspaceId)}_workspace.` : "") +
+      " No global config was changed. Suggest adding .ssh-mcp-*.json and .agents/plugins/ssh-workspace-*/ to .gitignore; setup does not edit .gitignore." };
 }
 
 /** Frozen history of every markdown generation configure ever wrote. Never extend
@@ -289,28 +353,12 @@ export async function cleanupLegacyGeneratedDocs(localRoot: string): Promise<Leg
 // the remote_setup MCP tool and the manual CLI. Zero SSH connections: remote
 // state is only reported, never touched.
 
-const WORKSPACE_FLAG = "--workspace";
-
 /** True when both strings name the same file on disk: the exact text configure
  * wrote, or any spelling that still resolves to it (case on Windows, a link). */
 async function samePath(candidate: string, target: string): Promise<boolean> {
   if (candidate === target) return true;
   try { return await realpath(candidate) === await realpath(target); }
   catch { return false; }
-}
-
-/** Matches the MCP server entry and recovery hook configure generated for this
- * profile: an executor whose basename is one of ours, our --workspace flag,
- * and a path naming this profile. The command itself is deliberately not
- * compared (a moved build root or a different node install still matches);
- * the --workspace target naming this exact profile is the real anchor. */
-async function refersToProfile(entry: any, profilePath: string): Promise<boolean> {
-  if (!entry || !Array.isArray(entry.args)) return false;
-  const at = entry.args.indexOf(WORKSPACE_FLAG);
-  if (at < 0 || at + 1 >= entry.args.length || typeof entry.args[at + 1] !== "string") return false;
-  const executor = typeof entry.args[0] === "string" ? basename(entry.args[0]) : "";
-  if (executor !== "index.js" && executor !== "recovery.js" && executor !== "session-start.js") return false;
-  return await samePath(entry.args[at + 1], profilePath);
 }
 
 export interface RemovalPending {
@@ -351,7 +399,7 @@ async function planUnhook(projectConfig: Record<string, any>, config: WorkspaceC
   let mcpServerEntry = false;
   let note: string | undefined;
   if (projectConfig.mcp?.servers?.[serverName] !== undefined) {
-    if (await refersToProfile(projectConfig.mcp.servers[serverName], profilePath)) {
+    if (await ownsProfile(projectConfig.mcp.servers[serverName], profilePath, "mcp")) {
       const servers = { ...projectConfig.mcp.servers };
       delete servers[serverName];
       projectConfig.mcp = { ...projectConfig.mcp, servers };
@@ -371,7 +419,7 @@ async function planUnhook(projectConfig: Record<string, any>, config: WorkspaceC
     for (const group of groups) {
       const hooks: typeof group.hooks = [];
       for (const hook of group.hooks) {
-        if (await refersToProfile(hook, profilePath)) { if (event === "UserPromptSubmit") recoveryHooks++; else sessionStartHooks++; }
+        if (await ownsProfile(hook, profilePath, "hook")) { if (event === "UserPromptSubmit") recoveryHooks++; else sessionStartHooks++; }
         else hooks.push(hook);
       }
       // A group that still holds foreign hooks keeps them; emptied groups drop.
@@ -464,11 +512,13 @@ export async function removeWorkspaceBinding(profilePath: string, revision?: str
   const agyReport = agy ? { mcpServerEntry: agy.mcpServerEntry, recoveryHooks: agy.recoveryHooks,
     sessionStartHooks: agy.sessionStartHooks, ...(agy.note ? { note: agy.note } : {}) } : undefined;
 
+  const manageZcode = config.clients.includes("zcode");
+  const { original, config: projectConfig } = manageZcode ? await readProjectConfig(configPath) : { original: undefined, config: {} };
+  const plan = await planUnhook(projectConfig, config, absolute);
+  const projected = { zcode: manageZcode ? plan.lastBinding : undefined, codex: codex?.lastBinding, agy: agy?.lastBinding };
+  const notes = [plan.note, agy?.note].filter(Boolean);
+  const combinedNote = notes.length ? notes.join("; ") : undefined;
   if (revision === undefined) {
-    const { config: projectConfig } = config.clients.includes("zcode") ? await readProjectConfig(configPath) : { config: {} };
-    const plan = await planUnhook(projectConfig, config, absolute);
-    const notes = [plan.note, agy?.note].filter(Boolean);
-    const combinedNote = notes.length ? notes.join("; ") : undefined;
     return {
       status: "removal_preview", revision: revisionOf(content), profilePath: absolute,
       ...(config.bindingName ? { bindingName: config.bindingName } : {}),
@@ -481,7 +531,7 @@ export async function removeWorkspaceBinding(profilePath: string, revision?: str
         ...(codexReport ? { codex: codexReport } : {}),
         ...(agyReport ? { agy: agyReport } : {}),
         connectionFile: { path: config.sshConfigFile, generated },
-        localStateDir: statePath, lastBinding: plan.lastBinding && (codex?.lastBinding ?? true) && (agy?.lastBinding ?? true),
+        localStateDir: statePath, lastBinding: await lastProjectBinding(config.localRoot, projected),
       },
       instructions: "Pass this revision back to execute the removal. Blocked until every pending task and transfer is acknowledged; registryIssues list local registration defects worth checking first. Close other sessions and MCP servers still using this binding before removing — registrations they create during removal would be deleted or orphaned. No SSH connection is ever made.",
     };
@@ -497,8 +547,6 @@ export async function removeWorkspaceBinding(profilePath: string, revision?: str
   // Surgery order (issue #28): unhook first so the recovery hook never runs
   // against a deleted profile, then delete the profile, then the generated
   // connection file and the local identity state directory.
-  const { original, config: projectConfig } = config.clients.includes("zcode") ? await readProjectConfig(configPath) : { original: undefined, config: {} };
-  const plan = await planUnhook(projectConfig, config, absolute);
   // Close the inspect-to-delete window as far as cheaply possible (the same
   // before-check writeAtomic uses): a profile rewritten behind our back
   // aborts here, before any mutation has happened.
@@ -512,14 +560,14 @@ export async function removeWorkspaceBinding(profilePath: string, revision?: str
     ...(codex?.writes ?? []),
     ...(agy?.writes ?? []),
   ];
-  await applyIntegrationWrites(unhookWrites);
-  await cleanupEmptyDirectories(agy?.cleanupDirs ?? []);
+  await applyIntegrationWrites(config.localRoot, unhookWrites);
   try { await unlink(absolute); }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "ENOENT") throw new RemoteAgentError("SETUP_REMOVE_PARTIAL",
       `The project integration was unhooked, but the profile could not be deleted (${code ?? "unknown"}): ${absolute}. Close whatever holds it and retry remove with the same revision; the generated connection file and local state directory were left in place.`);
   }
+  await cleanupEmptyDirectories(config.localRoot, agy?.cleanupDirs ?? []);
   let connectionFile: RemoveOutcome["connectionFile"];
   if (!generated) {
     connectionFile = { path: config.sshConfigFile, removed: false,
@@ -538,7 +586,9 @@ export async function removeWorkspaceBinding(profilePath: string, revision?: str
     const code = (error as NodeJS.ErrnoException).code;
     localState = { path: statePath, removed: false, reason: `delete failed (${code ?? "unknown"}); remove the directory manually once nothing holds it` };
   }
-  const lastBinding = plan.lastBinding && (codex?.lastBinding ?? true) && (agy?.lastBinding ?? true);
+  // A preview uses the intended writes; destructive project-wide reclaim uses the
+  // live inventories after commit, including hosts this removal just wrote.
+  const lastBinding = !Object.values(projected).includes(false) && await lastProjectBinding(config.localRoot);
   let legacyDocs: LegacyDocCleanup | undefined;
   let legacyCleanupError: string | undefined;
   if (lastBinding) {
@@ -550,8 +600,6 @@ export async function removeWorkspaceBinding(profilePath: string, revision?: str
       legacyCleanupError = `legacy document cleanup failed (${code ?? "unknown"}); check the project root manually`;
     }
   }
-  const notes = [plan.note, agy?.note].filter(Boolean);
-  const combinedNote = notes.length ? notes.join("; ") : undefined;
   return {
     status: "removed", profilePath: absolute,
     ...(config.bindingName ? { bindingName: config.bindingName } : {}),

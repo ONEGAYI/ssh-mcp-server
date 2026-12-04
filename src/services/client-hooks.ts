@@ -1,4 +1,5 @@
 import { quoteShell } from "./remote-agent-client.js";
+import { clientSchema, type WorkspaceClient } from "../config/workspace.js";
 
 const POWERSHELL_ENCODED_PREFIX = "powershell.exe -NoProfile -NonInteractive -EncodedCommand ";
 
@@ -7,7 +8,20 @@ function hookMarker(argv: string[]): string {
 }
 
 function powershellInvocation(argv: string[]): string {
-  return "& " + argv.map(value => "'" + value.replaceAll("'", "''") + "'").join(" ");
+  // Windows PowerShell 5.1 treats smart single quotes as delimiters too.
+  return "& " + argv.map(value => "'" + value.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&") + "'").join(" ");
+}
+
+/** Choose the error envelope even if strict CLI parsing subsequently fails. */
+export function detectCliClient(argv: string[]): WorkspaceClient {
+  let client: WorkspaceClient = "zcode";
+  for (let i = 0; i < argv.length && argv[i] !== "--"; i++) {
+    const arg = argv[i];
+    if (arg !== "--client" && !arg.startsWith("--client=")) continue;
+    const parsed = clientSchema.safeParse(arg === "--client" ? argv[++i] : arg.slice("--client=".length));
+    if (parsed.success) client = parsed.data;
+  }
+  return client;
 }
 
 function encodePowershellScript(script: string): string {
