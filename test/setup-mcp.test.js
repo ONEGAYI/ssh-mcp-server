@@ -201,7 +201,7 @@ it('setup reuses a startup SSH config and reveals connection names without crede
   } finally { await client.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-it('setup MCP accepts bindingName and directoryScope through the protocol surface', async () => {
+it('setup MCP accepts bindingName and directoryScope through the protocol surface', async t => {
   const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-protocol-bindings-'));
   const client = new Client({ name: 'protocol-binding', version: '1' });
   try {
@@ -213,6 +213,7 @@ it('setup MCP accepts bindingName and directoryScope through the protocol surfac
     const tool = (await client.listTools()).tools.find(entry => entry.name === 'remote_setup');
     assert.ok(tool, 'remote_setup is advertised');
     const definitionBytes = Buffer.byteLength(JSON.stringify(tool), 'utf8');
+    t.diagnostic(`remote_setup definition: ${definitionBytes} bytes (7 KiB budget)`);
     assert.ok(definitionBytes <= 7 * 1024, `setup tool definition exceeds 7 KiB: ${definitionBytes}`);
     assert.ok(!tool.description.includes('First-time'), 'setup must read as repeatable, not one-shot');
     assert.ok(tool.description.includes('bindingName'), 'the description points at additional bindings');

@@ -24,7 +24,7 @@ const HELP = `Usage: ssh-mcp-job <run|wait|status|cancel|pending|ack|cleanup|doc
   maintain                          Run one bounded expiry-reclamation round now (both ends);
                                     normally triggered automatically, at most hourly
   doctor                            Inspect remote capabilities and actual runtime libc
-Run through your client's native command tool: ZCode background Shell, or Codex command-session continuation. Reattach remote jobs by their original jobId after a conversation restarts.
+Run through your client's native command tool: ZCode background Shell, Codex command-session continuation, or AGY run_command async notification. Reattach remote jobs by their original jobId after a conversation restarts.
 Ending this local waiter does not cancel the remote task or transfer. Results remain pending until ack.`;
 
 const TASK_ACTIONS = ["run", "wait", "status", "cancel", "pending", "ack", "cleanup", "doctor", "maintain"];

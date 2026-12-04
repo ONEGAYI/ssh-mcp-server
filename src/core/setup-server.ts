@@ -14,7 +14,7 @@ import { SERVER_CONFIG } from "../config/server.js";
 
 const optionalPath = z.string().min(1).optional();
 const inputSchema = {
-  clients: clientsSchema.optional().describe("Project clients: zcode, codex, or both; creation defaults to zcode. Existing bindings use inspect/update."),
+  clients: clientsSchema.optional().describe("Project clients: zcode, codex, agy, or a combination; creation defaults to zcode. Existing bindings use inspect/update."),
   sessionStart: sessionStartSchema.optional().describe("At next SessionStart, optionally inject AGENTS.md and .agents/skills metadata (plus .zcode/skills in ZCode). Defaults: disabled, timeoutMs=5000 for the whole read, maxBytes=8192; 0 removes the byte limit. Timeout skips all content; client limits still apply. Partial updates preserve siblings; disabling cannot retract prior context."),
   action: z.enum(["configure", "inspect", "update", "remove", "list_connections"]).optional().describe("configure (default), inspect, update, remove, or read-only list_connections; update/remove require inspect revision. remove needs explicit user request and no pending results."),
   revision: z.string().min(1).optional().describe("Current inspect revision; required for update/remove."),
@@ -215,13 +215,15 @@ async function updateFromTool(input: SetupInput) {
     throw new RemoteAgentError("SETUP_INVALID_POLICY", `The update would produce an invalid profile (${firstIssue(finalCheck.error)}); nothing was written`);
   }
   const next = JSON.stringify(updated, null, 2) + "\n";
-  const integrationProfile = { ...finalCheck.data, localRoot: input.localRoot, profilePath,
+  const integrationProfile = { ...finalCheck.data, localRoot: dirname(profilePath), profilePath,
     previousClients: profileSchema.parse(raw).clients ?? ["zcode" as const] };
+  let note: string | undefined;
   if (input.clients !== undefined || input.sessionStart !== undefined) {
-    await setupWorkspaceIntegration(integrationProfile, true, { path: profilePath, content: next, original: content });
+    const integration = await setupWorkspaceIntegration(integrationProfile, true, { path: profilePath, content: next, original: content });
+    note = integration.agy?.note;
   } else await writeAtomic(profilePath, next, content);
   return {
-    status: "updated", profilePath, revision: revisionOf(next), changed,
+    status: "updated", profilePath, revision: revisionOf(next), changed, ...(note ? { note } : {}),
     policy: resolvePolicy(updated.policy),
     effective: "Policy changes apply from the next operation or maintenance cycle; operations already running keep the snapshot they started with. Retention-period changes affect only records created afterwards — existing expiresAt values are never recalculated. directoryScope and pythonPath changes apply the next time this binding's workspace MCP server starts.",
     instructions: "Only the listed fields changed; authentication was neither read nor rewritten. Verify with action='inspect'. Identity and authentication fields stay locked — configure a new binding for a new server or directory target.",

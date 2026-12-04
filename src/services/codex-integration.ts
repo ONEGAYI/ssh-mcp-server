@@ -1,13 +1,13 @@
-import { lstat, readFile, realpath } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { lstat, readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 import { parse, stringify } from "smol-toml";
 import { serverNameForWorkspaceId } from "../config/workspace.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
-import { commandHook, hookArgv } from "./client-hooks.js";
+import { commandHook, ownsProfile, type IntegrationWrite } from "./client-hooks.js";
 
-export interface IntegrationWrite { path: string; original?: string; content: string }
+export { ownsProfile, ownsProfileArgv, type IntegrationWrite } from "./client-hooks.js";
 
 async function readConfig(path: string) {
   try {
@@ -19,30 +19,25 @@ async function readConfig(path: string) {
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 }
 
-export async function ownsProfile(entry: any, profilePath: string) {
-  const argv = hookArgv(entry);
-  if (!argv) return false;
-  const at = argv.indexOf("--workspace");
-  const executor = argv.find(value => ["index.js", "recovery.js", "session-start.js"].includes(basename(value)));
-  if (!executor || at < 0 || typeof argv[at + 1] !== "string") return false;
-  const canonical = async (path: string) => {
-    try { return await realpath(resolve(path)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return resolve(path); throw error; }
-  };
-  const [left, right] = await Promise.all([canonical(argv[at + 1]), canonical(profilePath)]);
-  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+/** MCP-only inventory: callers inspecting an unselected host never need its hooks.json. */
+export async function readCodexConfig(configPath: string) {
+  const original = await readConfig(configPath);
+  try {
+    const parsed = parse(original ?? "", { integersAsBigInt: "asNeeded" });
+    const servers = parsed.mcp_servers;
+    if (servers !== undefined && (!servers || typeof servers !== "object" || Array.isArray(servers))) throw new Error();
+    return { original, parsed };
+  } catch { throw new RemoteAgentError("SETUP_INVALID_CONFIG", "The existing Codex configuration is invalid; it was left untouched"); }
 }
 
 export async function planCodexIntegration(profile: { localRoot: string; workspaceId: string; profilePath: string }, install: boolean) {
   const serverName = serverNameForWorkspaceId(profile.workspaceId);
   const configPath = join(profile.localRoot, ".codex", "config.toml");
   const hooksPath = join(profile.localRoot, ".codex", "hooks.json");
-  const original = await readConfig(configPath);
+  const { original, parsed } = await readCodexConfig(configPath);
   const originalHooks = await readConfig(hooksPath);
-  let parsed: any;
   let config: any;
   try {
-    parsed = parse(original ?? "", { integersAsBigInt: "asNeeded" });
     config = originalHooks === undefined ? {} : JSON.parse(originalHooks);
   } catch { throw new RemoteAgentError("SETUP_INVALID_CONFIG", "The existing Codex configuration is invalid; it was left untouched"); }
   if (!config || typeof config !== "object" || Array.isArray(config) ||
@@ -65,7 +60,7 @@ export async function planCodexIntegration(profile: { localRoot: string; workspa
     for (const group of existing) {
       const kept = [];
       for (const hook of group.hooks) {
-        if (await ownsProfile(hook, profile.profilePath)) {
+        if (await ownsProfile(hook, profile.profilePath, "hook")) {
           if (event === "UserPromptSubmit") recoveryHooks++; else sessionStartHooks++;
           if (install && !placed) { kept.push(generated); placed = true; }
         } else kept.push(hook);
@@ -82,16 +77,17 @@ export async function planCodexIntegration(profile: { localRoot: string; workspa
   const endMatch = new RegExp(`^# ssh-mcp end ${serverName}\\r?\\n`, "m").exec(source);
   const beginAt = beginMatch?.index ?? -1, endAt = endMatch?.index ?? -1;
   const endLength = endMatch?.[0].length ?? end.length;
-  const previous = parsed.mcp_servers?.[serverName];
-  const ownServer = previous !== undefined && await ownsProfile(previous, profile.profilePath);
-  if (install && previous !== undefined && !ownServer) {
+  const previous = (parsed.mcp_servers as Record<string, unknown> | undefined)?.[serverName];
+  const ownServer = previous !== undefined && await ownsProfile(previous, profile.profilePath, "mcp");
+  const foreignMcpSlot = previous !== undefined && !ownServer;
+  if (install && foreignMcpSlot) {
     throw new RemoteAgentError("SETUP_CONFLICT", `A different Codex MCP server already uses ${serverName}`);
   }
   let base = source;
   if (beginAt >= 0 || endAt >= 0) {
     if (beginAt < 0 || endAt < beginAt || !ownServer) throw new RemoteAgentError("SETUP_CONFLICT", "The generated Codex MCP block was edited; inspect it before replacing or removing it");
     base = source.slice(0, beginAt) + source.slice(endAt + endLength);
-    const expected = structuredClone(parsed);
+    const expected: any = structuredClone(parsed);
     delete expected.mcp_servers[serverName];
     if (!Object.keys(expected.mcp_servers).length) delete expected.mcp_servers;
     const without = parse(base, { integersAsBigInt: "asNeeded" }) as any;
@@ -112,6 +108,6 @@ export async function planCodexIntegration(profile: { localRoot: string; workspa
   if (install || recoveryHooks || sessionStartHooks) {
     if (nextHooks !== originalHooks) writes.push({ path: hooksPath, original: originalHooks, content: nextHooks });
   }
-  return { writes, configPath, hooksPath, mcpServerEntry: ownServer, recoveryHooks, sessionStartHooks,
-    lastBinding: !Object.keys((parse(next) as any).mcp_servers ?? {}).some(name => name.startsWith("ssh-workspace-")) };
+  return { writes, configPath, hooksPath, mcpServerEntry: ownServer, foreignMcpSlot, recoveryHooks, sessionStartHooks,
+    lastBinding: !Object.keys((parse(next, { integersAsBigInt: "asNeeded" }) as any).mcp_servers ?? {}).some(name => name.startsWith("ssh-workspace-")) };
 }

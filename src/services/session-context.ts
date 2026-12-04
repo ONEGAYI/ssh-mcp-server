@@ -89,16 +89,35 @@ async function collect(config: WorkspaceConfig, client: WorkspaceClient, session
   return lines.join("\n");
 }
 
+export function parseSessionStartInput(client: WorkspaceClient, input: any): { cwd: string; sessionId: string } | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  if (client === "agy") {
+    if (input.hookEventName !== "SessionStart" || typeof input.cwd !== "string" || !isAbsolute(input.cwd) ||
+        typeof input.conversationId !== "string" || !input.conversationId ||
+        input.conversationId.length > 256 || input.conversationId.includes("\0")) return undefined;
+    return { cwd: input.cwd, sessionId: input.conversationId };
+  }
+  if (input.hook_event_name !== "SessionStart" || typeof input.cwd !== "string" || !isAbsolute(input.cwd) ||
+      typeof input.session_id !== "string" || !input.session_id ||
+      input.session_id.length > 256 || input.session_id.includes("\0")) return undefined;
+  return { cwd: input.cwd, sessionId: input.session_id };
+}
+
+export function formatSessionStartOutput(client: WorkspaceClient, text: string) {
+  if (client === "agy") return { injectSteps: [{ systemMessage: { systemMessage: text } }] };
+  return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: text } };
+}
+
 /** Public hook seam: disabled/unrelated invocations stay offline. Each event
  * reloads the profile; no cached context or session-wide dedup hides compact. */
 export async function sessionStartContext(profilePath: string, client: WorkspaceClient, input: any,
   open: (profilePath: string) => Promise<ContextRuntime> = openWorkspace) {
   clientSchema.parse(client);
-  if (input.hook_event_name !== "SessionStart" || typeof input.cwd !== "string" || !isAbsolute(input.cwd) ||
-      typeof input.session_id !== "string" || !input.session_id || input.session_id.length > 256 || input.session_id.includes("\0")) return {};
+  const parsed = parseSessionStartInput(client, input);
+  if (!parsed) return {};
   const config = await loadWorkspaceConfig(profilePath);
   if (!config.sessionStart.enabled || !config.clients.includes(client)) return {};
-  const within = relative(await realpath(config.localRoot), await realpath(resolve(input.cwd)));
+  const within = relative(await realpath(config.localRoot), await realpath(resolve(parsed.cwd)));
   if (isAbsolute(within) || within === ".." || within.startsWith(".." + sep)) return {};
   const runtime = await open(profilePath);
   let timer: NodeJS.Timeout | undefined;
@@ -111,14 +130,13 @@ export async function sessionStartContext(profilePath: string, client: Workspace
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => { stopped = true; reject(new RemoteAgentError("CONTEXT_TIMEOUT", "Remote context timed out")); }, config.sessionStart.timeoutMs);
     });
-    const context = await Promise.race([collect(config, client, input.session_id, runtime.files, checkDeadline), timeout]);
+    const context = await Promise.race([collect(config, client, parsed.sessionId, runtime.files, checkDeadline), timeout]);
     checkDeadline();
-    const output = { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } };
-    return output;
+    return formatSessionStartOutput(client, context);
   } catch (error) {
     const code = error instanceof RemoteAgentError ? error.code : "CONTEXT_READ_FAILED";
-    return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext:
-      `远端绑定 ${config.bindingName ?? config.workspaceId} 的规则与技能上下文未完整加载：${code}。本次未注入文件内容。检查 sessionStart 配置，或用该绑定的 remote_read/remote_list 手工读取 AGENTS.md 和技能。` } };
+    return formatSessionStartOutput(client,
+      `远端绑定 ${config.bindingName ?? config.workspaceId} 的规则与技能上下文未完整加载：${code}。本次未注入文件内容。检查 sessionStart 配置，或用该绑定的 remote_read/remote_list 手工读取 AGENTS.md 和技能。`);
   } finally {
     stopped = true;
     if (timer) clearTimeout(timer);

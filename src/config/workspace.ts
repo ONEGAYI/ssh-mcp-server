@@ -11,8 +11,8 @@ import { policySectionSchema, resolvePolicy, WorkspacePolicy } from "./policy.js
 const remotePath = z.string().min(1).refine(value => posix.isAbsolute(value) && !value.includes("\0"), "Expected an absolute POSIX path");
 /** Shared so setup accepts exactly the names profile loading will later accept. */
 export const bindingNamePattern = /^[a-z0-9][a-z0-9-]{0,63}$/;
-export const clientSchema = z.enum(["zcode", "codex"]);
-export const clientsSchema = z.array(clientSchema).min(1).max(2).refine(value => new Set(value).size === value.length, "Clients must be unique");
+export const clientSchema = z.enum(["zcode", "codex", "agy"]);
+export const clientsSchema = z.array(clientSchema).min(1).max(3).refine(value => new Set(value).size === value.length, "Clients must be unique");
 export const sessionStartSchema = z.object({
   enabled: z.boolean().optional(),
   timeoutMs: z.number().int().min(100).max(60000).optional(),
@@ -44,6 +44,15 @@ export const profileSchema = z.object({
 /** The MCP server name shown to ZCode; setup integration and recovery must derive it identically. */
 export function serverNameForWorkspaceId(workspaceId: string): string {
   return "ssh-workspace-" + workspaceId.replace(/[^a-zA-Z0-9_-]/g, "-");
+}
+
+/** AGY plugin names are lowercase kebab-case. Preserve existing valid names; hash the
+ * original ID only when folding would otherwise alias a different binding. */
+export function agyPluginNameForWorkspaceId(workspaceId: string): string {
+  const name = serverNameForWorkspaceId(workspaceId);
+  if (/^[a-z0-9][a-z0-9-]*$/.test(name)) return name;
+  const slug = name.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+  return slug + "-" + createHash("sha256").update(workspaceId).digest("hex").slice(0, 8);
 }
 
 /** The per-binding local state directory both task and transfer registrations
