@@ -15,10 +15,12 @@ import {
   type WaitServiceHello,
   type WaitServiceHelloOk,
   type WaitServiceListResult,
+  type WaitServiceRegisterTaskResult,
   type WaitServiceScope,
   type WaitServiceStatus,
   type WaitServiceStopParams,
 } from "./wait-service-protocol.js";
+import type { TaskObservationRegistration } from "./wait-service-inbox.js";
 
 export interface WaitServiceClientOptions {
   stateDir?: string;
@@ -204,9 +206,15 @@ export class WaitServiceClient {
       }
       if (message.type === "hello-error") {
         const details: Record<string, unknown> = {};
-        if (typeof message.reason === "string") details.reason = message.reason;
-        if (typeof message.serviceProtocolVersion === "number") details.serviceProtocolVersion = message.serviceProtocolVersion;
-        if (typeof message.serviceBuildVersion === "string") details.serviceBuildVersion = message.serviceBuildVersion;
+        for (const key of ["reason", "serviceBuildVersion", "inputId"] as const) {
+          if (typeof message[key] === "string") details[key] = message[key];
+        }
+        for (const key of ["serviceProtocolVersion", "observedTasks", "activeTasks", "pendingEvents"] as const) {
+          if (typeof message[key] === "number") details[key] = message[key];
+        }
+        for (const key of ["draining", "exiting"] as const) {
+          if (typeof message[key] === "boolean") details[key] = message[key];
+        }
         const code = typeof message.code === "string" ? message.code : "SERVICE_PROTOCOL_ERROR";
         const text = typeof message.message === "string" ? message.message : "Shared wait service handshake failed";
         this.rejectHello(new WaitServiceError(code, text, Object.keys(details).length ? details : undefined));
@@ -315,6 +323,14 @@ export class WaitServiceClient {
     if (options.drain !== undefined) params.drain = options.drain;
     if (options.timeoutMs !== undefined) params.timeoutMs = options.timeoutMs;
     return this.request("stop", params);
+  }
+
+  registerTask(registration: TaskObservationRegistration, timeoutMs?: number): Promise<WaitServiceRegisterTaskResult> {
+    return this.request<WaitServiceRegisterTaskResult>(
+      "registerTask",
+      registration as unknown as Record<string, unknown>,
+      timeoutMs,
+    );
   }
 
   close(): void {

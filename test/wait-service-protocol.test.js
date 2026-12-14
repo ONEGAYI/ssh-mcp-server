@@ -10,7 +10,7 @@ import {
 } from '../build/services/wait-service-common.js';
 import { WaitService } from '../build/services/wait-service-server.js';
 import { connectWaitService } from '../build/services/wait-service-client.js';
-import { ensureWaitService } from '../build/services/wait-service-admin.js';
+import { ensureWaitService, stopWaitService } from '../build/services/wait-service-admin.js';
 
 const windows = process.platform === 'win32';
 
@@ -167,8 +167,8 @@ it('rejects a wrong token, malformed handshake and missing identity fields', asy
   });
 });
 
-it('reports protocol and build incompatibility during the handshake and rejects the client', async () => {
-  await withService({}, async ({ paths }) => {
+it('reports protocol and build incompatibility during the handshake, rejects the client and exits an idle service', async () => {
+  await withService({}, async ({ paths, service }) => {
     const token = (await readFile(paths.tokenPath, 'utf8')).trim();
     const protocol = await rawExchange(paths.endpoint, [
       { ...hello({ token }), protocolVersion: WAIT_SERVICE_PROTOCOL_VERSION + 1 },
@@ -178,7 +178,13 @@ it('reports protocol and build incompatibility during the handshake and rejects 
     assert.equal(protocol[0].reason, 'protocol');
     assert.equal(protocol[0].serviceProtocolVersion, WAIT_SERVICE_PROTOCOL_VERSION);
     assert.equal(protocol[0].serviceBuildVersion, '3.0.0');
+    assert.equal(protocol[0].exiting, true);
+    await service.whenClosed;
+    await assert.rejects(stat(paths.registryPath), { code: 'ENOENT' });
+  });
 
+  await withService({}, async ({ paths, service }) => {
+    const token = (await readFile(paths.tokenPath, 'utf8')).trim();
     const build = await rawExchange(paths.endpoint, [
       { ...hello({ token }), buildVersion: '0.0.1' },
     ]);
@@ -186,15 +192,26 @@ it('reports protocol and build incompatibility during the handshake and rejects 
     assert.equal(build[0].code, 'SERVICE_VERSION_INCOMPATIBLE');
     assert.equal(build[0].reason, 'build');
     assert.equal(build[0].serviceBuildVersion, '3.0.0');
+    assert.equal(build[0].exiting, true);
+    await service.whenClosed;
+  });
 
+  await withService({}, async ({ paths, service }) => {
     await assert.rejects(
       connectWaitService({ stateDir: paths.stateDir, clientType: 'cli', protocolVersion: 2 }),
-      error => error.code === 'SERVICE_VERSION_INCOMPATIBLE' && error.details?.reason === 'protocol',
+      error => error.code === 'SERVICE_VERSION_INCOMPATIBLE' && error.details?.reason === 'protocol'
+        && error.details?.exiting === true,
     );
+    await service.whenClosed;
+  });
+
+  await withService({}, async ({ paths, service }) => {
     await assert.rejects(
       connectWaitService({ stateDir: paths.stateDir, clientType: 'cli', buildVersion: '0.0.1' }),
-      error => error.code === 'SERVICE_VERSION_INCOMPATIBLE' && error.details?.reason === 'build',
+      error => error.code === 'SERVICE_VERSION_INCOMPATIBLE' && error.details?.reason === 'build'
+        && error.details?.exiting === true,
     );
+    await service.whenClosed;
   });
 });
 
@@ -240,19 +257,25 @@ it('validates request envelopes, scopes and CLI-only stop authorization', async 
   });
 });
 
-it('ensure refuses to attach to an incompatible live service instead of spawning another instance', async () => {
+it('ensure switches an idle incompatible live service to the current build without spawning a second instance', async () => {
   await withService({ buildVersion: '9.9.9' }, async ({ paths, service }) => {
-    await assert.rejects(
-      ensureWaitService({ stateDir: paths.stateDir }),
-      error => error.code === 'SERVICE_VERSION_INCOMPATIBLE' && error.details?.reason === 'build',
-    );
-    const client = await connectWaitService({
-      stateDir: paths.stateDir, clientType: 'cli', buildVersion: '9.9.9',
-    });
+    const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+    const oldServiceId = service.serviceId;
     try {
-      assert.equal((await client.status()).serviceId, service.serviceId);
+      const ensured = await ensureWaitService({ stateDir: paths.stateDir });
+      assert.equal(ensured.running, true);
+      assert.equal(ensured.started, true);
+      assert.equal(ensured.service.buildVersion, packageJson.version);
+      assert.notEqual(ensured.service.serviceId, oldServiceId);
+      await service.whenClosed;
+      const client = await connectWaitService({ stateDir: paths.stateDir, clientType: 'cli' });
+      try {
+        assert.equal((await client.status()).serviceId, ensured.service.serviceId);
+      } finally {
+        client.close();
+      }
     } finally {
-      client.close();
+      await stopWaitService({ stateDir: paths.stateDir, force: true, waitTimeoutMs: 1500 }).catch(() => {});
     }
   });
 });

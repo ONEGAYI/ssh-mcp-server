@@ -12,6 +12,8 @@ async function main(): Promise<void> {
     options: {
       "state-dir": { type: "string" },
       "idle-timeout": { type: "string" },
+      "protocol-version": { type: "string" },
+      "build-version": { type: "string" },
     },
   });
   const stateDir = values["state-dir"] ?? resolveWaitServiceStateDir();
@@ -22,7 +24,23 @@ async function main(): Promise<void> {
       throw new WaitServiceError("INVALID_OPTION", "--idle-timeout must be a nonnegative integer");
     }
   }
-  const service = new WaitService({ stateDir, idleTimeoutMs });
+  let protocolVersion: number | undefined;
+  if (values["protocol-version"] !== undefined) {
+    protocolVersion = Number(values["protocol-version"]);
+    if (!Number.isSafeInteger(protocolVersion) || protocolVersion < 1) {
+      throw new WaitServiceError("INVALID_OPTION", "--protocol-version must be a positive integer");
+    }
+  }
+  const buildVersion = values["build-version"];
+  if (buildVersion !== undefined && !/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(buildVersion)) {
+    throw new WaitServiceError("INVALID_OPTION", "--build-version is invalid");
+  }
+  const service = new WaitService({
+    stateDir,
+    idleTimeoutMs,
+    ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+    ...(buildVersion !== undefined ? { buildVersion } : {}),
+  });
   try {
     await service.start();
   } catch (error) {

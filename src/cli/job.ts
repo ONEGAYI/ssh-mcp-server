@@ -33,6 +33,8 @@ const HELP = `Usage: ssh-mcp-job <run|wait|status|cancel|pending|ack|cleanup|doc
   doctor                            Inspect remote capabilities and actual runtime libc
   service <ensure|status|list|stop|reap> [--force|--drain] [--idle-timeout <ms>]
                                     Manage the per-user shared wait service (no --workspace/--session)
+  service list [--workspace-id <id>] [--binding <name>] [--session <id>]
+                                    Filter observed tasks and completion events by scope
 Run through your client's native command tool: ZCode background Shell, Codex command-session continuation, or AGY run_command async notification. Reattach remote jobs by their original jobId after a conversation restarts.
 Ending this local waiter does not cancel the remote task or transfer. Results remain pending until ack.`;
 
@@ -89,10 +91,21 @@ async function driveTransfer(transfers: TransferService, sessionId: string, tran
 
 async function runServiceCommand(
   action: string,
-  values: { force?: boolean; drain?: boolean; "idle-timeout"?: string },
+  values: {
+    force?: boolean;
+    drain?: boolean;
+    "idle-timeout"?: string;
+    "workspace-id"?: string;
+    binding?: string;
+    session?: string;
+  },
 ): Promise<void> {
   if (action !== "ensure" && action !== "stop" && (values.force || values.drain || values["idle-timeout"] !== undefined)) {
     throw new RemoteAgentError("INVALID_OPTION", "Only service stop accepts --force/--drain and only service ensure accepts --idle-timeout");
+  }
+  const hasScope = values["workspace-id"] !== undefined || values.binding !== undefined || values.session !== undefined;
+  if (action !== "list" && hasScope) {
+    throw new RemoteAgentError("INVALID_OPTION", "Scope filters (--workspace-id/--binding/--session) are only valid for service list");
   }
   if (action === "ensure") {
     if (values.force || values.drain) throw new RemoteAgentError("INVALID_OPTION", "--force and --drain are only valid for service stop");
@@ -105,7 +118,20 @@ async function runServiceCommand(
     return;
   }
   if (action === "list") {
-    console.log(JSON.stringify({ kind: "service-list", ...(await listWaitService()) }));
+    const scope: { workspaceId?: string; binding?: string; sessionId?: string } = {};
+    const filters: Array<[string, string | undefined, keyof typeof scope]> = [
+      ["workspace-id", values["workspace-id"], "workspaceId"],
+      ["binding", values.binding, "binding"],
+      ["session", values.session, "sessionId"],
+    ];
+    for (const [name, value, target] of filters) {
+      if (value === undefined) continue;
+      if (value.length === 0 || value.length > 256 || /[\u0000-\u001f\u007f]/.test(value)) {
+        throw new RemoteAgentError("INVALID_OPTION", `Invalid --${name} scope filter`);
+      }
+      scope[target] = value;
+    }
+    console.log(JSON.stringify({ kind: "service-list", ...(await listWaitService({ scope })) }));
     return;
   }
   if (action === "stop") {
@@ -135,7 +161,7 @@ async function main(): Promise<void> {
     env: { type: "string", multiple: true }, "wait-timeout": { type: "string" },
     "execution-timeout": { type: "string" }, "max-output-bytes": { type: "string" },
     "retention-days": { type: "string" }, force: { type: "boolean" }, drain: { type: "boolean" },
-    "idle-timeout": { type: "string" },
+    "idle-timeout": { type: "string" }, "workspace-id": { type: "string" }, binding: { type: "string" },
   } });
   if (values.help) { console.log(HELP); return; }
   // `service <sub>` is cross-host and needs neither a binding profile nor a session.

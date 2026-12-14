@@ -4,9 +4,13 @@ import {
   WaitServiceClientType,
   waitServiceTokenMatches,
 } from "./wait-service-common.js";
+import {
+  parseTaskObservationRegistration,
+  type TaskObservationRegistration,
+} from "./wait-service-inbox.js";
 
 export const WAIT_SERVICE_MAX_LINE_BYTES = 1024 * 1024;
-export const WAIT_SERVICE_METHODS = ["status", "list", "stop"] as const;
+export const WAIT_SERVICE_METHODS = ["status", "list", "stop", "registerTask"] as const;
 export type WaitServiceMethod = (typeof WAIT_SERVICE_METHODS)[number];
 
 export interface WaitServiceHello {
@@ -39,6 +43,11 @@ export interface WaitServiceHelloError {
   reason?: string;
   serviceProtocolVersion?: number;
   serviceBuildVersion?: string;
+  observedTasks?: number;
+  activeTasks?: number;
+  pendingEvents?: number;
+  draining?: boolean;
+  exiting?: boolean;
 }
 
 export interface WaitServiceScope {
@@ -51,6 +60,29 @@ export interface WaitServiceStopParams {
   force?: boolean;
   drain?: boolean;
   timeoutMs?: number;
+}
+
+export interface WaitServiceIssueSummary {
+  source: "inbox" | "ledger" | "observation";
+  code: string;
+  message?: string;
+  file?: string;
+  registrationId?: string;
+  jobId?: string;
+  workspaceId?: string;
+  binding?: string;
+  sessionId?: string;
+}
+
+export interface WaitServiceRegisterTaskResult {
+  registered: true;
+  registrationId: string;
+  jobId: string;
+  workspaceId: string;
+  binding: string;
+  sessionId: string;
+  status: "observing" | "already-observing" | "existing-event" | "acknowledged";
+  observing: boolean;
 }
 
 export interface WaitServiceStatus {
@@ -68,11 +100,19 @@ export interface WaitServiceStatus {
   observedTasks: number;
   activeTasks: number;
   pendingEvents: number;
+  issueCount?: number;
+  connectionUnavailable?: number;
+  draining?: boolean;
+  incompatibleSeen?: boolean;
+  issues?: WaitServiceIssueSummary[];
+  lastError?: string;
+  lastErrorAt?: string;
 }
 
 export interface WaitServiceListResult {
   tasks: unknown[];
   events: unknown[];
+  issues?: WaitServiceIssueSummary[];
 }
 
 export interface WaitServiceRequest {
@@ -101,7 +141,7 @@ export type RequestEnvelopeValidation =
   | { ok: false; id?: string | number; error: WaitServiceRequestError };
 
 export type ParamsValidation =
-  | { ok: true; scope?: WaitServiceScope; stop?: WaitServiceStopParams }
+  | { ok: true; scope?: WaitServiceScope; stop?: WaitServiceStopParams; registration?: TaskObservationRegistration }
   | { ok: false; error: WaitServiceRequestError };
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -254,6 +294,11 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
       scope[key] = value;
     }
     return { ok: true, scope };
+  }
+  if (method === "registerTask") {
+    const registration = parseTaskObservationRegistration(params);
+    if (!registration) return invalidParams("Invalid task observation registration");
+    return { ok: true, registration };
   }
   const stop: WaitServiceStopParams = {};
   for (const key of Object.keys(params)) {

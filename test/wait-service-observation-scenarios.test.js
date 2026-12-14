@@ -1,0 +1,321 @@
+import { it } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { WaitService } from '../build/services/wait-service-server.js';
+import {
+  createTaskObservationRegistration,
+  writeTaskObservationRegistration,
+} from '../build/services/wait-service-inbox.js';
+import {
+  createCompletionEvent,
+  readCompletionEvents,
+  writeCompletionEvent,
+} from '../build/services/wait-service-events.js';
+import {
+  connectClient,
+  fakeRemote,
+  observationOptions,
+  realDelay,
+  registrationFor,
+  runtimeFactory,
+  startLocalTask,
+  waitUntil,
+  withRoot,
+  writeWorkspace,
+} from './fixtures/wait-service-observation.mjs';
+
+it('emits cancelled terminal events and keeps malformed inbox, invalid profiles and missing task records visible without crashing', async () => {
+  await withRoot('issues', async ({ root }) => {
+    const profilePath = await writeWorkspace(root);
+    const remote = fakeRemote();
+    const cancelled = await startLocalTask(profilePath, remote, { request: { command: 'sleep 60' } });
+    remote.setTask(cancelled.record.jobId, { state: 'running' });
+    const completedAt = Date.parse(cancelled.record.createdAt) / 1000 + 1;
+    remote.complete(cancelled.record.jobId, { state: 'cancelled', completedAt });
+
+    const stateDir = join(root, 'service');
+    const cancelRegistration = registrationFor(profilePath, cancelled.record, { intent: 'cancel me' });
+    const badProfileRegistration = createTaskObservationRegistration({
+      profilePath: join(root, 'missing-profile.json'),
+      workspaceId: 'ws-bad',
+      bindingName: 'bad',
+      sessionId: 'sess-bad',
+      jobId: 'job-bad',
+      intent: 'bad profile',
+      createdAt: new Date().toISOString(),
+    });
+    const missingJobRegistration = createTaskObservationRegistration({
+      profilePath,
+      workspaceId: 'ws-obs',
+      bindingName: 'alpha',
+      sessionId: 'sess-missing',
+      jobId: 'job-missing',
+      intent: 'missing record',
+      createdAt: new Date().toISOString(),
+    });
+    await writeTaskObservationRegistration(cancelRegistration, { stateDir, env: {} });
+    await writeTaskObservationRegistration(badProfileRegistration, { stateDir, env: {} });
+    await writeTaskObservationRegistration(missingJobRegistration, { stateDir, env: {} });
+    await writeFile(join(stateDir, 'inbox', 'corrupt.json'), '{not json');
+
+    const { createRuntime, tracker } = runtimeFactory(remote);
+    const service = new WaitService({
+      stateDir,
+      idleTimeoutMs: 60000,
+      heartbeatIntervalMs: 60000,
+      processStartTime: 'test:obs-issues',
+      observation: observationOptions(createRuntime, { inboxScanIntervalMs: 20, retryBaseMs: 15, retryMaxMs: 40 }),
+    });
+    const clients = [];
+    try {
+      await service.start();
+      const client = await connectClient(stateDir);
+      clients.push(client);
+      await waitUntil(async () => (await readCompletionEvents({ stateDir, env: {} })).events.length === 1);
+      const event = (await readCompletionEvents({ stateDir, env: {} })).events[0];
+      assert.equal(event.jobId, cancelled.record.jobId);
+      assert.equal(event.state, 'cancelled');
+      assert.equal(event.exitCode, undefined);
+      assert.deepEqual((await readdir(join(stateDir, 'inbox'))).sort(), [
+        `${badProfileRegistration.registrationId}.json`,
+        `${missingJobRegistration.registrationId}.json`,
+        'corrupt.json',
+      ].sort());
+
+      await waitUntil(async () => {
+        const status = await client.status();
+        return (status.issues ?? []).some(issue => issue.code === 'PROFILE_LOAD_FAILED')
+          && (status.issues ?? []).some(issue => issue.code === 'TASK_RECORD_MISSING');
+      });
+      const status = await client.status();
+      assert.ok(status.issueCount >= 3, `issueCount=${status.issueCount}`);
+      assert.equal(status.issueCount, status.issues.length);
+      const codes = status.issues.map(issue => `${issue.source}:${issue.code}`);
+      assert.ok(codes.includes('inbox:INVALID_JSON'));
+      assert.ok(codes.includes('observation:PROFILE_LOAD_FAILED'));
+      assert.ok(codes.includes('observation:TASK_RECORD_MISSING'));
+      assert.equal(typeof status.lastError, 'string');
+      assert.equal(status.connectionUnavailable, 0);
+
+      const unscoped = await client.list();
+      assert.equal(unscoped.events.length, 1);
+      assert.equal(unscoped.events[0].jobId, cancelled.record.jobId);
+      assert.ok((unscoped.issues ?? []).length >= 3);
+
+      const missingScope = await client.list({ workspaceId: 'ws-obs', binding: 'alpha', sessionId: 'sess-missing' });
+      assert.deepEqual(missingScope.tasks.map(task => task.jobId), ['job-missing']);
+      assert.equal(missingScope.tasks[0].connection, 'unknown');
+      assert.match(missingScope.tasks[0].lastError, /missing|invalid/i);
+      assert.deepEqual((missingScope.issues ?? []).map(issue => issue.code), ['TASK_RECORD_MISSING']);
+      assert.deepEqual(missingScope.events, []);
+
+      const badScope = await client.list({ sessionId: 'sess-bad' });
+      assert.deepEqual(badScope.tasks.map(task => task.jobId), ['job-bad']);
+      assert.deepEqual((badScope.issues ?? []).map(issue => issue.code), ['PROFILE_LOAD_FAILED']);
+
+      const otherScope = await client.list({ sessionId: 'sess-other' });
+      assert.deepEqual(otherScope.tasks, []);
+      assert.deepEqual(otherScope.events, []);
+      assert.equal(otherScope.issues, undefined);
+      assert.equal(JSON.stringify(unscoped).includes('must-not-leak'), false);
+
+      const attemptsBefore = tracker.created.filter(path => path.includes('missing-profile')).length;
+      await realDelay(100);
+      const attemptsAfter = tracker.created.filter(path => path.includes('missing-profile')).length;
+      assert.ok(attemptsBefore >= 1);
+      assert.ok(attemptsAfter - attemptsBefore <= 6, `profile retry spun: ${attemptsAfter - attemptsBefore}`);
+      assert.equal((await client.status()).running, undefined);
+    } finally {
+      await service.stop({ force: true }).catch(() => {});
+    }
+  });
+});
+
+it('backs off and recovers after connection failures while exposing connectionUnavailable and lastContactAt', async () => {
+  await withRoot('disconnect', async ({ root }) => {
+    const profilePath = await writeWorkspace(root);
+    const remote = fakeRemote();
+    const { record } = await startLocalTask(profilePath, remote);
+    remote.setTask(record.jobId, { state: 'running' });
+    const stateDir = join(root, 'service');
+    const registration = registrationFor(profilePath, record, { intent: 'flaky connection' });
+    await writeTaskObservationRegistration(registration, { stateDir, env: {} });
+    const { createRuntime } = runtimeFactory(remote);
+    const service = new WaitService({
+      stateDir,
+      idleTimeoutMs: 60000,
+      heartbeatIntervalMs: 60000,
+      processStartTime: 'test:obs-disconnect',
+      observation: observationOptions(createRuntime, {
+        pollIntervalMs: 5,
+        inboxScanIntervalMs: 200,
+        retryBaseMs: 15,
+        retryMaxMs: 60,
+      }),
+    });
+    const clients = [];
+    try {
+      await service.start();
+      const client = await connectClient(stateDir);
+      clients.push(client);
+      await waitUntil(async () => {
+        const task = (await client.list()).tasks[0];
+        return task?.state === 'running' && task.connection === 'available' && typeof task.lastContactAt === 'string';
+      });
+      const healthy = (await client.list()).tasks[0];
+      assert.equal((await client.status()).issueCount, 0);
+
+      remote.fail(record.jobId, Object.assign(new Error('SSH connection failed'), {
+        code: 'SSH_CONNECTION_FAILED',
+        retriable: true,
+      }));
+      await waitUntil(async () => {
+        const task = (await client.list()).tasks[0];
+        return task?.connection === 'unavailable' && typeof task.lastError === 'string';
+      });
+      const degraded = (await client.list()).tasks[0];
+      assert.ok(Date.parse(degraded.lastContactAt) >= Date.parse(healthy.lastContactAt));
+      assert.match(degraded.lastError, /SSH connection failed|SSH_CONNECTION_FAILED/);
+      const degradedStatus = await client.status();
+      assert.ok(degradedStatus.issueCount >= 1);
+      assert.equal(degradedStatus.connectionUnavailable, 1);
+      assert.match(degradedStatus.lastError, /SSH connection failed|SSH_CONNECTION_FAILED/);
+      const callsAtStart = remote.calls.filter(call => call.action === 'status').length;
+      await realDelay(130);
+      const callsAtEnd = remote.calls.filter(call => call.action === 'status').length;
+      assert.ok(callsAtEnd - callsAtStart <= 12, `retry loop hammered the remote: ${callsAtEnd - callsAtStart}`);
+      const stillDegraded = (await client.list()).tasks[0];
+      assert.equal(stillDegraded.connection, 'unavailable');
+      assert.equal(stillDegraded.lastContactAt, degraded.lastContactAt, 'outage never advances lastContactAt');
+
+      const completedAt = Date.parse(record.createdAt) / 1000 + 4;
+      remote.complete(record.jobId, { completedAt });
+      await waitUntil(async () => (await readCompletionEvents({ stateDir, env: {} })).events.length === 1);
+      await waitUntil(async () => {
+        const status = await client.status();
+        return status.observedTasks === 0 && status.activeTasks === 0 && status.pendingEvents === 1;
+      });
+      const recovered = await client.status();
+      assert.equal(recovered.issueCount, 0);
+      assert.equal(recovered.connectionUnavailable, 0);
+      assert.deepEqual((await client.list()).events.map(event => event.jobId), [record.jobId]);
+      assert.equal(remote.actions().filter(action => action === 'task_register').length, 1);
+      assert.equal(remote.actions().filter(action => action === 'task_start').length, 1);
+    } finally {
+      await service.stop({ force: true }).catch(() => {});
+    }
+  });
+});
+
+it('restarts from inbox and ledger without re-registering or re-executing tasks and never duplicates events', async () => {
+  await withRoot('restart', async ({ root }) => {
+    const profilePath = await writeWorkspace(root);
+    const remote = fakeRemote();
+    const { record } = await startLocalTask(profilePath, remote);
+    remote.setTask(record.jobId, { state: 'running' });
+    const stateDir = join(root, 'service');
+    const registration = registrationFor(profilePath, record, { intent: 'crash recovery' });
+    await writeTaskObservationRegistration(registration, { stateDir, env: {} });
+    const first = runtimeFactory(remote);
+    const service1 = new WaitService({
+      stateDir,
+      idleTimeoutMs: 60000,
+      heartbeatIntervalMs: 60000,
+      processStartTime: 'test:obs-restart-1',
+      observation: observationOptions(first.createRuntime),
+    });
+    try {
+      await service1.start();
+      await waitUntil(async () => {
+        const listed = await service1.list();
+        return listed.tasks[0]?.state === 'running';
+      });
+      await service1.stop({ force: true });
+    } catch (error) {
+      await service1.stop({ force: true }).catch(() => {});
+      throw error;
+    }
+    assert.equal(first.tracker.closed, 1);
+    assert.deepEqual(await readdir(join(stateDir, 'inbox')), [`${registration.registrationId}.json`]);
+    assert.deepEqual((await readCompletionEvents({ stateDir, env: {} })).events, []);
+    assert.equal(remote.actions().filter(action => action === 'task_register').length, 1);
+    assert.equal(remote.actions().filter(action => action === 'task_start').length, 1);
+
+    const completedAt = Date.parse(record.createdAt) / 1000 + 6;
+    remote.complete(record.jobId, { completedAt });
+    const second = runtimeFactory(remote);
+    const service2 = new WaitService({
+      stateDir,
+      idleTimeoutMs: 60000,
+      heartbeatIntervalMs: 60000,
+      processStartTime: 'test:obs-restart-2',
+      observation: observationOptions(second.createRuntime),
+    });
+    try {
+      await service2.start();
+      await waitUntil(async () => (await readCompletionEvents({ stateDir, env: {} })).events.length === 1);
+      assert.deepEqual(await readdir(join(stateDir, 'inbox')), []);
+      assert.equal(remote.actions().filter(action => action === 'task_register').length, 1);
+      assert.equal(remote.actions().filter(action => action === 'task_start').length, 1);
+      await service2.stop({ force: true });
+    } catch (error) {
+      await service2.stop({ force: true }).catch(() => {});
+      throw error;
+    }
+    assert.equal(second.tracker.closed, 1);
+
+    // Crash window: event already exists but inbox cleanup did not finish.
+    const existingCompletedAt = new Date().toISOString();
+    const existingEventId = createHash('sha256')
+      .update(JSON.stringify(['ws-existing', 'job-existing', 'exited', 1])).digest('hex');
+    const existingEvent = createCompletionEvent({
+      eventId: existingEventId,
+      jobId: 'job-existing',
+      workspaceId: 'ws-existing',
+      bindingName: 'alpha',
+      profilePath,
+      sessionId: 'sess-existing',
+      intent: 'existing event',
+      commandPreview: 'echo existing',
+      state: 'exited',
+      exitCode: 0,
+      createdAt: new Date(Date.parse(existingCompletedAt) - 1000).toISOString(),
+      completedAt: existingCompletedAt,
+    });
+    await writeCompletionEvent(existingEvent, { stateDir, env: {} });
+    const existingRegistration = createTaskObservationRegistration({
+      profilePath,
+      workspaceId: 'ws-existing',
+      bindingName: 'alpha',
+      sessionId: 'sess-existing',
+      jobId: 'job-existing',
+      intent: 'existing event',
+      createdAt: existingEvent.createdAt,
+    });
+    await writeTaskObservationRegistration(existingRegistration, { stateDir, env: {} });
+    const callsBefore = remote.calls.length;
+    const third = runtimeFactory(remote);
+    const service3 = new WaitService({
+      stateDir,
+      idleTimeoutMs: 60000,
+      heartbeatIntervalMs: 60000,
+      processStartTime: 'test:obs-restart-3',
+      observation: observationOptions(third.createRuntime),
+    });
+    try {
+      await service3.start();
+      await waitUntil(async () => (await readdir(join(stateDir, 'inbox'))).length === 0);
+      const events = (await readCompletionEvents({ stateDir, env: {} })).events;
+      assert.equal(events.length, 2);
+      assert.equal(events.filter(event => event.jobId === 'job-existing').length, 1);
+      assert.equal(remote.calls.slice(callsBefore).filter(call => call.request?.jobId === 'job-existing').length, 0);
+      assert.equal(third.tracker.created.length, 0, 'existing event cleanup does not load a runtime');
+      const status = await service3.status;
+      assert.equal(status.issueCount, 0);
+    } finally {
+      await service3.stop({ force: true }).catch(() => {});
+    }
+  });
+});

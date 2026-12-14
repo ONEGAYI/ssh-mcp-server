@@ -18,6 +18,7 @@ import {
   writeTaskObservationRegistration,
 } from "../services/wait-service-inbox.js";
 import { getWaitServiceStatus, listWaitService } from "../services/wait-service-admin.js";
+import { connectWaitService } from "../services/wait-service-client.js";
 import {
   createWorkspaceContext,
   registerWorkspaceToolset,
@@ -176,6 +177,49 @@ export async function runPluginWorkspaceServer(): Promise<void> {
         });
         const written = await writeTaskObservationRegistration(observation);
         registration = { status: "recorded", registrationId: observation.registrationId, path: written.path };
+        try {
+          const serviceClient = await connectWaitService({
+            clientType: "mcp",
+            connectTimeoutMs: 300,
+            requestTimeoutMs: 1500,
+          });
+          try {
+            const serviceResult = await serviceClient.registerTask(observation);
+            registration = { ...registration, service: { status: serviceResult.status } };
+          } finally {
+            serviceClient.close();
+          }
+        } catch (serviceError) {
+          const fault = serviceError as {
+            code?: string;
+            message?: string;
+            details?: Record<string, unknown>;
+          } | undefined;
+          const unavailableCodes = new Set([
+            "SERVICE_UNAVAILABLE",
+            "SERVICE_TOKEN_UNAVAILABLE",
+            "SERVICE_DISCONNECTED",
+            "SERVICE_REQUEST_TIMEOUT",
+          ]);
+          if (!fault?.code || !unavailableCodes.has(fault.code)) {
+            const code = typeof fault?.code === "string" && fault.code
+              ? fault.code
+              : "SERVICE_NOTIFICATION_FAILED";
+            const message = typeof fault?.message === "string" && fault.message
+              ? fault.message
+              : "The shared wait service rejected the live task registration";
+            registration = {
+              ...registration,
+              service: {
+                status: "error",
+                code,
+                message,
+                ...(fault?.details && Object.keys(fault.details).length > 0 ? { details: fault.details } : {}),
+              },
+            };
+            warning = `Task ${record.jobId} started and its inbox registration was recorded, but the shared wait service did not accept the live registration (${code}: ${message}). The task is still available by jobId; the service will pick up the inbox registration when it is available.`;
+          }
+        }
       } catch (error) {
         const fault = error as { code?: string; message?: string } | undefined;
         const message = typeof fault?.message === "string" && fault.message

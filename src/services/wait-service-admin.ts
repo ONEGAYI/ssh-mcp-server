@@ -26,11 +26,18 @@ import {
   type WaitServiceClientOptions,
 } from "./wait-service-client.js";
 import type {
+  WaitServiceIssueSummary,
   WaitServiceListResult,
   WaitServiceScope,
   WaitServiceStatus,
   WaitServiceStopParams,
 } from "./wait-service-protocol.js";
+import {
+  completionEventMatchesScope,
+  readCompletionEvents,
+  summarizeCompletionEvent,
+} from "./wait-service-events.js";
+import { readTaskObservations } from "./wait-service-inbox.js";
 
 export interface WaitServiceAdminOptions extends WaitServiceStateDirOptions {
   protocolVersion?: number;
@@ -112,26 +119,89 @@ export interface WaitServiceListAdminResult extends WaitServiceListResult {
 }
 
 export async function listWaitService(options: WaitServiceListAdminOptions = {}): Promise<WaitServiceListAdminResult> {
+  const scope = options.scope ?? {};
   try {
     const client = await connectWaitService(clientOptions(options, options.clientType ?? "cli"));
     try {
       const service = await client.status();
-      const list = await client.list(options.scope ?? {});
-      return { running: true, service, tasks: list.tasks, events: list.events };
+      const list = await client.list(scope);
+      return {
+        running: true,
+        service,
+        tasks: list.tasks,
+        events: list.events,
+        ...(list.issues ? { issues: list.issues } : {}),
+      };
     } finally {
       client.close();
     }
   } catch (error) {
     if (!isUnavailable(error)) throw error;
   }
-  // Task observation and event ledgers arrive with later tickets; offline list
-  // still answers with the stable empty structure.
-  return { running: false, service: null, tasks: [], events: [] };
+  // Offline fallback reads the persisted event ledger and inbox without creating
+  // any state directory; filters are applied with the same strict scope rules.
+  const ledger = await readCompletionEvents(options);
+  const inbox = await readTaskObservations(options);
+  const eventsByJob = new Map<string, (typeof ledger.events)[number]>();
+  for (const event of ledger.events) eventsByJob.set(`${event.workspaceId}\u0000${event.jobId}`, event);
+  const scopeFiltered = scope.workspaceId !== undefined || scope.binding !== undefined || scope.sessionId !== undefined;
+  const events = ledger.events.filter(event => completionEventMatchesScope(event, scope)).map(summarizeCompletionEvent);
+  const tasks = inbox.registrations.filter(registration => {
+    if (scope.workspaceId !== undefined && registration.workspaceId !== scope.workspaceId) return false;
+    if (scope.binding !== undefined && (registration.bindingName ?? registration.workspaceId) !== scope.binding) return false;
+    if (scope.sessionId !== undefined && registration.sessionId !== scope.sessionId) return false;
+    return true;
+  }).map(registration => {
+    const event = eventsByJob.get(`${registration.workspaceId}\u0000${registration.jobId}`);
+    return {
+      registrationId: registration.registrationId,
+      jobId: registration.jobId,
+      workspaceId: registration.workspaceId,
+      binding: registration.bindingName ?? registration.workspaceId,
+      sessionId: registration.sessionId,
+      intent: registration.intent,
+      state: "recorded",
+      createdAt: registration.createdAt,
+      lastContactAt: null,
+      connection: "unknown",
+      eventId: event?.eventId ?? null,
+      deliveryStatus: event?.delivery.status ?? null,
+    };
+  });
+  const issues: WaitServiceIssueSummary[] = [];
+  if (!scopeFiltered) {
+    for (const issue of inbox.issues) {
+      issues.push({
+        source: "inbox",
+        code: issue.code,
+        file: issue.file,
+        message: issue.code === "INVALID_JSON" ? "Task observation inbox file is not valid JSON" : "Task observation inbox file is invalid",
+      });
+    }
+    for (const issue of ledger.issues) {
+      issues.push({
+        source: "ledger",
+        code: issue.code,
+        file: issue.file,
+        message: issue.code === "INVALID_JSON" ? "Completion event file is not valid JSON" : "Completion event file is invalid",
+      });
+    }
+  }
+  return {
+    running: false,
+    service: null,
+    tasks,
+    events,
+    ...(issues.length > 0 ? { issues } : {}),
+  };
 }
 
 export interface WaitServiceEnsureOptions extends WaitServiceAdminOptions {
   idleTimeoutMs?: number;
   startTimeoutMs?: number;
+  /** Optional override for the spawned service process (tests/version switch). */
+  serviceProtocolVersion?: number;
+  serviceBuildVersion?: string;
 }
 
 export interface WaitServiceEnsureResult {
@@ -144,19 +214,65 @@ function hostEntrypoint(): string {
   return fileURLToPath(new URL("../cli/service-host.js", import.meta.url));
 }
 
+/** Wait until an exiting incompatible service releases its endpoint and registry. */
+async function waitForEndpointRelease(paths: WaitServicePaths, timeoutMs: number): Promise<boolean> {
+  const before = await readWaitServiceRegistry(paths.registryPath);
+  const oldServiceId = before.status === "valid" ? before.registry.serviceId : undefined;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const reachable = await probeWaitServiceEndpoint(paths.endpoint, 100);
+    if (!reachable) {
+      const after = await readWaitServiceRegistry(paths.registryPath);
+      const stillOld = after.status === "valid" && oldServiceId !== undefined
+        && after.registry.serviceId === oldServiceId;
+      if (!stillOld) return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await delay(25);
+  }
+}
+
 export async function ensureWaitService(options: WaitServiceEnsureOptions = {}): Promise<WaitServiceEnsureResult> {
   const stateDir = resolveWaitServiceStateDir(options);
   const paths = waitServicePaths(stateDir);
   const connectOptions = { ...options, stateDir };
-  try {
+  const tryAttach = async (): Promise<WaitServiceEnsureResult | undefined> => {
     const client = await connectWaitService(clientOptions(connectOptions, "cli"));
     try {
       return { running: true, started: false, service: await client.status() };
     } finally {
       client.close();
     }
+  };
+  try {
+    const attached = await tryAttach();
+    if (attached) return attached;
   } catch (error) {
-    if (!isTransientUnavailable(error)) throw error;
+    if (error instanceof WaitServiceError && error.code === "SERVICE_VERSION_INCOMPATIBLE") {
+      if (error.details?.exiting === true) {
+        const released = await waitForEndpointRelease(paths, options.startTimeoutMs ?? 5000);
+        if (!released) {
+          throw new WaitServiceError(
+            "SERVICE_STOP_TIMEOUT",
+            "Timed out waiting for the incompatible shared wait service to release its endpoint",
+            { stateDir: paths.stateDir, ...(error.details ?? {}) },
+          );
+        }
+        // A concurrent ensure may already have started the compatible service.
+        try {
+          const attached = await tryAttach();
+          if (attached) return attached;
+        } catch (retryError) {
+          if (!isTransientUnavailable(retryError)) throw retryError;
+        }
+      } else {
+        throw error;
+      }
+    } else if (error instanceof WaitServiceError && error.code === "SERVICE_VERSION_BUSY") {
+      throw error;
+    } else if (!isTransientUnavailable(error)) {
+      throw error;
+    }
   }
 
   const startTimeoutMs = options.startTimeoutMs ?? 5000;
@@ -166,9 +282,27 @@ export async function ensureWaitService(options: WaitServiceEnsureOptions = {}):
   let spawnCount = 0;
   let lastSpawnAt = 0;
   let childExitCode: number | null | undefined;
+  // A contender spawned by this ensure call must never outlive the call after
+  // another instance won; otherwise it could bind later once the winner stops.
+  const stopContender = (winnerPid?: number) => {
+    if (!child || (winnerPid !== undefined && child.pid === winnerPid)) return;
+    const pid = child.pid;
+    try { child.kill(); } catch { /* already exited */ }
+    if (pid !== undefined) {
+      try { process.kill(pid); } catch { /* already exited */ }
+    }
+  };
   const spawnHost = () => {
     const args = [hostEntrypoint(), "--state-dir", paths.stateDir];
     if (options.idleTimeoutMs !== undefined) args.push("--idle-timeout", String(options.idleTimeoutMs));
+    const serviceProtocolVersion = options.serviceProtocolVersion ?? options.protocolVersion;
+    const serviceBuildVersion = options.serviceBuildVersion ?? options.buildVersion;
+    if (serviceProtocolVersion !== undefined) {
+      args.push("--protocol-version", String(serviceProtocolVersion));
+    }
+    if (serviceBuildVersion !== undefined) {
+      args.push("--build-version", serviceBuildVersion);
+    }
     const spawned = spawn(process.execPath, args, {
       detached: true,
       stdio: "ignore",
@@ -196,17 +330,21 @@ export async function ensureWaitService(options: WaitServiceEnsureOptions = {}):
       } finally {
         client.close();
       }
-      return { running: true, started: child?.pid === status.pid, service: status };
+      const started = child?.pid === status.pid;
+      if (!started) stopContender(status.pid);
+      return { running: true, started, service: status };
     } catch (error) {
       if (!isTransientUnavailable(error)) throw error;
     }
     const exited = childExitCode !== undefined;
     if ((!child || exited) && spawnCount < 4) {
       const waitAfterExit = exited && childExitCode === 0 ? 250 : 0;
-      if (Date.now() - lastSpawnAt >= waitAfterExit) spawnHost();
+      if (Date.now() - lastSpawnAt >= waitAfterExit
+        && !(await probeWaitServiceEndpoint(paths.endpoint, 100))) spawnHost();
     }
     await delay(Math.max(1, Math.min(25, deadline - Date.now())));
   }
+  stopContender();
   throw new WaitServiceError("SERVICE_START_TIMEOUT", "Timed out waiting for the shared wait service to start", {
     stateDir: paths.stateDir,
     spawnedPid: child?.pid,
@@ -419,7 +557,17 @@ export async function reapWaitService(options: WaitServiceReapOptions = {}): Pro
 
   let live = false;
   try {
-    const client = await connectWaitService({ ...clientOptions({ ...options, stateDir }, "cli"), connectTimeoutMs: 500 });
+    // Probe with the live service's recorded versions first so a read-only reap
+    // check never triggers an idle incompatible version exit by itself.
+    const registryRead = await readWaitServiceRegistry(paths.registryPath);
+    const probeOptions = registryRead.status === "valid"
+      ? {
+        ...clientOptions({ ...options, stateDir }, "cli"),
+        protocolVersion: registryRead.registry.protocolVersion,
+        buildVersion: registryRead.registry.buildVersion,
+      }
+      : clientOptions({ ...options, stateDir }, "cli");
+    const client = await connectWaitService({ ...probeOptions, connectTimeoutMs: 500 });
     live = true;
     result.running = true;
     result.serviceId = client.hello.serviceId;

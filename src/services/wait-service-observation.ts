@@ -1,0 +1,897 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { identityStateDirectory, loadWorkspaceConfig } from "../config/workspace.js";
+import type { WorkspaceConfig } from "../config/workspace.js";
+import { createWorkspaceRuntime } from "./workspace-runtime.js";
+import type { RemoteTask, TaskRecord } from "./task-service.js";
+import {
+  WaitServiceError,
+  waitServicePaths,
+  resolveWaitServiceStateDir,
+  isMissingError,
+  type WaitServicePaths,
+} from "./wait-service-common.js";
+import {
+  parseTaskObservationRegistration,
+  removeTaskObservationRegistration,
+  readTaskObservations,
+  type TaskObservationRegistration,
+} from "./wait-service-inbox.js";
+import {
+  createCompletionEvent,
+  deferExpiredCompletionEvents,
+  isCompletionEventImmediate,
+  readCompletionEvents,
+  summarizeCompletionEvent,
+  updateCompletionEventDelivery,
+  writeCompletionEvent,
+  completionEventMatchesScope,
+  DEFAULT_COMPLETION_EVENT_DELIVERY_WINDOW_MS,
+  type CompletionEvent,
+  type CompletionEventState,
+  type CompletionEventSummary,
+} from "./wait-service-events.js";
+import type {
+  WaitServiceIssueSummary,
+  WaitServiceListResult,
+  WaitServiceRegisterTaskResult,
+  WaitServiceScope,
+} from "./wait-service-protocol.js";
+
+export const DEFAULT_OBSERVATION_POLL_INTERVAL_MS = 1000;
+export const DEFAULT_OBSERVATION_INBOX_SCAN_INTERVAL_MS = 1000;
+export const DEFAULT_OBSERVATION_RETRY_BASE_MS = 500;
+export const DEFAULT_OBSERVATION_RETRY_MAX_MS = 8000;
+
+const TERMINAL_TASK_STATES = new Set(["exited", "cancelled", "interrupted"]);
+
+export interface ObservationClock {
+  now(): number;
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+export interface ObservationTaskService {
+  status(jobId: string): Promise<RemoteTask>;
+  record(jobId: string): Promise<TaskRecord>;
+}
+
+export interface ObservationRuntime {
+  config: WorkspaceConfig;
+  tasks: ObservationTaskService;
+  close(): void;
+}
+
+export type ObservationRuntimeFactory = (profilePath: string) => Promise<ObservationRuntime>;
+
+export interface TaskObservationOptions {
+  stateDir?: string;
+  clock?: ObservationClock;
+  pollIntervalMs?: number;
+  inboxScanIntervalMs?: number;
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+  deliveryWindowMs?: number;
+  createRuntime?: ObservationRuntimeFactory;
+  onWorkChanged?: () => void;
+}
+
+export interface ObservationTaskSummary {
+  registrationId: string;
+  jobId: string;
+  workspaceId: string;
+  binding: string;
+  sessionId: string;
+  intent: string;
+  state: string;
+  createdAt: string;
+  lastContactAt: string | null;
+  connection: "unknown" | "available" | "unavailable";
+  eventId: string | null;
+  deliveryStatus: string | null;
+  lastError?: string;
+}
+
+interface EntryIssue {
+  code: string;
+  message: string;
+}
+
+interface ObservationEntry {
+  registration: TaskObservationRegistration;
+  taskState?: string;
+  lastContactAt?: string;
+  connection: "unknown" | "available" | "unavailable";
+  lastError?: string;
+  issue?: EntryIssue;
+  ackIssue?: EntryIssue;
+  eventId?: string;
+  terminal: boolean;
+  retryDelayMs: number;
+  inFlight: boolean;
+  timer?: NodeJS.Timeout;
+}
+
+const realObservationClock: ObservationClock = {
+  now: () => Date.now(),
+  setTimeout: (callback, ms) => {
+    const timer = setTimeout(callback, ms);
+    timer.unref?.();
+    return timer;
+  },
+  clearTimeout: handle => clearTimeout(handle as NodeJS.Timeout),
+};
+
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+}
+
+function boundedMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/\s+/g, " ").trim().slice(0, 500);
+}
+
+function errorCode(error: unknown): string | undefined {
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return typeof code === "string" && code.length > 0 ? code : undefined;
+}
+
+function issueForEntry(entry: ObservationEntry, issue: EntryIssue): WaitServiceIssueSummary {
+  return {
+    source: "observation",
+    code: issue.code,
+    message: issue.message,
+    registrationId: entry.registration.registrationId,
+    jobId: entry.registration.jobId,
+    workspaceId: entry.registration.workspaceId,
+    binding: entry.registration.bindingName ?? entry.registration.workspaceId,
+    sessionId: entry.registration.sessionId,
+  };
+}
+
+function matchesScope(
+  subject: { workspaceId?: string; binding?: string; sessionId?: string },
+  scope: WaitServiceScope,
+): boolean {
+  if (scope.workspaceId !== undefined && subject.workspaceId !== scope.workspaceId) return false;
+  if (scope.binding !== undefined && subject.binding !== scope.binding) return false;
+  if (scope.sessionId !== undefined && subject.sessionId !== scope.sessionId) return false;
+  return true;
+}
+
+function registrationMatchesScope(registration: TaskObservationRegistration, scope: WaitServiceScope): boolean {
+  return matchesScope({
+    workspaceId: registration.workspaceId,
+    binding: registration.bindingName ?? registration.workspaceId,
+    sessionId: registration.sessionId,
+  }, scope);
+}
+
+function issueMatchesScope(issue: WaitServiceIssueSummary, scope: WaitServiceScope): boolean {
+  const scoped = scope.workspaceId !== undefined || scope.binding !== undefined || scope.sessionId !== undefined;
+  if (!scoped) return true;
+  if (issue.workspaceId === undefined) return false;
+  return matchesScope({
+    workspaceId: issue.workspaceId,
+    binding: issue.binding,
+    sessionId: issue.sessionId,
+  }, scope);
+}
+
+interface AckFileState {
+  state: "missing" | "valid" | "invalid";
+  message?: string;
+}
+
+async function readAckFile(taskDirectory: string, jobId: string): Promise<AckFileState> {
+  try {
+    const raw = JSON.parse(await readFile(join(taskDirectory, "ack.json"), "utf8")) as Record<string, unknown>;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.jobId !== jobId
+      || typeof raw.acknowledgedAt !== "string") {
+      return { state: "invalid", message: "Invalid result acknowledgement file" };
+    }
+    return { state: "valid" };
+  } catch (error) {
+    if (isMissingError(error)) return { state: "missing" };
+    if (error instanceof SyntaxError) return { state: "invalid", message: "Invalid result acknowledgement JSON" };
+    return { state: "invalid", message: boundedMessage(error) };
+  }
+}
+
+function taskDirectoryFor(config: WorkspaceConfig, jobId: string): string {
+  return join(identityStateDirectory(config.localStateDir, config.identity), "tasks", jobId);
+}
+
+function completedAtIso(task: RemoteTask, nowMs: number): string {
+  const completed = task.completedAt;
+  if (typeof completed === "number" && Number.isFinite(completed)) {
+    const ms = completed * 1000;
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+  if (typeof completed === "string" && Number.isFinite(Date.parse(completed))) {
+    return new Date(Date.parse(completed)).toISOString();
+  }
+  return new Date(nowMs).toISOString();
+}
+
+function taskEventIdFor(workspaceIdentity: string, task: RemoteTask): string {
+  if (typeof task.eventId === "string" && /^[0-9a-f]{64}$/.test(task.eventId)) return task.eventId;
+  return createHash("sha256")
+    .update(JSON.stringify([workspaceIdentity, task.jobId, task.state, task.completedAt]))
+    .digest("hex");
+}
+
+/** Observes registered remote tasks, writes completion events and tracks wake-ledger workload. */
+export class TaskObservationEngine {
+  readonly paths: WaitServicePaths;
+  private readonly clock: ObservationClock;
+  private readonly pollIntervalMs: number;
+  private readonly inboxScanIntervalMs: number;
+  private readonly retryBaseMs: number;
+  private readonly retryMaxMs: number;
+  private readonly deliveryWindowMs: number;
+  private readonly createRuntime: ObservationRuntimeFactory;
+  private readonly onWorkChanged?: () => void;
+  private readonly entries = new Map<string, ObservationEntry>();
+  private readonly runtimes = new Map<string, Promise<ObservationRuntime>>();
+  private readonly ackConfigs = new Map<string, WorkspaceConfig>();
+  private ledgerEvents: CompletionEvent[] = [];
+  private ledgerIssues: WaitServiceIssueSummary[] = [];
+  private inboxIssues: WaitServiceIssueSummary[] = [];
+  private syncIssues = new Map<string, WaitServiceIssueSummary>();
+  private inboxTimer?: NodeJS.Timeout;
+  private windowTimer?: unknown;
+  private lastError?: string;
+  private lastErrorAt?: string;
+  private running = false;
+  private stopping = false;
+  private maintenanceInFlight = false;
+
+  constructor(options: TaskObservationOptions = {}) {
+    this.paths = waitServicePaths(resolveWaitServiceStateDir({ stateDir: options.stateDir }));
+    this.clock = options.clock ?? realObservationClock;
+    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_OBSERVATION_POLL_INTERVAL_MS;
+    this.inboxScanIntervalMs = options.inboxScanIntervalMs ?? DEFAULT_OBSERVATION_INBOX_SCAN_INTERVAL_MS;
+    this.retryBaseMs = options.retryBaseMs ?? DEFAULT_OBSERVATION_RETRY_BASE_MS;
+    this.retryMaxMs = options.retryMaxMs ?? DEFAULT_OBSERVATION_RETRY_MAX_MS;
+    this.deliveryWindowMs = options.deliveryWindowMs ?? DEFAULT_COMPLETION_EVENT_DELIVERY_WINDOW_MS;
+    this.createRuntime = options.createRuntime ?? (profilePath => createWorkspaceRuntime(profilePath, { isolated: true }));
+    this.onWorkChanged = options.onWorkChanged;
+    for (const [name, value] of [
+      ["pollIntervalMs", this.pollIntervalMs],
+      ["inboxScanIntervalMs", this.inboxScanIntervalMs],
+      ["retryBaseMs", this.retryBaseMs],
+      ["retryMaxMs", this.retryMaxMs],
+      ["deliveryWindowMs", this.deliveryWindowMs],
+    ] as const) {
+      if (!Number.isFinite(value) || value < 0) throw new WaitServiceError("SERVICE_INVALID_OPTION", `${name} must be nonnegative`);
+    }
+  }
+
+  observedTasks(): number {
+    return this.entries.size;
+  }
+
+  activeTasks(): number {
+    let count = 0;
+    for (const entry of this.entries.values()) if (!entry.terminal) count++;
+    return count;
+  }
+
+  pendingEvents(): number {
+    const now = this.clock.now();
+    return this.ledgerEvents.filter(event => isCompletionEventImmediate(event, now, this.deliveryWindowMs)).length;
+  }
+
+  connectionUnavailableCount(): number {
+    let count = 0;
+    for (const entry of this.entries.values()) if (entry.connection === "unavailable") count++;
+    return count;
+  }
+
+  issueCount(): number {
+    return this.issues().length;
+  }
+
+  issues(): WaitServiceIssueSummary[] {
+    const issues: WaitServiceIssueSummary[] = [...this.inboxIssues, ...this.ledgerIssues, ...this.syncIssues.values()];
+    for (const entry of this.entries.values()) {
+      if (entry.issue) issues.push(issueForEntry(entry, entry.issue));
+      if (entry.ackIssue) issues.push(issueForEntry(entry, entry.ackIssue));
+    }
+    return issues;
+  }
+
+  recentError(): { lastError?: string; lastErrorAt?: string } {
+    return {
+      ...(this.lastError !== undefined ? { lastError: this.lastError } : {}),
+      ...(this.lastErrorAt !== undefined ? { lastErrorAt: this.lastErrorAt } : {}),
+    };
+  }
+
+  private recordError(error: unknown, code?: string): void {
+    const message = boundedMessage(error);
+    this.lastError = code ? `${code}: ${message}` : message;
+    this.lastErrorAt = new Date(this.clock.now()).toISOString();
+  }
+
+  private notifyWorkChanged(): void {
+    try {
+      this.onWorkChanged?.();
+    } catch {
+      // A listener failure must not break observation.
+    }
+  }
+
+  private clearEntryTimer(entry: ObservationEntry): void {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+  }
+
+  private clearInboxTimer(): void {
+    if (this.inboxTimer) {
+      clearTimeout(this.inboxTimer);
+      this.inboxTimer = undefined;
+    }
+  }
+
+  private clearWindowTimer(): void {
+    if (this.windowTimer !== undefined) {
+      this.clock.clearTimeout(this.windowTimer);
+      this.windowTimer = undefined;
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.running) return;
+    this.running = true;
+    this.stopping = false;
+    try {
+      await this.refreshLedger();
+      const transferred = await deferExpiredCompletionEvents({
+        stateDir: this.paths.stateDir,
+        now: this.clock.now(),
+        deliveryWindowMs: this.deliveryWindowMs,
+      });
+      if (transferred.length > 0) await this.refreshLedger();
+      await this.scanInbox();
+      await this.syncAcknowledgedEvents();
+      this.scheduleWindowTimer();
+    } catch (error) {
+      this.recordError(error, "OBSERVATION_START_FAILED");
+    }
+    this.scheduleInboxScan();
+  }
+
+  async stop(options: { force?: boolean; timeoutMs?: number } = {}): Promise<void> {
+    this.stopping = true;
+    this.running = false;
+    this.clearInboxTimer();
+    this.clearWindowTimer();
+    for (const entry of this.entries.values()) this.clearEntryTimer(entry);
+    if (!options.force && this.inFlightCount() > 0) {
+      const timeoutMs = options.timeoutMs ?? 1000;
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        Promise.allSettled([...this.activeOperations]),
+        new Promise<void>(resolveTimeout => { timer = setTimeout(resolveTimeout, timeoutMs); timer.unref?.(); }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    const pending = [...this.runtimes.values()];
+    this.runtimes.clear();
+    await Promise.allSettled(pending.map(async promise => {
+      try {
+        const runtime = await promise;
+        runtime.close();
+      } catch {
+        // Failed runtime creation has nothing to close.
+      }
+    }));
+    this.entries.clear();
+  }
+
+  private readonly activeOperations = new Set<Promise<void>>();
+
+  private inFlightCount(): number {
+    return this.activeOperations.size;
+  }
+
+  private scheduleInboxScan(): void {
+    if (!this.running || this.stopping) return;
+    this.clearInboxTimer();
+    this.inboxTimer = setTimeout(() => {
+      this.inboxTimer = undefined;
+      void this.onInboxScanTimer();
+    }, Math.max(1, this.inboxScanIntervalMs));
+    this.inboxTimer.unref?.();
+  }
+
+  private async onInboxScanTimer(): Promise<void> {
+    if (!this.running || this.stopping) return;
+    try {
+      await this.scanInbox();
+      if (!this.maintenanceInFlight) {
+        this.maintenanceInFlight = true;
+        try {
+          const pendingBefore = this.pendingEvents();
+          const expired = await deferExpiredCompletionEvents({
+            stateDir: this.paths.stateDir,
+            now: this.clock.now(),
+            deliveryWindowMs: this.deliveryWindowMs,
+          });
+          await this.refreshLedger();
+          if (expired.length > 0) {
+            this.recordError(`Deferred ${expired.length} expired completion event(s)`, "DELIVERY_WINDOW_EXPIRED");
+          }
+          await this.syncAcknowledgedEvents();
+          this.scheduleWindowTimer();
+          if (this.pendingEvents() !== pendingBefore) this.notifyWorkChanged();
+        } finally {
+          this.maintenanceInFlight = false;
+        }
+      }
+    } catch (error) {
+      this.recordError(error, "INBOX_SCAN_FAILED");
+    }
+    this.scheduleInboxScan();
+  }
+
+  private setInboxIssues(issues: Array<{ file: string; code: string }>): void {
+    this.inboxIssues = issues.map(issue => ({
+      source: "inbox" as const,
+      code: issue.code,
+      file: issue.file,
+      message: issue.code === "INVALID_JSON" ? "Task observation inbox file is not valid JSON" : "Task observation inbox file is invalid",
+    }));
+  }
+
+  private async refreshLedger(): Promise<void> {
+    const read = await readCompletionEvents({ stateDir: this.paths.stateDir });
+    this.ledgerEvents = read.events;
+    this.ledgerIssues = read.issues.map(issue => ({
+      source: "ledger" as const,
+      code: issue.code,
+      file: issue.file,
+      message: issue.code === "INVALID_JSON" ? "Completion event file is not valid JSON" : "Completion event file is invalid",
+    }));
+  }
+
+  private async scanInbox(): Promise<void> {
+    const read = await readTaskObservations({ stateDir: this.paths.stateDir });
+    this.setInboxIssues(read.issues);
+    for (const registration of read.registrations) {
+      if (this.entries.has(registration.registrationId)) {
+        const existing = this.entries.get(registration.registrationId)!;
+        if (JSON.stringify(existing.registration) !== JSON.stringify(registration)) {
+          existing.issue = { code: "REGISTRATION_CONFLICT", message: "A different registration exists for this task identifier" };
+        }
+        continue;
+      }
+      await this.addRegistration(registration, { checkExistingEvent: true });
+    }
+  }
+
+  private async findEventForRegistration(registration: TaskObservationRegistration): Promise<CompletionEvent | undefined> {
+    const read = await readCompletionEvents({ stateDir: this.paths.stateDir });
+    return read.events.find(event => event.workspaceId === registration.workspaceId
+      && event.jobId === registration.jobId && event.sessionId === registration.sessionId);
+  }
+
+  private async addRegistration(
+    registration: TaskObservationRegistration,
+    options: { checkExistingEvent: boolean },
+  ): Promise<WaitServiceRegisterTaskResult> {
+    const result = (status: WaitServiceRegisterTaskResult["status"], observing: boolean): WaitServiceRegisterTaskResult => ({
+      registered: true,
+      registrationId: registration.registrationId,
+      jobId: registration.jobId,
+      workspaceId: registration.workspaceId,
+      binding: registration.bindingName ?? registration.workspaceId,
+      sessionId: registration.sessionId,
+      status,
+      observing,
+    });
+    if (options.checkExistingEvent) {
+      const existingEvent = await this.findEventForRegistration(registration);
+      if (existingEvent) {
+        const acknowledged = await this.syncSingleEventAcknowledgement(existingEvent);
+        await removeTaskObservationRegistration(registration.registrationId, { stateDir: this.paths.stateDir })
+          .catch(error => this.recordError(error, "INBOX_CLEANUP_FAILED"));
+        return result(acknowledged ? "acknowledged" : "existing-event", false);
+      }
+    }
+    const entry: ObservationEntry = {
+      registration,
+      connection: "unknown",
+      terminal: false,
+      retryDelayMs: 0,
+      inFlight: false,
+    };
+    this.entries.set(registration.registrationId, entry);
+    this.scheduleEntry(entry, 0);
+    this.notifyWorkChanged();
+    return result("observing", true);
+  }
+
+  async registerObservation(registrationInput: TaskObservationRegistration): Promise<WaitServiceRegisterTaskResult> {
+    const registration = parseTaskObservationRegistration(registrationInput);
+    if (!registration) throw new WaitServiceError("SERVICE_INVALID_PARAMS", "Invalid task observation registration");
+    const existing = this.entries.get(registration.registrationId);
+    if (existing) {
+      if (JSON.stringify(existing.registration) !== JSON.stringify(registration)) {
+        existing.issue = { code: "REGISTRATION_CONFLICT", message: "A different registration exists for this task identifier" };
+        throw new WaitServiceError("SERVICE_REGISTRATION_CONFLICT", "A different registration already watches this task");
+      }
+      return {
+        registered: true,
+        registrationId: registration.registrationId,
+        jobId: registration.jobId,
+        workspaceId: registration.workspaceId,
+        binding: registration.bindingName ?? registration.workspaceId,
+        sessionId: registration.sessionId,
+        status: "already-observing",
+        observing: true,
+      };
+    }
+    return this.addRegistration(registration, { checkExistingEvent: true });
+  }
+
+  private scheduleEntry(entry: ObservationEntry, delayMs: number): void {
+    if (!this.running || this.stopping) return;
+    this.clearEntryTimer(entry);
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined;
+      void this.runEntry(entry);
+    }, Math.max(0, delayMs));
+    entry.timer.unref?.();
+  }
+
+  private async runEntry(entry: ObservationEntry): Promise<void> {
+    if (!this.running || this.stopping || this.entries.get(entry.registration.registrationId) !== entry || entry.inFlight) return;
+    entry.inFlight = true;
+    let nextDelayMs = this.pollIntervalMs;
+    const operation = (async () => {
+      try {
+        const outcome = await this.observeOnce(entry);
+        if (outcome === "done") return;
+        nextDelayMs = outcome.nextDelayMs;
+      } catch (error) {
+        const delay = this.nextFailureDelay(entry);
+        entry.issue = { code: "OBSERVATION_ERROR", message: boundedMessage(error) };
+        this.recordError(error, "OBSERVATION_ERROR");
+        nextDelayMs = delay;
+      } finally {
+        entry.inFlight = false;
+      }
+    })();
+    this.activeOperations.add(operation);
+    try {
+      await operation;
+    } finally {
+      this.activeOperations.delete(operation);
+      if (!this.stopping && this.entries.get(entry.registration.registrationId) === entry) {
+        this.scheduleEntry(entry, nextDelayMs);
+      }
+    }
+  }
+
+  private nextFailureDelay(entry: ObservationEntry): number {
+    entry.retryDelayMs = entry.retryDelayMs <= 0
+      ? this.retryBaseMs
+      : Math.min(entry.retryDelayMs * 2, this.retryMaxMs);
+    return entry.retryDelayMs;
+  }
+
+  private async getRuntime(profilePath: string): Promise<ObservationRuntime> {
+    const key = canonicalPath(profilePath);
+    let pending = this.runtimes.get(key);
+    if (!pending) {
+      pending = this.createRuntime(profilePath).then(runtime => {
+        if (this.stopping) {
+          try { runtime.close(); } catch { /* ignore */ }
+        }
+        return runtime;
+      });
+      this.runtimes.set(key, pending);
+      pending.catch(() => {
+        if (this.runtimes.get(key) === pending) this.runtimes.delete(key);
+      });
+    }
+    return pending;
+  }
+
+  private async observeOnce(entry: ObservationEntry): Promise<"done" | { nextDelayMs: number }> {
+    if (this.stopping) return { nextDelayMs: this.pollIntervalMs };
+    const registration = entry.registration;
+    let runtime: ObservationRuntime;
+    try {
+      runtime = await this.getRuntime(registration.profilePath);
+    } catch (error) {
+      const code = errorCode(error);
+      entry.issue = {
+        code: "PROFILE_LOAD_FAILED",
+        message: `Could not load observation binding profile (${code ?? "PROFILE_INVALID"}): ${boundedMessage(error)}`,
+      };
+      entry.lastError = entry.issue.message;
+      this.recordError(error, "PROFILE_LOAD_FAILED");
+      return { nextDelayMs: this.nextFailureDelay(entry) };
+    }
+    if (this.stopping) return { nextDelayMs: this.pollIntervalMs };
+
+    const taskDirectory = taskDirectoryFor(runtime.config, registration.jobId);
+    const ack = await readAckFile(taskDirectory, registration.jobId);
+    if (ack.state === "invalid") {
+      entry.ackIssue = { code: "INVALID_ACKNOWLEDGEMENT", message: ack.message ?? "Invalid result acknowledgement" };
+    } else {
+      entry.ackIssue = undefined;
+    }
+    if (ack.state === "valid") {
+      const existingEvent = await this.findEventForRegistration(registration);
+      if (existingEvent) await this.syncSingleEventAcknowledgement(existingEvent);
+      await removeTaskObservationRegistration(registration.registrationId, { stateDir: this.paths.stateDir });
+      this.finishEntry(entry);
+      return "done";
+    }
+    if (this.stopping) return { nextDelayMs: this.pollIntervalMs };
+
+    let task: RemoteTask;
+    try {
+      task = await runtime.tasks.status(registration.jobId);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "JOB_NOT_FOUND" || code === "REGISTRY_CORRUPT") {
+        entry.issue = {
+          code: "TASK_RECORD_MISSING",
+          message: `Task record is missing or invalid (${code}): ${boundedMessage(error)}`,
+        };
+        entry.lastError = entry.issue.message;
+        this.recordError(error, "TASK_RECORD_MISSING");
+      } else {
+        entry.connection = "unavailable";
+        entry.lastError = boundedMessage(error);
+        entry.issue = {
+          code: "CONNECTION_UNAVAILABLE",
+          message: `${code ?? "CONNECTION_UNAVAILABLE"}: ${boundedMessage(error)}`,
+        };
+        this.recordError(error, code ?? "CONNECTION_UNAVAILABLE");
+      }
+      return { nextDelayMs: this.nextFailureDelay(entry) };
+    }
+    if (this.stopping) return { nextDelayMs: this.pollIntervalMs };
+
+    const previousState = entry.taskState;
+    const previousConnection = entry.connection;
+    entry.connection = "available";
+    entry.lastContactAt = new Date(this.clock.now()).toISOString();
+    entry.taskState = task.state;
+    entry.lastError = undefined;
+    entry.issue = undefined;
+    entry.retryDelayMs = 0;
+
+    if (!TERMINAL_TASK_STATES.has(task.state)) {
+      entry.terminal = false;
+      if (previousState !== entry.taskState || previousConnection !== entry.connection) this.notifyWorkChanged();
+      return { nextDelayMs: this.pollIntervalMs };
+    }
+
+    entry.terminal = true;
+    // Re-check acknowledgement right before creating the event so an ack that
+    // raced with the status response suppresses a wake event.
+    const terminalAck = await readAckFile(taskDirectory, registration.jobId);
+    if (terminalAck.state === "valid") {
+      const existingEvent = await this.findEventForRegistration(registration);
+      if (existingEvent) await this.syncSingleEventAcknowledgement(existingEvent);
+      await removeTaskObservationRegistration(registration.registrationId, { stateDir: this.paths.stateDir });
+      this.finishEntry(entry);
+      return "done";
+    }
+    if (this.stopping) return { nextDelayMs: this.pollIntervalMs };
+
+    try {
+      const record = await runtime.tasks.record(registration.jobId);
+      const completedAt = completedAtIso(task, this.clock.now());
+      const eventId = taskEventIdFor(runtime.config.identity, task);
+      const state = task.state as CompletionEventState;
+      const event = createCompletionEvent({
+        eventId,
+        jobId: registration.jobId,
+        workspaceId: registration.workspaceId,
+        ...(registration.bindingName !== undefined ? { bindingName: registration.bindingName } : {}),
+        profilePath: registration.profilePath,
+        sessionId: registration.sessionId,
+        intent: registration.intent,
+        commandPreview: typeof record.command === "string" ? record.command : "",
+        state,
+        ...(typeof task.exitCode === "number" && Number.isFinite(task.exitCode) ? { exitCode: Math.trunc(task.exitCode) } : {}),
+        ...(typeof task.reason === "string" && task.reason.length > 0 ? { reason: task.reason.slice(0, 500) } : {}),
+        createdAt: Number.isFinite(Date.parse(record.createdAt)) ? record.createdAt : registration.createdAt,
+        completedAt,
+      });
+      const written = await writeCompletionEvent(event, { stateDir: this.paths.stateDir });
+      entry.eventId = written.event.eventId;
+      await removeTaskObservationRegistration(registration.registrationId, { stateDir: this.paths.stateDir });
+      await this.refreshLedger();
+      this.scheduleWindowTimer();
+      this.finishEntry(entry);
+      return "done";
+    } catch (error) {
+      const code = errorCode(error);
+      entry.issue = {
+        code: code === "JOB_NOT_FOUND" || code === "REGISTRY_CORRUPT" ? "TASK_RECORD_MISSING" : "EVENT_WRITE_FAILED",
+        message: `Could not finalize completion event: ${boundedMessage(error)}`,
+      };
+      entry.lastError = entry.issue.message;
+      this.recordError(error, entry.issue.code);
+      return { nextDelayMs: this.nextFailureDelay(entry) };
+    }
+  }
+
+  private finishEntry(entry: ObservationEntry): void {
+    this.clearEntryTimer(entry);
+    this.entries.delete(entry.registration.registrationId);
+    this.notifyWorkChanged();
+  }
+
+  private async loadAckConfig(profilePath: string): Promise<WorkspaceConfig> {
+    const key = canonicalPath(profilePath);
+    const cached = this.ackConfigs.get(key);
+    if (cached) return cached;
+    const config = await loadWorkspaceConfig(profilePath);
+    this.ackConfigs.set(key, config);
+    return config;
+  }
+
+  /** Confirm an event when its task already has a valid local ack.json. */
+  private async syncSingleEventAcknowledgement(event: CompletionEvent): Promise<boolean> {
+    if (event.delivery.status === "confirmed") {
+      this.syncIssues.delete(`ack:${event.eventId}`);
+      return true;
+    }
+    try {
+      const config = await this.loadAckConfig(event.profilePath);
+      const ack = await readAckFile(taskDirectoryFor(config, event.jobId), event.jobId);
+      if (ack.state === "invalid") {
+        this.syncIssues.set(`ack:${event.eventId}`, {
+          source: "observation",
+          code: "INVALID_ACKNOWLEDGEMENT",
+          message: ack.message ?? "Invalid result acknowledgement",
+          jobId: event.jobId,
+          workspaceId: event.workspaceId,
+          binding: event.bindingName ?? event.workspaceId,
+          sessionId: event.sessionId,
+        });
+        return false;
+      }
+      if (ack.state === "missing") {
+        this.syncIssues.delete(`ack:${event.eventId}`);
+        return false;
+      }
+      this.syncIssues.delete(`ack:${event.eventId}`);
+      const updated = await updateCompletionEventDelivery(event.eventId, { status: "confirmed" }, { stateDir: this.paths.stateDir });
+      this.replaceLedgerEvent(updated);
+      this.notifyWorkChanged();
+      return true;
+    } catch (error) {
+      this.syncIssues.set(`ack:${event.eventId}`, {
+        source: "observation",
+        code: "PROFILE_LOAD_FAILED",
+        message: `Could not check acknowledgement for ${event.jobId}: ${boundedMessage(error)}`,
+        jobId: event.jobId,
+        workspaceId: event.workspaceId,
+        binding: event.bindingName ?? event.workspaceId,
+        sessionId: event.sessionId,
+      });
+      return false;
+    }
+  }
+
+  private replaceLedgerEvent(updated: CompletionEvent): void {
+    const index = this.ledgerEvents.findIndex(event => event.eventId === updated.eventId);
+    if (index >= 0) this.ledgerEvents[index] = updated;
+    else this.ledgerEvents.push(updated);
+  }
+
+  async syncAcknowledgedEvents(): Promise<void> {
+    let changed = false;
+    for (const event of [...this.ledgerEvents]) {
+      if (event.delivery.status === "confirmed") continue;
+      const wasConfirmed = await this.syncSingleEventAcknowledgement(event);
+      if (wasConfirmed) changed = true;
+    }
+    if (changed) {
+      await this.refreshLedger();
+      this.notifyWorkChanged();
+    }
+  }
+
+  private scheduleWindowTimer(): void {
+    if (!this.running || this.stopping) return;
+    this.clearWindowTimer();
+    const now = this.clock.now();
+    let earliest: number | undefined;
+    let expired = false;
+    for (const event of this.ledgerEvents) {
+      if (event.delivery.status !== "pending") continue;
+      const deadline = Date.parse(event.completedAt) + this.deliveryWindowMs;
+      if (!Number.isFinite(deadline)) continue;
+      if (deadline <= now) {
+        expired = true;
+        continue;
+      }
+      if (earliest === undefined || deadline < earliest) earliest = deadline;
+    }
+    if (expired) earliest = now;
+    if (earliest === undefined) return;
+    this.windowTimer = this.clock.setTimeout(() => {
+      this.windowTimer = undefined;
+      void this.runWindowTick();
+    }, Math.max(0, earliest - now));
+  }
+
+  private async runWindowTick(): Promise<void> {
+    if (this.stopping) return;
+    try {
+      const changed = await deferExpiredCompletionEvents({
+        stateDir: this.paths.stateDir,
+        now: this.clock.now(),
+        deliveryWindowMs: this.deliveryWindowMs,
+      });
+      if (changed.length > 0) {
+        await this.refreshLedger();
+        this.notifyWorkChanged();
+      }
+    } catch (error) {
+      this.recordError(error, "LEDGER_TRANSITION_FAILED");
+    }
+    this.scheduleWindowTimer();
+  }
+
+  async list(scope: WaitServiceScope = {}): Promise<WaitServiceListResult> {
+    await deferExpiredCompletionEvents({
+      stateDir: this.paths.stateDir,
+      now: this.clock.now(),
+      deliveryWindowMs: this.deliveryWindowMs,
+    });
+    await this.refreshLedger();
+    await this.syncAcknowledgedEvents();
+    const events = this.ledgerEvents;
+    const eventsByJob = new Map<string, CompletionEvent>();
+    for (const event of events) eventsByJob.set(`${event.workspaceId}\u0000${event.jobId}`, event);
+    const tasks: ObservationTaskSummary[] = [];
+    for (const entry of this.entries.values()) {
+      const registration = entry.registration;
+      if (!registrationMatchesScope(registration, scope)) continue;
+      const event = eventsByJob.get(`${registration.workspaceId}\u0000${registration.jobId}`);
+      tasks.push({
+        registrationId: registration.registrationId,
+        jobId: registration.jobId,
+        workspaceId: registration.workspaceId,
+        binding: registration.bindingName ?? registration.workspaceId,
+        sessionId: registration.sessionId,
+        intent: registration.intent,
+        state: entry.taskState ?? "observing",
+        createdAt: registration.createdAt,
+        lastContactAt: entry.lastContactAt ?? null,
+        connection: entry.connection,
+        eventId: event?.eventId ?? null,
+        deliveryStatus: event?.delivery.status ?? null,
+        ...(entry.lastError !== undefined ? { lastError: entry.lastError } : {}),
+      });
+    }
+    const filteredEvents: CompletionEventSummary[] = events
+      .filter(event => completionEventMatchesScope(event, scope))
+      .map(summarizeCompletionEvent);
+    const issues = this.issues().filter(issue => issueMatchesScope(issue, scope));
+    this.scheduleWindowTimer();
+    return {
+      tasks,
+      events: filteredEvents,
+      ...(issues.length > 0 ? { issues } : {}),
+    };
+  }
+}

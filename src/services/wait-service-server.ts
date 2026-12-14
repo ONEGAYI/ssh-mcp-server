@@ -34,6 +34,8 @@ import {
   type WaitServiceStatus,
   type WaitServiceStopParams,
 } from "./wait-service-protocol.js";
+import { writeTaskObservationRegistration } from "./wait-service-inbox.js";
+import { TaskObservationEngine, type TaskObservationOptions } from "./wait-service-observation.js";
 
 export interface WaitServiceWorkload {
   observedTasks(): number;
@@ -57,12 +59,6 @@ const realClock: WaitServiceClock = {
   clearTimeout: handle => clearTimeout(handle as NodeJS.Timeout),
 };
 
-const zeroWorkload: WaitServiceWorkload = {
-  observedTasks: () => 0,
-  activeTasks: () => 0,
-  pendingEvents: () => 0,
-};
-
 export interface WaitServiceScopeAuthorizer {
   (hello: WaitServiceHello, scope: WaitServiceScope, method: string): void | Promise<void>;
 }
@@ -78,6 +74,14 @@ export interface WaitServiceOptions {
   clock?: WaitServiceClock;
   workload?: WaitServiceWorkload;
   authorizeScope?: WaitServiceScopeAuthorizer;
+  observation?: TaskObservationOptions;
+  /** Convenience top-level aliases forwarded to the observation engine. */
+  pollIntervalMs?: number;
+  inboxScanIntervalMs?: number;
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+  deliveryWindowMs?: number;
+  createRuntime?: TaskObservationOptions["createRuntime"];
 }
 
 type ServiceState = "idle" | "starting" | "running" | "stopping" | "stopped";
@@ -136,6 +140,7 @@ export class WaitService {
   private readonly protocolVersion: number;
   private readonly buildVersion: string;
   private readonly clock: WaitServiceClock;
+  private readonly observer: TaskObservationEngine;
   private readonly workload: WaitServiceWorkload;
   private readonly authorizeScope?: WaitServiceScopeAuthorizer;
   private readonly processStartTimeOverride?: string;
@@ -160,6 +165,11 @@ export class WaitService {
   private writeQueue: Promise<void> = Promise.resolve();
   private lastError?: string;
   private bound = false;
+  private incompatibleSeen = false;
+  private draining = false;
+  private versionDrainRequested = false;
+  private versionExitScheduled = false;
+  private incompatibleReason?: string;
 
   constructor(options: WaitServiceOptions) {
     this.paths = waitServicePaths(options.stateDir);
@@ -168,8 +178,24 @@ export class WaitService {
     this.protocolVersion = options.protocolVersion ?? 1;
     this.buildVersion = options.buildVersion ?? SERVER_CONFIG.version;
     this.clock = options.clock ?? realClock;
-    this.workload = options.workload ?? zeroWorkload;
     this.authorizeScope = options.authorizeScope;
+    this.observer = new TaskObservationEngine({
+      ...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}),
+      ...(options.inboxScanIntervalMs !== undefined ? { inboxScanIntervalMs: options.inboxScanIntervalMs } : {}),
+      ...(options.retryBaseMs !== undefined ? { retryBaseMs: options.retryBaseMs } : {}),
+      ...(options.retryMaxMs !== undefined ? { retryMaxMs: options.retryMaxMs } : {}),
+      ...(options.deliveryWindowMs !== undefined ? { deliveryWindowMs: options.deliveryWindowMs } : {}),
+      ...(options.createRuntime !== undefined ? { createRuntime: options.createRuntime } : {}),
+      ...options.observation,
+      stateDir: this.paths.stateDir,
+      clock: this.clock,
+      onWorkChanged: () => this.notifyWorkChanged(),
+    });
+    this.workload = options.workload ?? {
+      observedTasks: () => this.observer.observedTasks(),
+      activeTasks: () => this.observer.activeTasks(),
+      pendingEvents: () => this.observer.pendingEvents(),
+    };
     this.processStartTimeOverride = options.processStartTime;
     this.processStartTimeQuery = options.processStartTimeQuery ?? queryProcessStartTime;
     if (!Number.isSafeInteger(this.idleTimeoutMs) || this.idleTimeoutMs < 0) {
@@ -226,15 +252,21 @@ export class WaitService {
         await release().catch(() => undefined);
       }
 
+      await this.observer.start();
       this.state = "running";
       this.lastActivityAt = this.clock.now();
       this.idleSince = this.hasActiveWork() ? undefined : this.lastActivityAt;
+      await this.persistRegistry().catch(error => {
+        this.lastError = error instanceof Error ? error.message : String(error);
+      });
       this.ready.resolve();
       this.scheduleHeartbeat();
       this.scheduleIdleTimer();
+      this.notifyWorkChanged();
       return this.getStatus();
     } catch (error) {
       this.state = "stopped";
+      await this.observer.stop({ force: true }).catch(() => undefined);
       this.ready.reject(error);
       this.ready.promise.catch(() => undefined);
       this.closed.resolve();
@@ -347,6 +379,8 @@ export class WaitService {
 
   getStatus(): WaitServiceStatus {
     const counts = this.counts();
+    const issues = this.observer.issues();
+    const recent = this.observer.recentError();
     return {
       serviceId: this.serviceId,
       pid: process.pid,
@@ -362,15 +396,31 @@ export class WaitService {
       observedTasks: counts.observedTasks,
       activeTasks: counts.activeTasks,
       pendingEvents: counts.pendingEvents,
+      issueCount: this.observer.issueCount(),
+      connectionUnavailable: this.observer.connectionUnavailableCount(),
+      draining: this.draining || this.versionDrainRequested,
+      incompatibleSeen: this.incompatibleSeen,
+      ...(issues.length > 0 ? { issues } : {}),
+      ...recent,
     };
   }
 
-  async list(_scope: WaitServiceScope = {}): Promise<WaitServiceListResult> {
-    return { tasks: [], events: [] };
+  async list(scope: WaitServiceScope = {}): Promise<WaitServiceListResult> {
+    const result = await this.observer.list(scope);
+    this.notifyWorkChanged();
+    return result;
   }
 
   notifyWorkChanged(): void {
     if (this.state !== "running") return;
+    if (this.versionDrainRequested) {
+      this.clearIdleTimer();
+      this.idleSince = undefined;
+      if (!this.hasActiveWork()) {
+        void this.beginShutdown({ force: false });
+      }
+      return;
+    }
     if (this.hasActiveWork()) {
       this.clearIdleTimer();
       this.idleSince = undefined;
@@ -534,6 +584,49 @@ export class WaitService {
     return { type: "hello-error", ...error };
   }
 
+  private scheduleIncompatibleExit(): void {
+    if (this.versionExitScheduled) return;
+    this.versionExitScheduled = true;
+    setImmediate(() => {
+      void this.beginShutdown({ force: false });
+    });
+  }
+
+  private async handleIncompatibleHello(session: ConnectionSession, error: WaitServiceHelloError): Promise<void> {
+    if (this.hasActiveWork()) {
+      const counts = this.counts();
+      this.incompatibleSeen = true;
+      this.draining = true;
+      this.versionDrainRequested = true;
+      this.incompatibleReason = error.reason ?? this.incompatibleReason;
+      this.clearIdleTimer();
+      this.idleSince = undefined;
+      await this.writeAndEnd(session.socket, this.helloError({
+        code: "SERVICE_VERSION_BUSY",
+        message: `The shared wait service is busy with observed work (${counts.activeTasks} active tasks, ${counts.pendingEvents} pending events); it will exit after draining`,
+        reason: error.reason,
+        serviceProtocolVersion: this.protocolVersion,
+        serviceBuildVersion: this.buildVersion,
+        observedTasks: counts.observedTasks,
+        activeTasks: counts.activeTasks,
+        pendingEvents: counts.pendingEvents,
+        draining: true,
+        exiting: false,
+      }));
+      return;
+    }
+    this.incompatibleSeen = true;
+    await this.writeAndEnd(session.socket, {
+      ...error,
+      observedTasks: 0,
+      activeTasks: 0,
+      pendingEvents: 0,
+      draining: false,
+      exiting: true,
+    });
+    this.scheduleIncompatibleExit();
+  }
+
   private async handleIncomingMessage(session: ConnectionSession, value: unknown): Promise<void> {
     if (!session.authenticated) {
       const validation = validateWaitServiceHello(value, {
@@ -543,6 +636,10 @@ export class WaitService {
       });
       if (!validation.ok) {
         this.clearHandshakeTimer(session);
+        if (validation.error.code === "SERVICE_VERSION_INCOMPATIBLE") {
+          await this.handleIncompatibleHello(session, validation.error);
+          return;
+        }
         await this.writeAndEnd(session.socket, validation.error);
         return;
       }
@@ -585,6 +682,53 @@ export class WaitService {
       let result: unknown;
       if (envelope.request.method === "status") {
         result = this.getStatus();
+      } else if (envelope.request.method === "registerTask") {
+        if (this.versionDrainRequested || this.draining) {
+          const counts = this.counts();
+          throw new WaitServiceError(
+            "SERVICE_VERSION_BUSY",
+            "The shared wait service is draining for a version switch and is not accepting new task registrations",
+            {
+              ...(this.incompatibleReason ? { reason: this.incompatibleReason } : {}),
+              serviceProtocolVersion: this.protocolVersion,
+              serviceBuildVersion: this.buildVersion,
+              observedTasks: counts.observedTasks,
+              activeTasks: counts.activeTasks,
+              pendingEvents: counts.pendingEvents,
+              draining: true,
+            },
+          );
+        }
+        const clientType = session.hello?.clientType;
+        if (clientType !== "mcp" && clientType !== "cli") {
+          throw new WaitServiceError("SERVICE_FORBIDDEN", "Only MCP and CLI clients may register observed tasks");
+        }
+        const registration = params.registration!;
+        const scope: WaitServiceScope = {
+          workspaceId: registration.workspaceId,
+          binding: registration.bindingName ?? registration.workspaceId,
+          sessionId: registration.sessionId,
+        };
+        if (this.authorizeScope) {
+          try {
+            await this.authorizeScope(session.hello!, scope, "registerTask");
+          } catch (error) {
+            throw new WaitServiceError(
+              error instanceof WaitServiceError ? error.code : "SERVICE_FORBIDDEN",
+              error instanceof Error ? error.message : "Request scope is not authorized",
+            );
+          }
+        }
+        try {
+          await writeTaskObservationRegistration(registration, { stateDir: this.paths.stateDir });
+        } catch (error) {
+          throw new WaitServiceError(
+            "SERVICE_INBOX_WRITE_FAILED",
+            `Could not write task observation registration: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        result = await this.observer.registerObservation(registration);
+        this.notifyWorkChanged();
       } else {
         const scope = params.scope ?? {};
         try {
@@ -605,9 +749,11 @@ export class WaitService {
         result,
       });
     } catch (error) {
+      const details = error instanceof WaitServiceError ? error.details : undefined;
       await this.writeErrorResponse(session.socket, envelope.request.id, {
         code: error instanceof WaitServiceError ? error.code : "SERVICE_INTERNAL_ERROR",
         message: error instanceof Error ? error.message : "Unexpected service error",
+        ...(details && Object.keys(details).length > 0 ? { details } : {}),
       });
     } finally {
       this.inFlight--;
@@ -730,9 +876,11 @@ export class WaitService {
     if (!force) {
       await this.waitForInFlight();
       if (options.drain) await this.waitForWorkloadIdle(options.timeoutMs);
+      await this.observer.stop({ force: false, timeoutMs: 500 }).catch(() => undefined);
       for (const socket of this.sockets) socket.end();
       await this.awaitServerClosed(2000, true);
     } else {
+      await this.observer.stop({ force: true }).catch(() => undefined);
       for (const socket of this.sockets) socket.destroy();
       await this.awaitServerClosed(500, false);
     }
