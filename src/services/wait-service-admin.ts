@@ -27,6 +27,7 @@ import {
 } from "./wait-service-client.js";
 import type {
   WaitServiceListResult,
+  WaitServiceScope,
   WaitServiceStatus,
   WaitServiceStopParams,
 } from "./wait-service-protocol.js";
@@ -37,6 +38,8 @@ export interface WaitServiceAdminOptions extends WaitServiceStateDirOptions {
   connectTimeoutMs?: number;
   requestTimeoutMs?: number;
   processStartTimeQuery?: ProcessStartTimeQuery;
+  /** Handshake client type for read-only status/list calls; management stays cli. */
+  clientType?: WaitServiceClientType;
 }
 
 function clientOptions(options: WaitServiceAdminOptions, clientType: WaitServiceClientType): WaitServiceClientOptions {
@@ -81,7 +84,7 @@ export interface WaitServiceStatusResult {
 export async function getWaitServiceStatus(options: WaitServiceAdminOptions = {}): Promise<WaitServiceStatusResult> {
   const paths = adminPaths(options);
   try {
-    const client = await connectWaitService(clientOptions(options, "cli"));
+    const client = await connectWaitService(clientOptions(options, options.clientType ?? "cli"));
     try {
       return { running: true, service: await client.status() };
     } finally {
@@ -98,17 +101,22 @@ export async function getWaitServiceStatus(options: WaitServiceAdminOptions = {}
   return { running: false, service: null };
 }
 
+export interface WaitServiceListAdminOptions extends WaitServiceAdminOptions {
+  /** Scope forwarded to the service list method (workspaceId/binding/sessionId). */
+  scope?: WaitServiceScope;
+}
+
 export interface WaitServiceListAdminResult extends WaitServiceListResult {
   running: boolean;
   service: WaitServiceStatus | null;
 }
 
-export async function listWaitService(options: WaitServiceAdminOptions = {}): Promise<WaitServiceListAdminResult> {
+export async function listWaitService(options: WaitServiceListAdminOptions = {}): Promise<WaitServiceListAdminResult> {
   try {
-    const client = await connectWaitService(clientOptions(options, "cli"));
+    const client = await connectWaitService(clientOptions(options, options.clientType ?? "cli"));
     try {
       const service = await client.status();
-      const list = await client.list();
+      const list = await client.list(options.scope ?? {});
       return { running: true, service, tasks: list.tasks, events: list.events };
     } finally {
       client.close();

@@ -224,6 +224,16 @@ export class SSHConnectionManager {
   }
 
   /**
+   * Create an isolated, non-singleton manager for plugin-global workspace
+   * runtimes. Multiple bindings share one process, and setConfig() on a shared
+   * singleton disconnects every connection; each cached binding runtime owns
+   * its own manager instead while the legacy singleton API stays unchanged.
+   */
+  public static createIsolated(): SSHConnectionManager {
+    return new SSHConnectionManager();
+  }
+
+  /**
    * Batch set SSH configurations
    */
   public setConfig(
