@@ -33,6 +33,18 @@ description: 安装或升级 ssh-mcp-server 插件的 npm 依赖并完成构建�
 
 > 请调用 remote_setup，询问缺少的 SSH 和目录信息，帮我初始化这个项目的远端开发工作区。
 
+`remote_setup` 只在项目根目录生成绑定配置（`.ssh-mcp-workspace.json` / `.ssh-mcp-workspace.<名称>.json`）与连接配置，**不向项目 `.zcode/config.json` 写入 hook 或 MCP 条目**；ZCode 的远端工具、会话恢复与唤醒由插件全局 MCP 和插件级 hook 提供，不需要确认项目 hook 信任，日常命令使用插件的 `remote_bash` 等工具，不再依赖 ZCode 原生后台 Bash 挂等待器。选择 Codex/AGY 时的 `.codex/`、`.agents/plugins/` 接入与信任流程保持不变。
+
+### 旧项目迁移
+
+如果项目 `.zcode/config.json` 里仍有旧版 setup 写入的 `ssh-workspace-*` MCP 条目或 `recovery.js`/`session-start.js` hook，先让 Agent 调用：
+
+```json
+{ "action": "migrate_zcode", "localRoot": "<项目绝对路径>" }
+```
+
+该调用只返回预览（当前配置 `revision`、`wouldRemove`、`conflicts`/`kept`），不写文件也不连接 SSH。用户确认后再带同一 `revision` 调用 `remote_setup action="migrate_zcode"` 执行清理：只移除归属确认的旧条目，保留空节点、外来条目、旧 profile、任务/传输状态、连接配置与 Codex/AGY 文件。手动入口为 `node scripts/setup-workspace.mjs --zcode-migration --local-root <项目绝对路径>`（加 `--revision <rev> [--apply]` 确认执行）。
+
 若用户尚未持久化默认 SSH 配置且提供了配置文件路径，按"SSH 配置默认值持久化"一节顺带询问是否保存。之后的连接配置、项目绑定与日常使用见插件内的 `README.md` 与 `docs/design/usage.md`。
 
 ## SSH 配置默认值持久化

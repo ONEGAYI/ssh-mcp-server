@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { CommandLineParser } from "../cli/command-line-parser.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
-import { setupWorkspaceIntegration, removeWorkspaceBinding, revisionOf, writeAtomic } from "../services/workspace-setup.js";
+import { migrateZcodeProject, setupWorkspaceIntegration, removeWorkspaceBinding, revisionOf, writeAtomic } from "../services/workspace-setup.js";
 import { bindingNamePattern, profileSchema, clientsSchema, sessionStartSchema, sessionStartDefaults } from "../config/workspace.js";
 import { policyPatchSchema, policySectionSchema, resolvePolicy, StoredPolicy } from "../config/policy.js";
 import { SERVER_CONFIG } from "../config/server.js";
@@ -16,8 +16,8 @@ const optionalPath = z.string().min(1).optional();
 const inputSchema = {
   clients: clientsSchema.optional().describe("Project clients: zcode, codex, agy, or a combination; creation defaults to zcode. Existing bindings use inspect/update."),
   sessionStart: sessionStartSchema.optional().describe("At next SessionStart, optionally inject AGENTS.md and .agents/skills metadata (plus .zcode/skills in ZCode). Defaults: disabled, timeoutMs=5000 for the whole read, maxBytes=8192; 0 removes the byte limit. Timeout skips all content; client limits still apply. Partial updates preserve siblings; disabling cannot retract prior context."),
-  action: z.enum(["configure", "inspect", "update", "remove", "list_connections"]).optional().describe("configure (default), inspect, update, remove, or read-only list_connections; update/remove require inspect revision. remove needs explicit user request and no pending results."),
-  revision: z.string().min(1).optional().describe("Current inspect revision; required for update/remove."),
+  action: z.enum(["configure", "inspect", "update", "remove", "list_connections", "migrate_zcode"]).optional().describe("configure (default), inspect, update, remove, list_connections, or migrate_zcode; update/remove/migrate_zcode need revision; remove/migrate_zcode need explicit request."),
+  revision: z.string().min(1).optional().describe("Revision for update/remove or migrate_zcode confirmation."),
   policy: policySectionSchema.optional().describe("Partial quota/retention/search/maintenance patch; omitted leaves preserve stored values/defaults. Applies next operation/maintenance; existing expiry timestamps stay unchanged."),
   bindingName: z.string().regex(bindingNamePattern).optional().describe("Unique lowercase project binding name; omit for the original unnamed binding."),
   localRoot: optionalPath.describe("Existing absolute local project directory; ask the user, never infer process cwd."),
@@ -218,16 +218,44 @@ async function updateFromTool(input: SetupInput) {
   const integrationProfile = { ...finalCheck.data, localRoot: dirname(profilePath), profilePath,
     previousClients: profileSchema.parse(raw).clients ?? ["zcode" as const] };
   let note: string | undefined;
+  let integrationReport: Awaited<ReturnType<typeof setupWorkspaceIntegration>> | undefined;
   if (input.clients !== undefined || input.sessionStart !== undefined) {
-    const integration = await setupWorkspaceIntegration(integrationProfile, true, { path: profilePath, content: next, original: content });
-    note = integration.agy?.note;
+    integrationReport = await setupWorkspaceIntegration(integrationProfile, true, { path: profilePath, content: next, original: content });
+    const notes: string[] = [];
+    if (integrationReport.agy?.note) notes.push(integrationReport.agy.note);
+    const cleanup = integrationReport.zcode.cleanup;
+    if (cleanup) {
+      const removedCount = cleanup.removed.hooks.UserPromptSubmit + cleanup.removed.hooks.SessionStart + cleanup.removed.mcpServers.length;
+      if (removedCount > 0) notes.push(`removed ${removedCount} legacy ZCode project entry/entries while switching away from zcode`);
+      if (cleanup.note) notes.push(cleanup.note);
+    }
+    if (integrationReport.zcode.legacyEntriesDetected && (input.clients === undefined || input.clients.includes("zcode"))) {
+      notes.push("legacy project ZCode hook/MCP entries were detected; call remote_setup action='migrate_zcode' for a preview");
+    }
+    note = notes.length ? notes.join("; ") : undefined;
   } else await writeAtomic(profilePath, next, content);
+  const zcodeIntegrationText = integrationReport
+    ? " ZCode tools are provided by the plugin's global MCP and hooks; project .zcode/config.json is not written by setup." +
+      (integrationReport.zcode.legacyEntriesDetected ? " Legacy project ZCode hook/MCP entries were detected; run action='migrate_zcode' for a preview and confirm with its revision." : "")
+    : "";
   return {
     status: "updated", profilePath, revision: revisionOf(next), changed, ...(note ? { note } : {}),
+    ...(integrationReport ? { zcode: integrationReport.zcode } : {}),
     policy: resolvePolicy(updated.policy),
     effective: "Policy changes apply from the next operation or maintenance cycle; operations already running keep the snapshot they started with. Retention-period changes affect only records created afterwards — existing expiresAt values are never recalculated. directoryScope and pythonPath changes apply the next time this binding's workspace MCP server starts.",
-    instructions: "Only the listed fields changed; authentication was neither read nor rewritten. Verify with action='inspect'. Identity and authentication fields stay locked — configure a new binding for a new server or directory target.",
+    instructions: "Only the listed fields changed; authentication was neither read nor rewritten. Verify with action='inspect'. Identity and authentication fields stay locked — configure a new binding for a new server or directory target." + zcodeIntegrationText,
   };
+}
+
+/** Previews or applies the project-level migration of old setup-written ZCode
+ * hook/MCP entries. Without a revision nothing is written. */
+async function migrateZcodeFromTool(input: SetupInput) {
+  if (!input.localRoot) return {
+    status: "needs_input",
+    questions: [{ fields: ["localRoot"], question: "要迁移哪个本机项目目录中的旧 ZCode hook/MCP 条目？请提供本机绝对路径。" }],
+    instructions: "Ask the user for the local project directory, then call remote_setup again with action='migrate_zcode' and that directory. Nothing was read or written.",
+  };
+  return migrateZcodeProject(input.localRoot, input.revision);
 }
 
 /** Decommissions one binding (issue #28). The core owns validation; this
@@ -311,6 +339,7 @@ export async function setupFromTool(input: SetupInput, defaultSshConfigFile?: st
   if (action === "inspect") return inspectFromTool(input);
   if (action === "update") return updateFromTool(input);
   if (action === "remove") return removeFromTool(input);
+  if (action === "migrate_zcode") return migrateZcodeFromTool(input);
   return configureFromTool(input, defaultSshConfigFile, defaultsPath);
 }
 
@@ -396,18 +425,19 @@ export async function configureFromTool(input: SetupInput, defaultSshConfigFile?
   }
   await writeAtomic(profilePath, content, old);
   const integration = await setupWorkspaceIntegration({ ...profile, localRoot, workspaceId, profilePath }, true);
-  return { status: "configured", localRoot, profilePath, serverName: integration.serverName, mcpServer: integration.mcpServer,
+  return { status: "configured", localRoot, profilePath, serverName: integration.serverName,
     directoryScope: input.directoryScope === "unrestricted" ? "unrestricted" : "restricted",
-    hooksInstalled: true, sshVerified: false,
+    hooksInstalled: false, pluginManaged: true, sshVerified: false,
+    zcode: integration.zcode,
     ...(integration.legacyDocs ? { legacyDocs: integration.legacyDocs } : {}),
-    instructions: integration.note + " Guidance lives in the workspace MCP's remote_help tool; legacy markdown files configure used to write are reclaimed and reported in legacyDocs when they still match known generated text. After tools load, call remote_workspace to verify SSH/runtime and read remote rules. Use the real session ID from the recovery hook. Call remote_setup again with a new bindingName whenever the user wants another remote target in this project." };
+    instructions: integration.note + " Guidance lives in the plugin workspace MCP's remote_help tool; legacy markdown files configure used to write are reclaimed and reported in legacyDocs when they still match known generated text. ZCode tools and session recovery are provided by the plugin's global MCP and hooks; after the plugin is installed, use remote_bash/remote_workspace and remote_help. Call remote_setup again with a new bindingName whenever the user wants another remote target in this project." };
 }
 
 export async function runSetupServer(defaultSshConfigFile?: string): Promise<void> {
   const server = new McpServer({ ...SERVER_CONFIG, name: "ssh-mcp-setup" }, {
-    instructions: "Use remote_setup for binding configuration, not remote commands. Call without arguments to discover missing inputs; ask the user and reuse confirmed values. list_connections reads JSON connection names from sshConfigFile, the saved machine default, or --config-file; never search ~/.ssh or request passwords/private-key contents. inspect precedes update/remove; remove requires explicit user request. Use the generated workspace MCP for daily work; keep client hook trust enabled.",
+    instructions: "Use remote_setup for binding configuration, not remote commands. Call without arguments to discover missing inputs; ask the user and reuse confirmed values. list_connections reads JSON connection names from sshConfigFile, the saved machine default, or --config-file; never search ~/.ssh or request passwords/private-key contents. inspect precedes update/remove; remove requires explicit user request. ZCode tools and session recovery come from the plugin global MCP and hooks: setup writes only binding/connection config and no project .zcode/config.json hook/MCP entries, so no project hook trust is needed. migrate_zcode with localRoot previews old setup-written project ZCode entries; pass its revision back to confirm removal (no SSH).",
   });
-  server.registerTool("remote_setup", { description: "Configure/manage one project SSH binding without SSH access. Missing fields return questions; ask the user, never guess credentials or paths. list_connections lists JSON-library names and their optional descriptions without workspace paths or credentials. inspect returns sanitized config and revision; update/remove require it. update accepts only policy, directoryScope, pythonPath, clients and sessionStart. remove needs explicit user request and no unacknowledged tasks/transfers; external SSH config and remote state stay intact. A new target needs a new bindingName.",
+  server.registerTool("remote_setup", { description: "Configure/manage a project SSH binding without SSH. ZCode tools are plugin-provided: setup writes binding/connection config, no project .zcode/config.json hooks/MCP. Missing fields return questions; ask the user, never guess credentials or paths. list_connections lists JSON-library names and descriptions. inspect returns sanitized config and revision for update/remove. update accepts only policy, directoryScope, pythonPath, clients, sessionStart. remove needs explicit user request and no unacknowledged tasks/transfers. migrate_zcode previews and, with its revision, removes old setup-written project ZCode entries; no SSH. A new target needs a new bindingName.",
     inputSchema, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } }, async input => {
     try { return { content: [{ type: "text" as const, text: JSON.stringify(await setupFromTool(input, defaultSshConfigFile)) }] }; }
     catch (error) {

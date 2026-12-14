@@ -1,6 +1,6 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, readdir, writeFile, rm, symlink } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, readFile, readdir, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,8 @@ import { spawnSync } from 'node:child_process';
 import { legacyV1, legacyV2, legacyV3 } from './legacy-doc-generations.mjs';
 import { loadWorkspaceConfig } from '../build/config/workspace.js';
 import { TaskService } from '../build/services/task-service.js';
+import { discoverWorkspaceBindings } from '../build/services/plugin-bindings.js';
+import { homeEnv, stopService } from './fixtures/plugin-hooks.mjs';
 // Namespace import keeps the whole suite runnable while inspect/update land (ticket #18).
 import * as setupServer from '../build/core/setup-server.js';
 const { configureFromTool, setupFromTool } = setupServer;
@@ -105,8 +107,9 @@ it('connection choices carry each library entry\'s optional description without 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-it('named bindings coexist with legacy profiles and recover only their own tasks', async () => {
+it('named bindings coexist as discoverable profiles and plugin recovery sees only the current session tasks', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-bindings-'));
+  const { env, stateDir } = homeEnv(root);
   try {
     const auth = join(root, 'ssh.json');
     await writeFile(auth, JSON.stringify({ eda: { host: '127.0.0.1', port: 22, username: 'test', password: 'test' },
@@ -122,13 +125,20 @@ it('named bindings coexist with legacy profiles and recover only their own tasks
     for (const input of inputs) results.push(await configureFromTool(input));
     assert.equal(new Set(results.map(r => r.profilePath)).size, 4);
     assert.equal(new Set(results.map(r => r.serverName)).size, 4);
-    const before = await readFile(join(root, '.zcode/config.json'), 'utf8');
+    await assert.rejects(access(join(root, '.zcode')), { code: 'ENOENT' }, 'ZCode setup writes no project .zcode directory');
+    const discovery = await discoverWorkspaceBindings(root);
+    assert.equal(discovery.profileFiles, 4);
+    assert.deepEqual(discovery.bindings.map(binding => binding.profilePath).sort(), results.map(r => r.profilePath).sort());
+    const profilesBefore = await Promise.all(results.map(r => readFile(r.profilePath, 'utf8')));
     for (const input of inputs) await configureFromTool(input);
-    assert.equal(await readFile(join(root, '.zcode/config.json'), 'utf8'), before);
+    assert.deepEqual(await Promise.all(results.map(r => readFile(r.profilePath, 'utf8'))), profilesBefore, 'repeated configure keeps profiles byte-identical');
+    await assert.rejects(access(join(root, '.zcode')), { code: 'ENOENT' });
     await assert.rejects(configureFromTool({ ...inputs[1], remoteRoot: '/changed' }), { code: 'SETUP_CONFLICT' });
     const jobs = [];
+    const workspaceIds = [];
     for (const result of results) {
       const config = await loadWorkspaceConfig(result.profilePath);
+      workspaceIds.push(config.workspaceId);
       let assigned = 0;
       const tasks = new TaskService({ call: async (action, r) => {
         if (action === 'task_register') return { jobId: config.workspaceId + '-job-' + (++assigned), state: 'prepared' };
@@ -137,22 +147,28 @@ it('named bindings coexist with legacy profiles and recover only their own tasks
       jobs.push((await tasks.start({ sessionId: 'owner', cwd: config.remoteRoot, command: 'build-' + jobs.length })).jobId);
       await tasks.start({ sessionId: 'someone-else', cwd: config.remoteRoot, command: 'private-other-session' });
     }
-    const hooks = JSON.parse(before).hooks.events.UserPromptSubmit.flatMap(g => g.hooks);
-    assert.equal(hooks.length, 4);
-    for (let i = 0; i < hooks.length; i++) {
-      const run = spawnSync(hooks[i].command, hooks[i].args, { encoding: 'utf8', timeout: 10000,
-        input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: root, session_id: 'owner' }) });
-      const context = JSON.parse(run.stdout).hookSpecificOutput.additionalContext;
-      assert.ok(context.includes(jobs[i]));
-      for (const job of jobs.filter((_, j) => j !== i)) assert.ok(!context.includes(job));
-      assert.doesNotMatch(context, /private-other-session/);
-      assert.ok(context.includes(results[i].serverName), 'Recovery identifies the corresponding MCP server');
+    const hookRun = spawnSync(process.execPath, [fileURLToPath(new URL('../hooks/entry.mjs', import.meta.url)), 'user-prompt-submit'], {
+      cwd: root, encoding: 'utf8', timeout: 15000,
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: root, session_id: 'owner' }), env,
+    });
+    assert.equal(hookRun.status, 0, hookRun.stdout + '\n' + hookRun.stderr);
+    const hookOutput = JSON.parse(hookRun.stdout.trim().split('\n').at(-1));
+    const context = hookOutput.hookSpecificOutput.additionalContext;
+    for (const job of jobs) assert.ok(context.includes(job), 'plugin recovery lists every binding task for this session');
+    for (const result of results) {
+      assert.ok(context.includes(JSON.stringify(result.profilePath).slice(1, -1)), 'plugin recovery lists each discovered binding profile');
     }
+    for (const workspaceId of workspaceIds) assert.ok(context.includes(workspaceId));
+    assert.doesNotMatch(context, /private-other-session/);
+    await assert.rejects(access(join(root, '.zcode')), { code: 'ENOENT' }, 'plugin recovery writes no project ZCode config');
     // Issue #31: configure writes no markdown; guidance lives in remote_help.
     for (const name of ['AGENTS.md', 'SSH-WORKSPACE-GUIDE.md', 'CLAUDE.md']) {
       await assert.rejects(readFile(join(root, name)), { code: 'ENOENT' }, name + ' must not be written');
     }
-  } finally { await rm(root, { recursive: true, force: true }); }
+  } finally {
+    await stopService(stateDir);
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 it('rejects unsafe binding names and explicit workspaceId collisions between bindings', async () => {
@@ -243,7 +259,7 @@ it('setup rejects an empty connection library instead of asking an unanswerable 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-it('setup MCP asks for missing inputs and prepares project integration without manual setup commands', async () => {
+it('setup MCP asks for missing inputs and prepares plugin-managed binding configuration without manual setup commands', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-setup-api-'));
   const client = new Client({ name: 'setup-contract', version: '1' });
   try {
@@ -263,7 +279,9 @@ it('setup MCP asks for missing inputs and prepares project integration without m
     assert.match(missing.instructions, /local SSH configs/, 'missing-input guidance must steer agents to ask the user instead of probing');
     assert.match(missing.instructions, /complete connection choice/, 'a preset connection name needs no host lookup');
     await mkdir(join(root, '.zcode'));
-    await writeFile(join(root, '.zcode', 'config.json'), JSON.stringify({ mcp: { servers: { existing: { command: 'keep-me' } } }, hooks: { events: { Stop: [] } } }));
+    const configPath = join(root, '.zcode', 'config.json');
+    const existing = JSON.stringify({ mcp: { servers: { existing: { command: 'keep-me' } } }, hooks: { events: { Stop: [] } } });
+    await writeFile(configPath, existing);
     await writeFile(join(root, 'AGENTS.md'), 'existing project rules');
     const auth = join(root, 'ssh.json');
     await writeFile(auth, JSON.stringify({ target: { host: '127.0.0.1', port: 1, username: 'test', password: 'do-not-echo' } }));
@@ -272,25 +290,37 @@ it('setup MCP asks for missing inputs and prepares project integration without m
     assert.equal(configured.status, 'configured');
     assert.doesNotMatch(JSON.stringify(configured), /do-not-echo/);
     assert.equal(configured.sshVerified, false);
-    const configPath = join(root, '.zcode', 'config.json');
-    const before = await readFile(configPath, 'utf8');
+    assert.equal(configured.hooksInstalled, false, 'new ZCode setup no longer claims project hooks were installed');
+    assert.equal(configured.pluginManaged, true);
+    assert.equal('mcpServer' in configured, false, 'new ZCode setup provides no per-workspace MCP server config');
+    assert.equal(configured.zcode.pluginManaged, true);
+    assert.equal(configured.zcode.configWritten, false);
     await call(input);
-    assert.equal(await readFile(configPath, 'utf8'), before, 'Repeated setup must be idempotent');
-    const config = JSON.parse(before);
+    assert.equal(await readFile(configPath, 'utf8'), existing, 'Repeated setup leaves project ZCode config byte-identical');
+    const config = JSON.parse(existing);
     assert.equal(config.mcp.servers.existing.command, 'keep-me');
-    assert.equal(config.hooks.events.UserPromptSubmit.length, 1);
+    assert.equal(config.hooks.events.UserPromptSubmit, undefined, 'setup wrote no project ZCode hook');
     assert.equal(await readFile(join(root, 'AGENTS.md'), 'utf8'), 'existing project rules');
-    const hook = config.hooks.events.UserPromptSubmit[0].hooks[0];
-    const result = spawnSync(hook.command, hook.args, { encoding: 'utf8', timeout: 10000,
-      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: root, session_id: 'real-session' }) });
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(JSON.parse(result.stdout).hookSpecificOutput.additionalContext, /real-session/);
     const bound = new Client({ name: 'bound-contract', version: '1' });
     try {
-      await bound.connect(new StdioClientTransport(configured.mcpServer));
-      assert.ok((await bound.listTools()).tools.some(tool => tool.name === 'remote_read'));
-    } finally { await bound.close(); }
-  } finally { await client.close(); await rm(root, { recursive: true, force: true }); }
+      await bound.connect(new StdioClientTransport({
+        command: process.execPath,
+        args: [fileURLToPath(new URL('../build/core/plugin-workspace-server.js', import.meta.url))],
+        cwd: root,
+        stderr: 'pipe',
+        env: { ...process.env, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'),
+          SSH_MCP_SERVICE_STATE_DIR: join(root, 'service-state') },
+      }));
+      const names = (await bound.listTools()).tools.map(tool => tool.name);
+      assert.ok(names.includes('remote_read'), 'plugin global MCP exposes workspace tools without project MCP config');
+      assert.ok(names.includes('remote_bash'));
+    } finally {
+      await bound.close();
+    }
+  } finally {
+    await client.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 it('setup refuses a project config directory redirected outside the selected workspace', async () => {

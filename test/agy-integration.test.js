@@ -39,6 +39,25 @@ async function project(t, prefix = 'agy-r1-') {
   return { root, setup, update };
 }
 
+function legacyZcodeEntries(configured) {
+  return {
+    mcp: { servers: { [configured.serverName]: { command: process.execPath, args: [join(repo, 'build/index.js'), '--workspace', configured.profilePath], enable: true } } },
+    hooks: { events: {
+      UserPromptSubmit: [{ hooks: [{ type: 'process', command: process.execPath,
+        args: [join(repo, 'build/cli/recovery.js'), '--workspace', configured.profilePath, '--client', 'zcode'] }] }],
+      SessionStart: [{ hooks: [{ type: 'process', command: process.execPath,
+        args: [join(repo, 'build/cli/session-start.js'), '--workspace', configured.profilePath, '--client', 'zcode'], timeoutMs: 65000 }] }],
+    } },
+  };
+}
+
+// New ZCode setup writes no project .zcode/config.json entries; tests that
+// exercise legacy cleanup seed the old setup shape explicitly.
+async function seedLegacyZcode(root, configured) {
+  await mkdir(join(root, '.zcode'), { recursive: true });
+  await writeFile(join(root, '.zcode/config.json'), JSON.stringify(legacyZcodeEntries(configured), null, 2) + '\n');
+}
+
 function cliOutput(cli, args, input, nodeFlags = []) {
   const result = nodeRun([...nodeFlags, join(repo, 'build/cli', cli + '.js'), ...args], { input: JSON.stringify(input) });
   assert.equal(result.status, 0, result.stderr);
@@ -309,10 +328,12 @@ it('malformed AGY events cannot hide foreign registrations when AGY is unselecte
 it('lastBinding checks live registrations before reclaim even if another binding appeared during removal', async t => {
   const { root, setup } = await project(t);
   const { profilePath } = await setup(['zcode']);
+  const zcode = join(root, '.zcode/config.json');
+  await mkdir(join(root, '.zcode'), { recursive: true });
+  await writeFile(zcode, JSON.stringify({ mcp: { servers: {} }, hooks: { events: {} } }, null, 2) + '\n');
   await writeFile(join(root, 'AGENTS.md'), legacyV3);
   const preview = await removeWorkspaceBinding(profilePath);
   assert.equal(preview.wouldRemove.lastBinding, true);
-  const zcode = join(root, '.zcode/config.json');
   const removed = await withFsMock('unlink', real => async path => {
     await real(path);
     if (path === profilePath) {
@@ -575,6 +596,19 @@ it('setup and removal retain inaccessible foreign hooks without taking ownership
     const args = ['recovery.js', '--workspace', blocked, '--client', host];
     const foreign = host === 'zcode' ? { type: 'process', command: process.execPath, args }
       : agyCommandHook([process.execPath, ...args]);
+    if (host === 'zcode') {
+      await mkdir(join(root, '.zcode'), { recursive: true });
+      await writeFile(path, JSON.stringify({
+        mcp: { servers: { [serverName]: { command: process.execPath,
+          args: [join(repo, 'build/index.js'), '--workspace', profilePath], enable: true } } },
+        hooks: { events: {
+          UserPromptSubmit: [{ hooks: [{ type: 'process', command: process.execPath,
+            args: [join(repo, 'build/cli/recovery.js'), '--workspace', profilePath, '--client', 'zcode'] }] }],
+          SessionStart: [{ hooks: [{ type: 'process', command: process.execPath,
+            args: [join(repo, 'build/cli/session-start.js'), '--workspace', profilePath, '--client', 'zcode'], timeoutMs: 65000 }] }],
+        } },
+      }, null, 2) + '\n');
+    }
     const config = await readJson(path);
     if (host === 'zcode') config.hooks.events.UserPromptSubmit[0].hooks.push(foreign);
     else config[serverName].PreInvocation.push(foreign);
@@ -844,6 +878,8 @@ it('AGY integration rejects symlinks, foreign plugin collisions, invalid JSON, a
       clients: ['zcode'],
     });
     const inspected0 = await setupFromTool({ action: 'inspect', localRoot: project });
+    await mkdir(join(project, '.zcode'), { recursive: true });
+    await writeFile(join(project, '.zcode/config.json'), JSON.stringify({ mcp: { servers: {} }, hooks: { events: {} } }, null, 2) + '\n');
     const foreignPluginDir = join(project, '.agents/plugins', probe.serverName);
     await mkdir(foreignPluginDir, { recursive: true });
     await writeFile(join(foreignPluginDir, 'plugin.json'), JSON.stringify({ name: probe.serverName, version: '0.1.0' }));
@@ -923,7 +959,8 @@ it('AGY integration rejects symlinks, foreign plugin collisions, invalid JSON, a
 it('saving a host switch rechecks parent links for both writes and deletes, and rolls back earlier saves', async t => {
   for (const enabling of [true, false]) await t.test(enabling ? 'write' : 'delete', async st => {
     const { root, setup, update } = await project(st);
-    await setup(enabling ? ['zcode'] : ['zcode', 'agy']);
+    const configured = await setup(enabling ? ['zcode'] : ['zcode', 'agy']);
+    await seedLegacyZcode(root, configured);
     const zcode = join(root, '.zcode/config.json'), before = await readFile(zcode, 'utf8');
     const parent = join(root, '.agents');
     let afterFirstSave = false, caught = false;
@@ -946,7 +983,9 @@ it('saving a host switch rechecks parent links for both writes and deletes, and 
 
 it('temporary unlink failure after rename restores the original AGY and ZCode files', async t => {
   const { root, setup, update } = await project(t);
-  const { serverName, profilePath } = await setup(['zcode', 'agy']);
+  const configured = await setup(['zcode', 'agy']);
+  const { serverName, profilePath } = configured;
+  await seedLegacyZcode(root, configured);
   const dir = join(root, '.agents/plugins', serverName), hooks = join(dir, 'hooks.json');
   const edited = await readJson(hooks);
   edited[serverName].PreInvocation[0].timeout = 99;
@@ -969,7 +1008,9 @@ it('temporary unlink failure after rename restores the original AGY and ZCode fi
 
 it('first AGY enable rolls back a link followed by EPERM and retries despite the leftover temp file', async t => {
   const { root, setup, update } = await project(t);
-  const { serverName, profilePath } = await setup(['zcode']);
+  const configured = await setup(['zcode']);
+  const { serverName, profilePath } = configured;
+  await seedLegacyZcode(root, configured);
   const plugins = join(root, '.agents/plugins'), dir = join(plugins, serverName);
   const files = ['hooks.json', 'mcp_config.json', 'plugin.json'];
   const original = [profilePath, join(root, '.zcode/config.json')];
