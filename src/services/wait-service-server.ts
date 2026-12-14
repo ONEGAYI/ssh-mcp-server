@@ -29,6 +29,11 @@ import {
   type WaitServiceHello,
   type WaitServiceHelloError,
   type WaitServiceHelloOk,
+  type WaitServiceDeliverableEventsResult,
+  type WaitServiceDeliveryClaimParams,
+  type WaitServiceDeliveryClaimResult,
+  type WaitServiceDeliveryReportParams,
+  type WaitServiceDeliveryReportResult,
   type WaitServiceListResult,
   type WaitServiceScope,
   type WaitServiceStatus,
@@ -36,6 +41,21 @@ import {
 } from "./wait-service-protocol.js";
 import { writeTaskObservationRegistration } from "./wait-service-inbox.js";
 import { TaskObservationEngine, type TaskObservationOptions } from "./wait-service-observation.js";
+import {
+  DEFAULT_COMPLETION_EVENT_DELIVERY_WINDOW_MS,
+  CompletionEventStoreError,
+  summarizeCompletionEvent,
+} from "./wait-service-events.js";
+import {
+  DEFAULT_DELIVERY_RETRY_BASE_MS,
+  DEFAULT_DELIVERY_RETRY_MAX_MS,
+  DEFAULT_MAX_DELIVERY_ATTEMPTS,
+  claimCompletionEventDeliveries,
+  listDeliverableCompletionEvents,
+  markCompletionEventAttemptsUnknown,
+  reportCompletionEventDelivery,
+  type DeliveryPolicyOptions,
+} from "./wait-service-delivery.js";
 
 export interface WaitServiceWorkload {
   observedTasks(): number;
@@ -81,6 +101,10 @@ export interface WaitServiceOptions {
   retryBaseMs?: number;
   retryMaxMs?: number;
   deliveryWindowMs?: number;
+  /** #65 wake delivery policy (bounded retries before deferring for recovery). */
+  maxDeliveryAttempts?: number;
+  deliveryRetryBaseMs?: number;
+  deliveryRetryMaxMs?: number;
   createRuntime?: TaskObservationOptions["createRuntime"];
 }
 
@@ -143,6 +167,13 @@ export class WaitService {
   private readonly observer: TaskObservationEngine;
   private readonly workload: WaitServiceWorkload;
   private readonly authorizeScope?: WaitServiceScopeAuthorizer;
+  private readonly deliveryPolicy: {
+    deliveryWindowMs: number;
+    maxAttempts: number;
+    retryBaseMs: number;
+    retryMaxMs: number;
+  };
+  private readonly deliveryOwners = new Map<string, { connection: ConnectionSession; requestId: string }>();
   private readonly processStartTimeOverride?: string;
   private readonly processStartTimeQuery: ProcessStartTimeQuery;
   private readonly server: Server;
@@ -196,6 +227,24 @@ export class WaitService {
       activeTasks: () => this.observer.activeTasks(),
       pendingEvents: () => this.observer.pendingEvents(),
     };
+    this.deliveryPolicy = {
+      deliveryWindowMs: options.deliveryWindowMs ?? DEFAULT_COMPLETION_EVENT_DELIVERY_WINDOW_MS,
+      maxAttempts: options.maxDeliveryAttempts ?? DEFAULT_MAX_DELIVERY_ATTEMPTS,
+      retryBaseMs: options.deliveryRetryBaseMs ?? DEFAULT_DELIVERY_RETRY_BASE_MS,
+      retryMaxMs: options.deliveryRetryMaxMs ?? DEFAULT_DELIVERY_RETRY_MAX_MS,
+    };
+    if (!Number.isSafeInteger(this.deliveryPolicy.maxAttempts) || this.deliveryPolicy.maxAttempts < 1) {
+      throw new WaitServiceError("SERVICE_INVALID_OPTION", "maxDeliveryAttempts must be a positive integer");
+    }
+    if (!Number.isFinite(this.deliveryPolicy.deliveryWindowMs) || this.deliveryPolicy.deliveryWindowMs < 0) {
+      throw new WaitServiceError("SERVICE_INVALID_OPTION", "deliveryWindowMs must be nonnegative");
+    }
+    if (!Number.isFinite(this.deliveryPolicy.retryBaseMs) || this.deliveryPolicy.retryBaseMs < 0) {
+      throw new WaitServiceError("SERVICE_INVALID_OPTION", "deliveryRetryBaseMs must be nonnegative");
+    }
+    if (!Number.isFinite(this.deliveryPolicy.retryMaxMs) || this.deliveryPolicy.retryMaxMs < this.deliveryPolicy.retryBaseMs) {
+      throw new WaitServiceError("SERVICE_INVALID_OPTION", "deliveryRetryMaxMs must be at least deliveryRetryBaseMs");
+    }
     this.processStartTimeOverride = options.processStartTime;
     this.processStartTimeQuery = options.processStartTimeQuery ?? queryProcessStartTime;
     if (!Number.isSafeInteger(this.idleTimeoutMs) || this.idleTimeoutMs < 0) {
@@ -253,6 +302,16 @@ export class WaitService {
       }
 
       await this.observer.start();
+      try {
+        const reconciled = await markCompletionEventAttemptsUnknown(
+          undefined,
+          "Shared wait service restarted before the delivery result was reported; recovery required",
+          this.deliveryOptions(),
+        );
+        if (reconciled.updated > 0) await this.observer.reloadLedger();
+      } catch (error) {
+        this.lastError = error instanceof Error ? error.message : String(error);
+      }
       this.state = "running";
       this.lastActivityAt = this.clock.now();
       this.idleSince = this.hasActiveWork() ? undefined : this.lastActivityAt;
@@ -519,6 +578,7 @@ export class WaitService {
       session.closed = true;
       this.sockets.delete(socket);
       this.clearHandshakeTimer(session);
+      void this.releaseDeliveryOwners(session);
     });
     socket.on("error", () => {
       socket.destroy();
@@ -729,6 +789,19 @@ export class WaitService {
         }
         result = await this.observer.registerObservation(registration);
         this.notifyWorkChanged();
+      } else if (envelope.request.method === "listDeliverableEvents"
+        || envelope.request.method === "beginDelivery"
+        || envelope.request.method === "reportDelivery") {
+        if (session.hello?.clientType !== "extension") {
+          throw new WaitServiceError("SERVICE_FORBIDDEN", "Only extension clients may use wake delivery methods");
+        }
+        if (envelope.request.method === "listDeliverableEvents") {
+          result = await this.handleListDeliverableEvents();
+        } else if (envelope.request.method === "beginDelivery") {
+          result = await this.handleBeginDelivery(session, params.deliveryClaim!);
+        } else {
+          result = await this.handleReportDelivery(session, params.deliveryReport!);
+        }
       } else {
         const scope = params.scope ?? {};
         try {
@@ -750,14 +823,102 @@ export class WaitService {
       });
     } catch (error) {
       const details = error instanceof WaitServiceError ? error.details : undefined;
+      const code = error instanceof WaitServiceError
+        ? error.code
+        : error instanceof CompletionEventStoreError
+          ? error.code
+          : "SERVICE_INTERNAL_ERROR";
       await this.writeErrorResponse(session.socket, envelope.request.id, {
-        code: error instanceof WaitServiceError ? error.code : "SERVICE_INTERNAL_ERROR",
+        code,
         message: error instanceof Error ? error.message : "Unexpected service error",
         ...(details && Object.keys(details).length > 0 ? { details } : {}),
       });
     } finally {
       this.inFlight--;
       this.notifyInFlight();
+    }
+  }
+
+  private deliveryOptions(now: number = this.clock.now()): DeliveryPolicyOptions {
+    return {
+      stateDir: this.paths.stateDir,
+      now,
+      deliveryWindowMs: this.deliveryPolicy.deliveryWindowMs,
+      maxAttempts: this.deliveryPolicy.maxAttempts,
+      retryBaseMs: this.deliveryPolicy.retryBaseMs,
+      retryMaxMs: this.deliveryPolicy.retryMaxMs,
+    };
+  }
+
+  private async handleListDeliverableEvents(): Promise<WaitServiceDeliverableEventsResult> {
+    const events = await listDeliverableCompletionEvents(this.deliveryOptions());
+    return { events: events.map(summarizeCompletionEvent) };
+  }
+
+  private async handleBeginDelivery(
+    session: ConnectionSession,
+    claim: WaitServiceDeliveryClaimParams,
+  ): Promise<WaitServiceDeliveryClaimResult> {
+    const claimed = await claimCompletionEventDeliveries(claim, this.deliveryOptions());
+    const eventIds = claimed.map(event => event.eventId);
+    if (session.closed || session.socket.destroyed) {
+      // The connection dropped while the attempt was being persisted; reconcile immediately
+      // so the ledger records an unreported attempt instead of an invisible in-flight claim.
+      await this.reconcileDeliveryAttempts(
+        eventIds,
+        "Extension connection closed before the delivery result was reported; recovery required",
+      );
+    } else {
+      for (const eventId of eventIds) {
+        this.deliveryOwners.set(eventId, { connection: session, requestId: claim.requestId });
+      }
+    }
+    await this.observer.reloadLedger();
+    this.notifyWorkChanged();
+    return { requestId: claim.requestId, sessionId: claim.sessionId, eventIds };
+  }
+
+  private async handleReportDelivery(
+    session: ConnectionSession,
+    report: WaitServiceDeliveryReportParams,
+  ): Promise<WaitServiceDeliveryReportResult> {
+    const result = await reportCompletionEventDelivery(report, this.deliveryOptions());
+    for (const eventId of result.eventIds) {
+      const owner = this.deliveryOwners.get(eventId);
+      if (owner && owner.requestId === report.requestId) this.deliveryOwners.delete(eventId);
+    }
+    await this.observer.reloadLedger();
+    this.notifyWorkChanged();
+    return {
+      requestId: report.requestId,
+      sessionId: report.sessionId,
+      matched: result.matched,
+      updated: result.updated,
+    };
+  }
+
+  private async reconcileDeliveryAttempts(eventIds: string[] | undefined, reason: string): Promise<void> {
+    const reconciled = await markCompletionEventAttemptsUnknown(eventIds, reason, this.deliveryOptions());
+    if (reconciled.updated > 0) await this.observer.reloadLedger();
+    this.notifyWorkChanged();
+  }
+
+  private async releaseDeliveryOwners(session: ConnectionSession): Promise<void> {
+    const eventIds: string[] = [];
+    for (const [eventId, owner] of this.deliveryOwners) {
+      if (owner.connection === session) {
+        eventIds.push(eventId);
+        this.deliveryOwners.delete(eventId);
+      }
+    }
+    if (eventIds.length === 0) return;
+    try {
+      await this.reconcileDeliveryAttempts(
+        eventIds,
+        "Extension connection closed before the delivery result was reported; recovery required",
+      );
+    } catch (error) {
+      this.lastError = error instanceof Error ? error.message : String(error);
     }
   }
 

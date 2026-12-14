@@ -8,9 +8,22 @@ import {
   parseTaskObservationRegistration,
   type TaskObservationRegistration,
 } from "./wait-service-inbox.js";
+import {
+  COMPLETION_EVENT_DELIVERY_OUTCOMES,
+  COMPLETION_EVENT_REQUEST_ID_PATTERN,
+  type CompletionEventDeliveryOutcome,
+  type CompletionEventSummary,
+} from "./wait-service-events.js";
 
 export const WAIT_SERVICE_MAX_LINE_BYTES = 1024 * 1024;
-export const WAIT_SERVICE_METHODS = ["status", "list", "stop", "registerTask"] as const;
+export const WAIT_SERVICE_METHODS = [
+  "status", "list", "stop", "registerTask",
+  "listDeliverableEvents", "beginDelivery", "reportDelivery",
+] as const;
+export const WAIT_SERVICE_DELIVERY_METHODS = [
+  "listDeliverableEvents", "beginDelivery", "reportDelivery",
+] as const;
+export const MAX_DELIVERY_EVENT_IDS = 50;
 export type WaitServiceMethod = (typeof WAIT_SERVICE_METHODS)[number];
 
 export interface WaitServiceHello {
@@ -115,6 +128,38 @@ export interface WaitServiceListResult {
   issues?: WaitServiceIssueSummary[];
 }
 
+export interface WaitServiceDeliveryClaimParams {
+  sessionId: string;
+  requestId: string;
+  eventIds: string[];
+}
+
+export interface WaitServiceDeliveryReportParams {
+  sessionId: string;
+  requestId: string;
+  outcome: CompletionEventDeliveryOutcome;
+  inputId?: string;
+  commandId?: string;
+  reason?: string;
+}
+
+export interface WaitServiceDeliverableEventsResult {
+  events: CompletionEventSummary[];
+}
+
+export interface WaitServiceDeliveryClaimResult {
+  requestId: string;
+  sessionId: string;
+  eventIds: string[];
+}
+
+export interface WaitServiceDeliveryReportResult {
+  requestId: string;
+  sessionId: string;
+  matched: number;
+  updated: number;
+}
+
 export interface WaitServiceRequest {
   type: "request";
   id: string | number;
@@ -141,7 +186,14 @@ export type RequestEnvelopeValidation =
   | { ok: false; id?: string | number; error: WaitServiceRequestError };
 
 export type ParamsValidation =
-  | { ok: true; scope?: WaitServiceScope; stop?: WaitServiceStopParams; registration?: TaskObservationRegistration }
+  | {
+    ok: true;
+    scope?: WaitServiceScope;
+    stop?: WaitServiceStopParams;
+    registration?: TaskObservationRegistration;
+    deliveryClaim?: WaitServiceDeliveryClaimParams;
+    deliveryReport?: WaitServiceDeliveryReportParams;
+  }
   | { ok: false; error: WaitServiceRequestError };
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -300,24 +352,102 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
     if (!registration) return invalidParams("Invalid task observation registration");
     return { ok: true, registration };
   }
-  const stop: WaitServiceStopParams = {};
-  for (const key of Object.keys(params)) {
-    if (key !== "force" && key !== "drain" && key !== "timeoutMs") {
-      return invalidParams(`Unknown stop parameter: ${key}`);
-    }
-    const value = params[key];
-    if (key === "timeoutMs") {
-      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-        return invalidParams("timeoutMs must be a nonnegative integer");
-      }
-      stop.timeoutMs = value;
-    } else {
-      if (typeof value !== "boolean") return invalidParams(`${key} must be a boolean`);
-      stop[key] = value;
-    }
+  if (method === "listDeliverableEvents") {
+    const keys = Object.keys(params);
+    if (keys.length > 0) return invalidParams(`Unknown listDeliverableEvents parameter: ${keys[0]}`);
+    return { ok: true };
   }
-  if (stop.force && stop.drain) return invalidParams("force and drain cannot be combined");
-  return { ok: true, stop };
+  if (method === "beginDelivery") {
+    for (const key of Object.keys(params)) {
+      if (key !== "sessionId" && key !== "requestId" && key !== "eventIds") {
+        return invalidParams(`Unknown beginDelivery parameter: ${key}`);
+      }
+    }
+    if (typeof params.sessionId !== "string" || !IDENTITY_FIELD_PATTERN.test(params.sessionId)) {
+      return invalidParams("Invalid beginDelivery sessionId");
+    }
+    if (typeof params.requestId !== "string" || !COMPLETION_EVENT_REQUEST_ID_PATTERN.test(params.requestId)) {
+      return invalidParams("Invalid beginDelivery requestId");
+    }
+    if (!Array.isArray(params.eventIds) || params.eventIds.length === 0 || params.eventIds.length > MAX_DELIVERY_EVENT_IDS) {
+      return invalidParams("beginDelivery eventIds must be a non-empty bounded array");
+    }
+    const seen = new Set<string>();
+    for (const eventId of params.eventIds) {
+      if (typeof eventId !== "string" || !/^[0-9a-f]{64}$/.test(eventId) || seen.has(eventId)) {
+        return invalidParams("Invalid or duplicate beginDelivery eventId");
+      }
+      seen.add(eventId);
+    }
+    return {
+      ok: true,
+      deliveryClaim: {
+        sessionId: params.sessionId,
+        requestId: params.requestId,
+        eventIds: [...params.eventIds] as string[],
+      },
+    };
+  }
+  if (method === "reportDelivery") {
+    const allowed = ["sessionId", "requestId", "outcome", "inputId", "commandId", "reason"];
+    for (const key of Object.keys(params)) {
+      if (!allowed.includes(key)) return invalidParams(`Unknown reportDelivery parameter: ${key}`);
+    }
+    if (typeof params.sessionId !== "string" || !IDENTITY_FIELD_PATTERN.test(params.sessionId)) {
+      return invalidParams("Invalid reportDelivery sessionId");
+    }
+    if (typeof params.requestId !== "string" || !COMPLETION_EVENT_REQUEST_ID_PATTERN.test(params.requestId)) {
+      return invalidParams("Invalid reportDelivery requestId");
+    }
+    if (typeof params.outcome !== "string"
+      || !(COMPLETION_EVENT_DELIVERY_OUTCOMES as readonly string[]).includes(params.outcome)) {
+      return invalidParams("Invalid reportDelivery outcome");
+    }
+    const optional = (name: string, max: number): string | undefined | null => {
+      const value = params[name];
+      if (value === undefined) return undefined;
+      if (typeof value !== "string" || value.length === 0 || value.length > max || value.includes("\0")) return null;
+      return value;
+    };
+    const inputId = optional("inputId", 256);
+    if (inputId === null) return invalidParams("Invalid reportDelivery inputId");
+    const commandId = optional("commandId", 256);
+    if (commandId === null) return invalidParams("Invalid reportDelivery commandId");
+    const reason = optional("reason", 500);
+    if (reason === null) return invalidParams("Invalid reportDelivery reason");
+    return {
+      ok: true,
+      deliveryReport: {
+        sessionId: params.sessionId,
+        requestId: params.requestId,
+        outcome: params.outcome as CompletionEventDeliveryOutcome,
+        ...(inputId !== undefined ? { inputId } : {}),
+        ...(commandId !== undefined ? { commandId } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+      },
+    };
+  }
+  if (method === "stop") {
+    const stop: WaitServiceStopParams = {};
+    for (const key of Object.keys(params)) {
+      if (key !== "force" && key !== "drain" && key !== "timeoutMs") {
+        return invalidParams(`Unknown stop parameter: ${key}`);
+      }
+      const value = params[key];
+      if (key === "timeoutMs") {
+        if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+          return invalidParams("timeoutMs must be a nonnegative integer");
+        }
+        stop.timeoutMs = value;
+      } else {
+        if (typeof value !== "boolean") return invalidParams(`${key} must be a boolean`);
+        stop[key] = value;
+      }
+    }
+    if (stop.force && stop.drain) return invalidParams("force and drain cannot be combined");
+    return { ok: true, stop };
+  }
+  return invalidParams("Unknown service method");
 }
 
 export interface WaitServiceLineHandlers {
