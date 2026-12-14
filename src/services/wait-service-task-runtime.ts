@@ -49,12 +49,12 @@ export function taskRuntimeCacheKey(profilePath: string): string {
  * observation engine. Close is wrapped idempotently because both the engine's
  * shutdown and the service shutdown may release the same cached runtime.
  */
-export class WaitServiceRuntimeCache {
-  private readonly entries = new Map<string, Promise<TaskOperationRuntime>>();
+export class WaitServiceRuntimeCache<T extends { close(): void } = TaskOperationRuntime> {
+  private readonly entries = new Map<string, Promise<T>>();
 
-  constructor(private readonly factory: TaskOperationRuntimeFactory) {}
+  constructor(private readonly factory: (profilePath: string) => Promise<T>) {}
 
-  get(profilePath: string): Promise<TaskOperationRuntime> {
+  get(profilePath: string): Promise<T> {
     const key = taskRuntimeCacheKey(profilePath);
     let pending = this.entries.get(key);
     if (!pending) {

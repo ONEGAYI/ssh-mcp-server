@@ -1,14 +1,35 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { loadWorkspaceConfig } from '../build/config/workspace.js';
+import { WaitService } from '../build/services/wait-service-server.js';
 
 const jobCli = fileURLToPath(new URL('../build/cli/job.js', import.meta.url));
+
+function runJob(args, options = {}) {
+  return new Promise((resolveRun, rejectRun) => {
+    const child = spawn(process.execPath, [jobCli, ...args], {
+      env: options.env ?? process.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* gone */ }
+      rejectRun(new Error(`job CLI timed out: ${args.join(' ')}\n${stdout}\n${stderr}`));
+    }, options.timeoutMs ?? 10000);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', error => { clearTimeout(timer); rejectRun(error); });
+    child.on('close', status => { clearTimeout(timer); resolveRun({ status, stdout, stderr }); });
+  });
+}
 
 function writeProfile(root) {
   writeFileSync(join(root, 'ssh.json'), JSON.stringify({ vm: { host: '127.0.0.1', port: 1, username: 'test', password: 'fixture' } }));
@@ -77,22 +98,59 @@ it('lists this session pending transfers offline and validates transfer options'
   }
 });
 
-it('CLI transfer start preserves custom chunk size and driving budget for both directions', () => {
+it('CLI transfer start preserves custom chunk size and driving budget for both directions through the service', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ssh-mcp-cli-tuning-'));
+  const stateDir = join(root, 'service');
+  const captured = [];
+  let service;
   try {
     const profile = writeProfile(root);
-    const preload = join(root, 'preload.mjs');
-    const serviceUrl = new URL('../build/services/transfer-service.js', import.meta.url).href;
-    writeFileSync(preload, `import { TransferService } from ${JSON.stringify(serviceUrl)};
-TransferService.prototype.upload = TransferService.prototype.download = async function (sessionId, request) {
-  return { state: 'completed', sessionId, request };
-};`);
+    service = new WaitService({
+      stateDir,
+      idleTimeoutMs: 60000,
+      heartbeatIntervalMs: 60000,
+      buildVersion: '3.0.0',
+      processStartTime: 'test:cli-tuning',
+      transferRuntimeFactory: async profilePath => {
+        const runtimeConfig = await loadWorkspaceConfig(profilePath);
+        const handle = direction => async (sessionId, request) => {
+          captured.push({ direction, sessionId, request });
+          return {
+            transferId: 'a'.repeat(32), direction, state: 'completed',
+            localPath: request.localPath, path: request.path, totalBytes: 0, confirmedOffset: 0,
+            sessionId, request,
+          };
+        };
+        return {
+          config: runtimeConfig,
+          transfers: {
+            upload: handle('upload'),
+            download: handle('download'),
+            async recordSummary() {
+              return {
+                transferId: 'a'.repeat(32), sessionId: 'session-one', workspaceId: runtimeConfig.workspaceId,
+                direction: 'upload', background: false, state: 'completed', confirmedOffset: 0,
+                totalBytes: 0, createdAt: new Date().toISOString(),
+              };
+            },
+          },
+          close() {},
+        };
+      },
+    });
+    await service.start();
+    const env = {
+      ...process.env,
+      SSH_MCP_SERVICE_STATE_DIR: stateDir,
+      HOME: join(root, 'home'),
+      USERPROFILE: join(root, 'home'),
+    };
     const local = join(root, 'file.bin');
     for (const direction of ['upload', 'download']) {
-      const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href,
-        jobCli, 'transfer', 'start', '--workspace', profile, '--session', 'session-one',
+      const result = await runJob([
+        'transfer', 'start', '--workspace', profile, '--session', 'session-one',
         '--direction', direction, '--local', local, '--remote', '/work/file.bin',
-        '--chunk-size', '131072', '--budget', '2000'], { encoding: 'utf8', timeout: 5000 });
+        '--chunk-size', '131072', '--budget', '2000'], { timeoutMs: 10000, env });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}\n${result.error ?? ''}`);
       const body = JSON.parse(result.stdout);
       assert.equal(body.kind, 'transfer-result');
@@ -102,7 +160,9 @@ TransferService.prototype.upload = TransferService.prototype.download = async fu
       assert.equal(body.request.localPath, local);
       assert.equal(body.request.path, '/work/file.bin');
     }
+    assert.deepEqual(captured.map(entry => entry.direction), ['upload', 'download']);
   } finally {
+    await service?.stop({ force: true }).catch(() => {});
     const child = relative(tmpdir(), root);
     assert.ok(child && !isAbsolute(child) && !child.startsWith('..'));
     rmSync(root, { recursive: true, force: true });

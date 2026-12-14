@@ -15,12 +15,15 @@ import {
   type CompletionEventDeliveryOutcome,
   type CompletionEventSummary,
 } from "./wait-service-events.js";
+import type { TransferOutcome } from "./transfer-service.js";
 
 export const WAIT_SERVICE_MAX_LINE_BYTES = 1024 * 1024;
 export const WAIT_SERVICE_METHODS = [
   "status", "list", "stop", "registerTask",
   "listDeliverableEvents", "beginDelivery", "reportDelivery",
   "startTask", "waitTask", "taskStatus", "taskCancel", "taskAck",
+  "transferStart", "transferWait", "transferStatus", "transferResume",
+  "transferCancel", "transferAck", "transferRegister",
 ] as const;
 export const WAIT_SERVICE_DELIVERY_METHODS = [
   "listDeliverableEvents", "beginDelivery", "reportDelivery",
@@ -28,11 +31,16 @@ export const WAIT_SERVICE_DELIVERY_METHODS = [
 export const WAIT_SERVICE_TASK_METHODS = [
   "startTask", "waitTask", "taskStatus", "taskCancel", "taskAck",
 ] as const;
+export const WAIT_SERVICE_TRANSFER_METHODS = [
+  "transferStart", "transferWait", "transferStatus", "transferResume",
+  "transferCancel", "transferAck", "transferRegister",
+] as const;
 export const MAX_DELIVERY_EVENT_IDS = 50;
 export const DEFAULT_TASK_INTENT = "CLI task";
 export const MAX_TASK_DISPLAY_BYTES = 65536;
 export type WaitServiceMethod = (typeof WAIT_SERVICE_METHODS)[number];
 export type WaitServiceTaskMethod = (typeof WAIT_SERVICE_TASK_METHODS)[number];
+export type WaitServiceTransferMethod = (typeof WAIT_SERVICE_TRANSFER_METHODS)[number];
 
 export interface WaitServiceHello {
   type: "hello";
@@ -55,6 +63,7 @@ export interface WaitServiceHelloOk {
   observedTasks: number;
   activeTasks: number;
   pendingEvents: number;
+  activeTransfers?: number;
 }
 
 export interface WaitServiceHelloError {
@@ -121,6 +130,7 @@ export interface WaitServiceStatus {
   observedTasks: number;
   activeTasks: number;
   pendingEvents: number;
+  activeTransfers?: number;
   issueCount?: number;
   connectionUnavailable?: number;
   draining?: boolean;
@@ -133,6 +143,7 @@ export interface WaitServiceStatus {
 export interface WaitServiceListResult {
   tasks: unknown[];
   events: unknown[];
+  transfers?: unknown[];
   issues?: WaitServiceIssueSummary[];
 }
 
@@ -230,6 +241,52 @@ export interface WaitServiceTaskAckResult {
   jobId: string;
 }
 
+export interface WaitServiceTransferStartParams {
+  profilePath: string;
+  sessionId: string;
+  direction: "upload" | "download";
+  localPath: string;
+  path: string;
+  create?: boolean;
+  overwrite?: boolean;
+  expectedVersion?: string;
+  chunkSize?: number;
+  budgetMs?: number;
+  background?: boolean;
+}
+
+export interface WaitServiceTransferRefParams {
+  profilePath: string;
+  sessionId: string;
+  transferId: string;
+}
+
+export interface WaitServiceTransferWaitParams extends WaitServiceTransferRefParams {
+  budgetMs?: number;
+  waitTimeoutMs?: number;
+}
+
+export interface WaitServiceTransferResumeParams extends WaitServiceTransferRefParams {
+  budgetMs?: number;
+}
+
+export interface WaitServiceTransferRegisterParams extends WaitServiceTransferRefParams {
+  cancel?: boolean;
+}
+
+export interface WaitServiceTransferWaitResult {
+  timedOut: boolean;
+  outcome?: TransferOutcome;
+}
+
+export interface WaitServiceTransferRegisterResult {
+  registered: true;
+  transferId: string;
+  started: boolean;
+  driverRunning: boolean;
+  state?: string;
+}
+
 export interface WaitServiceRequest {
   type: "request";
   id: string | number;
@@ -266,6 +323,11 @@ export type ParamsValidation =
     startTask?: WaitServiceStartTaskParams;
     waitTask?: WaitServiceWaitTaskParams;
     taskRef?: WaitServiceTaskRefParams;
+    transferStart?: WaitServiceTransferStartParams;
+    transferWait?: WaitServiceTransferWaitParams;
+    transferRef?: WaitServiceTransferRefParams;
+    transferResume?: WaitServiceTransferResumeParams;
+    transferRegister?: WaitServiceTransferRegisterParams;
   }
   | { ok: false; error: WaitServiceRequestError };
 
@@ -472,6 +534,60 @@ function validateTaskRef(
   return { ok: true, profilePath, sessionId, jobId };
 }
 
+const TRANSFER_ID_FIELD_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
+const MAX_TRANSFER_PATH_LENGTH = 32768;
+const MAX_TRANSFER_VERSION_LENGTH = 1024;
+
+function parseTransferPathValue(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_TRANSFER_PATH_LENGTH) return undefined;
+  if (value.includes("\0")) return undefined;
+  return value;
+}
+
+function parseTransferTransferId(value: unknown): string | undefined {
+  if (typeof value !== "string" || !TRANSFER_ID_FIELD_PATTERN.test(value)) return undefined;
+  return value;
+}
+
+function parseOptionalTransferString(
+  value: unknown,
+  max: number,
+): { ok: true; value?: string } | { ok: false } {
+  if (value === undefined) return { ok: true };
+  if (typeof value !== "string" || value.length > max || value.includes("\0")) return { ok: false };
+  return { ok: true, value };
+}
+
+function parseOptionalTransferBoolean(
+  value: unknown,
+): { ok: true; value?: boolean } | { ok: false } {
+  if (value === undefined) return { ok: true };
+  if (typeof value !== "boolean") return { ok: false };
+  return { ok: true, value };
+}
+
+function validateTransferRef(
+  method: string,
+  params: Record<string, unknown>,
+  allowed: readonly string[],
+): { ok: true; profilePath: string; sessionId: string; transferId: string }
+  | { ok: false; error: WaitServiceRequestError } {
+  const reject = (message: string): { ok: false; error: WaitServiceRequestError } => ({
+    ok: false,
+    error: { code: "SERVICE_INVALID_PARAMS", message },
+  });
+  for (const key of Object.keys(params)) {
+    if (!allowed.includes(key)) return reject(`Unknown ${method} parameter: ${key}`);
+  }
+  const profilePath = parseTaskProfilePath(params.profilePath);
+  if (!profilePath) return reject(`Invalid ${method} profilePath`);
+  const sessionId = parseTaskIdentity(params.sessionId);
+  if (!sessionId) return reject(`Invalid ${method} sessionId`);
+  const transferId = parseTransferTransferId(params.transferId);
+  if (!transferId) return reject(`Invalid ${method} transferId`);
+  return { ok: true, profilePath, sessionId, transferId };
+}
+
 export function validateWaitServiceParams(method: WaitServiceMethod, params: Record<string, unknown>): ParamsValidation {
   if (method === "status") {
     const keys = Object.keys(params);
@@ -647,6 +763,120 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
         profilePath: parsed.profilePath,
         sessionId: parsed.sessionId,
         jobId: parsed.jobId,
+      },
+    };
+  }
+  if (method === "transferStart") {
+    const allowed = [
+      "profilePath", "sessionId", "direction", "localPath", "path",
+      "create", "overwrite", "expectedVersion", "chunkSize", "budgetMs", "background",
+    ];
+    for (const key of Object.keys(params)) {
+      if (!allowed.includes(key)) return invalidParams(`Unknown transferStart parameter: ${key}`);
+    }
+    const profilePath = parseTaskProfilePath(params.profilePath);
+    if (!profilePath) return invalidParams("Invalid transferStart profilePath");
+    const sessionId = parseTaskIdentity(params.sessionId);
+    if (!sessionId) return invalidParams("Invalid transferStart sessionId");
+    if (params.direction !== "upload" && params.direction !== "download") {
+      return invalidParams("Invalid transferStart direction");
+    }
+    const localPath = parseTransferPathValue(params.localPath);
+    if (!localPath) return invalidParams("Invalid transferStart localPath");
+    const remotePath = parseTransferPathValue(params.path);
+    if (!remotePath) return invalidParams("Invalid transferStart path");
+    const create = parseOptionalTransferBoolean(params.create);
+    if (!create.ok) return invalidParams("Invalid transferStart create");
+    const overwrite = parseOptionalTransferBoolean(params.overwrite);
+    if (!overwrite.ok) return invalidParams("Invalid transferStart overwrite");
+    const expectedVersion = parseOptionalTransferString(params.expectedVersion, MAX_TRANSFER_VERSION_LENGTH);
+    if (!expectedVersion.ok) return invalidParams("Invalid transferStart expectedVersion");
+    const chunkSize = parseOptionalNonnegativeInteger(params.chunkSize, "transferStart chunkSize");
+    if (typeof chunkSize === "string") return invalidParams(chunkSize);
+    const budgetMs = parseOptionalNonnegativeInteger(params.budgetMs, "transferStart budgetMs");
+    if (typeof budgetMs === "string") return invalidParams(budgetMs);
+    const background = parseOptionalTransferBoolean(params.background);
+    if (!background.ok) return invalidParams("Invalid transferStart background");
+    return {
+      ok: true,
+      transferStart: {
+        profilePath,
+        sessionId,
+        direction: params.direction,
+        localPath,
+        path: remotePath,
+        ...(create.value !== undefined ? { create: create.value } : {}),
+        ...(overwrite.value !== undefined ? { overwrite: overwrite.value } : {}),
+        ...(expectedVersion.value !== undefined ? { expectedVersion: expectedVersion.value } : {}),
+        ...(chunkSize !== undefined ? { chunkSize } : {}),
+        ...(budgetMs !== undefined ? { budgetMs } : {}),
+        ...(background.value !== undefined ? { background: background.value } : {}),
+      },
+    };
+  }
+  if (method === "transferWait") {
+    const parsed = validateTransferRef("transferWait", params, [
+      "profilePath", "sessionId", "transferId", "budgetMs", "waitTimeoutMs",
+    ]);
+    if (!parsed.ok) return parsed;
+    const budgetMs = parseOptionalNonnegativeInteger(params.budgetMs, "transferWait budgetMs");
+    if (typeof budgetMs === "string") return invalidParams(budgetMs);
+    const waitTimeoutMs = parseOptionalNonnegativeInteger(params.waitTimeoutMs, "transferWait waitTimeoutMs");
+    if (typeof waitTimeoutMs === "string") return invalidParams(waitTimeoutMs);
+    return {
+      ok: true,
+      transferWait: {
+        profilePath: parsed.profilePath,
+        sessionId: parsed.sessionId,
+        transferId: parsed.transferId,
+        ...(budgetMs !== undefined ? { budgetMs } : {}),
+        ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
+      },
+    };
+  }
+  if (method === "transferResume") {
+    const parsed = validateTransferRef("transferResume", params, [
+      "profilePath", "sessionId", "transferId", "budgetMs",
+    ]);
+    if (!parsed.ok) return parsed;
+    const budgetMs = parseOptionalNonnegativeInteger(params.budgetMs, "transferResume budgetMs");
+    if (typeof budgetMs === "string") return invalidParams(budgetMs);
+    return {
+      ok: true,
+      transferResume: {
+        profilePath: parsed.profilePath,
+        sessionId: parsed.sessionId,
+        transferId: parsed.transferId,
+        ...(budgetMs !== undefined ? { budgetMs } : {}),
+      },
+    };
+  }
+  if (method === "transferStatus" || method === "transferCancel" || method === "transferAck") {
+    const parsed = validateTransferRef(method, params, ["profilePath", "sessionId", "transferId"]);
+    if (!parsed.ok) return parsed;
+    return {
+      ok: true,
+      transferRef: {
+        profilePath: parsed.profilePath,
+        sessionId: parsed.sessionId,
+        transferId: parsed.transferId,
+      },
+    };
+  }
+  if (method === "transferRegister") {
+    const parsed = validateTransferRef("transferRegister", params, [
+      "profilePath", "sessionId", "transferId", "cancel",
+    ]);
+    if (!parsed.ok) return parsed;
+    const cancel = parseOptionalTransferBoolean(params.cancel);
+    if (!cancel.ok) return invalidParams("Invalid transferRegister cancel");
+    return {
+      ok: true,
+      transferRegister: {
+        profilePath: parsed.profilePath,
+        sessionId: parsed.sessionId,
+        transferId: parsed.transferId,
+        ...(cancel.value !== undefined ? { cancel: cancel.value } : {}),
       },
     };
   }

@@ -8,6 +8,7 @@ import {
   isMissingError,
   isProcessAlive,
   probeWaitServiceEndpoint,
+  queryProcessCommandLine,
   queryProcessStartTime,
   readWaitServiceRegistry,
   resolveWaitServiceStateDir,
@@ -15,12 +16,16 @@ import {
   waitServicePaths,
   WaitServiceError,
   WAIT_SERVICE_TEMP_MAX_AGE_MS,
+  type ProcessCommandLineQuery,
   type ProcessStartTimeQuery,
   type WaitServiceClientType,
   type WaitServicePaths,
   type WaitServiceRegistry,
   type WaitServiceStateDirOptions,
 } from "./wait-service-common.js";
+import { loadWorkspaceConfig, identityStateDirectory } from "../config/workspace.js";
+import { transferDriverRunning } from "./transfer-driver.js";
+import { readTransferServiceRegistrations } from "./wait-service-transfer-registry.js";
 import {
   connectWaitService,
   type WaitServiceClientOptions,
@@ -293,7 +298,7 @@ export async function ensureWaitService(options: WaitServiceEnsureOptions = {}):
     }
   };
   const spawnHost = () => {
-    const args = [hostEntrypoint(), "--state-dir", paths.stateDir];
+    const args = [...process.execArgv, hostEntrypoint(), "--state-dir", paths.stateDir];
     if (options.idleTimeoutMs !== undefined) args.push("--idle-timeout", String(options.idleTimeoutMs));
     const serviceProtocolVersion = options.serviceProtocolVersion ?? options.protocolVersion;
     const serviceBuildVersion = options.serviceBuildVersion ?? options.buildVersion;
@@ -443,6 +448,7 @@ export async function stopWaitService(options: WaitServiceStopOptions = {}): Pro
 export interface WaitServiceReapOptions extends WaitServiceAdminOptions {
   tempMaxAgeMs?: number;
   lockTimeoutMs?: number;
+  processCommandLineQuery?: ProcessCommandLineQuery;
 }
 
 export interface WaitServiceReapResult {
@@ -456,6 +462,10 @@ export interface WaitServiceReapResult {
   terminatedWaiterPids: number[];
   removedTempFiles: string[];
   removedStaleLock: boolean;
+  removedTransferRegistrations: string[];
+  removedTransferDrivers: string[];
+  terminatedTransferDriverPids: number[];
+  transferPidReused: number[];
   skipped: string[];
 }
 
@@ -535,13 +545,175 @@ async function cleanupTempFiles(paths: WaitServicePaths, maxAgeMs: number): Prom
   await scan(paths.stateDir, "");
   await scan(paths.inboxDir, "inbox/");
   await scan(paths.eventsDir, "events/");
+  await scan(paths.transfersDir, "transfers/");
   return removed;
+}
+
+const REAP_TERMINAL_TRANSFER_STATES = new Set(["completed", "failed", "cancelled", "interrupted"]);
+
+function legacyWorkerMatchesCommandLine(commandLine: string, transferId: string, profilePath: string): boolean {
+  return commandLine.includes("transfer-worker.js")
+    && commandLine.includes("--transfer-id")
+    && commandLine.includes(transferId)
+    && commandLine.includes(profilePath);
+}
+
+async function cleanupTransferTempFiles(
+  directory: string,
+  maxAgeMs: number,
+  transferId: string,
+  result: WaitServiceReapResult,
+): Promise<void> {
+  let entries;
+  try { entries = await readdir(directory, { withFileTypes: true }); }
+  catch (error) { if (isMissingError(error)) return; throw error; }
+  const now = Date.now();
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".tmp")) continue;
+    const file = join(directory, entry.name);
+    try {
+      const info = await stat(file);
+      if (now - info.mtimeMs <= maxAgeMs) continue;
+      await unlink(file);
+      result.removedTempFiles.push(`transfer:${transferId}/${entry.name}`);
+    } catch (error) {
+      if (!isMissingError(error)) throw error;
+    }
+  }
+}
+
+/** Clean stale transfer driver metadata/processes and terminal/expired service
+ * registrations discovered through durable transfer registrations. Records
+ * themselves stay readable/resumable; paused metadata is preserved. */
+async function reapTransfers(
+  paths: WaitServicePaths,
+  options: WaitServiceReapOptions,
+  queryStart: ProcessStartTimeQuery,
+  queryCommandLine: ProcessCommandLineQuery,
+  liveService: { serviceId?: string; pid?: number },
+  result: WaitServiceReapResult,
+): Promise<void> {
+  const read = await readTransferServiceRegistrations({ stateDir: paths.stateDir });
+  for (const issue of read.issues) result.skipped.push(`transfer-registration-invalid:${issue.file}`);
+  const now = Date.now();
+  const maxAgeMs = options.tempMaxAgeMs ?? WAIT_SERVICE_TEMP_MAX_AGE_MS;
+  for (const registration of read.registrations) {
+    const transferId = registration.transferId;
+    const registrationFile = `${transferId}.json`;
+    let config;
+    try { config = await loadWorkspaceConfig(registration.profilePath); }
+    catch {
+      result.skipped.push(`transfer-profile-unavailable:${transferId}`);
+      continue;
+    }
+    if (config.workspaceId !== registration.workspaceId) {
+      result.skipped.push(`transfer-workspace-mismatch:${transferId}`);
+      continue;
+    }
+    const base = join(identityStateDirectory(config.localStateDir, config.identity), "transfers", transferId);
+    let record: Record<string, unknown> | null = null;
+    let recordReadable = false;
+    try {
+      const parsed = JSON.parse(await readFile(join(base, "record.json"), "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        record = parsed as Record<string, unknown>;
+        recordReadable = true;
+      }
+    } catch (error) {
+      if (!isMissingError(error)) record = null;
+    }
+    const state = typeof record?.state === "string" ? record.state : undefined;
+    const terminal = state !== undefined && REAP_TERMINAL_TRANSFER_STATES.has(state);
+    const unknown = state === "unknown";
+    const expired = typeof record?.expiresAt === "number" && record.expiresAt <= now;
+    let driver: Record<string, unknown> | null = null;
+    try {
+      const parsed = JSON.parse(await readFile(join(base, "driver.json"), "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) driver = parsed as Record<string, unknown>;
+    } catch (error) {
+      if (!isMissingError(error)) driver = null;
+    }
+    const driverError = driver?.error as { phase?: unknown } | undefined;
+    const paused = driver !== null && recordReadable && !terminal && !unknown && !expired
+      && driverError?.phase === "transfer-state";
+    let endpointLive = false;
+    try { endpointLive = await transferDriverRunning(config.identity, transferId); }
+    catch { endpointLive = false; }
+    if (endpointLive) {
+      // A live driver endpoint (service-managed or legacy) is never killed or deleted.
+      await cleanupTransferTempFiles(base, maxAgeMs, transferId, result);
+      continue;
+    }
+    if (driver !== null) {
+      const driverPid = typeof driver.pid === "number" && Number.isSafeInteger(driver.pid) && driver.pid > 0
+        ? driver.pid
+        : undefined;
+      const liveServicePid = liveService.pid;
+      if (liveServicePid !== undefined && driverPid === liveServicePid) {
+        // Never signal the live service process or delete its managed driver metadata.
+        await cleanupTransferTempFiles(base, maxAgeMs, transferId, result);
+        continue;
+      }
+      if (paused) {
+        // Paused metadata carries retryAfter/diagnosticLog for an explicit resume.
+      } else {
+        if (driverPid !== undefined && isProcessAlive(driverPid)) {
+          const recordedStart = typeof driver.processStartTime === "string" && driver.processStartTime !== "unavailable"
+            ? driver.processStartTime
+            : undefined;
+          if (recordedStart) {
+            const liveStart = await queryStart(driverPid).catch(() => undefined);
+            if (liveStart !== undefined && liveStart === recordedStart) {
+              try {
+                process.kill(driverPid);
+                result.terminatedTransferDriverPids.push(driverPid);
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException | undefined)?.code !== "ESRCH") {
+                  result.skipped.push(`transfer-driver-kill-failed:${driverPid}`);
+                }
+              }
+            } else if (liveStart !== undefined) {
+              result.transferPidReused.push(driverPid);
+            } else {
+              result.skipped.push(`transfer-driver-identity-unavailable:${driverPid}`);
+            }
+          } else {
+            const commandLine = await queryCommandLine(driverPid).catch(() => undefined);
+            if (commandLine === undefined) {
+              result.skipped.push(`transfer-driver-identity-unavailable:${driverPid}`);
+            } else if (legacyWorkerMatchesCommandLine(commandLine, transferId, registration.profilePath)) {
+              try {
+                process.kill(driverPid);
+                result.terminatedTransferDriverPids.push(driverPid);
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException | undefined)?.code !== "ESRCH") {
+                  result.skipped.push(`transfer-driver-kill-failed:${driverPid}`);
+                }
+              }
+            } else {
+              result.transferPidReused.push(driverPid);
+            }
+          }
+        }
+        if (await unlinkIfExists(join(base, "driver.json")).catch(() => false)) {
+          result.removedTransferDrivers.push(`${transferId}/driver.json`);
+        }
+      }
+    }
+    await cleanupTransferTempFiles(base, maxAgeMs, transferId, result);
+    if (!recordReadable || terminal || unknown || expired) {
+      if (await unlinkIfExists(join(paths.transfersDir, registrationFile)).catch(() => false)) {
+        result.removedTransferRegistrations.push(registrationFile);
+      }
+    }
+  }
 }
 
 export async function reapWaitService(options: WaitServiceReapOptions = {}): Promise<WaitServiceReapResult> {
   const stateDir = resolveWaitServiceStateDir(options);
   const paths = waitServicePaths(stateDir);
   const queryStart = options.processStartTimeQuery ?? queryProcessStartTime;
+  const queryCommandLine = options.processCommandLineQuery ?? queryProcessCommandLine;
   const result: WaitServiceReapResult = {
     running: false,
     removedRegistry: false,
@@ -552,14 +724,24 @@ export async function reapWaitService(options: WaitServiceReapOptions = {}): Pro
     terminatedWaiterPids: [],
     removedTempFiles: [],
     removedStaleLock: false,
+    removedTransferRegistrations: [],
+    removedTransferDrivers: [],
+    terminatedTransferDriverPids: [],
+    transferPidReused: [],
     skipped: [],
   };
 
   let live = false;
+  let liveServiceId: string | undefined;
+  let liveServicePid: number | undefined;
   try {
     // Probe with the live service's recorded versions first so a read-only reap
     // check never triggers an idle incompatible version exit by itself.
     const registryRead = await readWaitServiceRegistry(paths.registryPath);
+    if (registryRead.status === "valid") {
+      liveServiceId = registryRead.registry.serviceId;
+      liveServicePid = registryRead.registry.pid;
+    }
     const probeOptions = registryRead.status === "valid"
       ? {
         ...clientOptions({ ...options, stateDir }, "cli"),
@@ -571,6 +753,8 @@ export async function reapWaitService(options: WaitServiceReapOptions = {}): Pro
     live = true;
     result.running = true;
     result.serviceId = client.hello.serviceId;
+    liveServiceId = client.hello.serviceId;
+    liveServicePid = client.hello.pid;
     client.close();
   } catch (error) {
     if (error instanceof WaitServiceError) {
@@ -660,6 +844,9 @@ export async function reapWaitService(options: WaitServiceReapOptions = {}): Pro
   }
 
   await reapLegacyWaiters(paths, queryStart, result);
+  await reapTransfers(paths, options, queryStart, queryCommandLine,
+    { ...(liveServiceId ? { serviceId: liveServiceId } : {}), ...(liveServicePid !== undefined ? { pid: liveServicePid } : {}) },
+    result);
   result.removedTempFiles = await cleanupTempFiles(paths, options.tempMaxAgeMs ?? WAIT_SERVICE_TEMP_MAX_AGE_MS);
   return result;
 }

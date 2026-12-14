@@ -1,10 +1,20 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { join } from "node:path";
+import { identityStateDirectory } from "../config/workspace.js";
 import { FileService } from "../services/file-service.js";
 import { MaintenanceService } from "../services/maintenance.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
 import { buildStorageReport } from "../services/storage-report.js";
 import { TransferService } from "../services/transfer-service.js";
+import {
+  createDurableTransferDriverRequest,
+  tryServiceTransferResume,
+} from "../services/transfer-service-client.js";
+import {
+  createTransferServiceRegistration,
+  writeTransferServiceRegistration,
+} from "../services/wait-service-transfer-registry.js";
 import type { WorkspaceRuntime } from "../services/workspace-runtime.js";
 
 export interface WorkspaceToolContext {
@@ -168,7 +178,7 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
       }
       if (!input.transferId) throw new RemoteAgentError("INVALID_REQUEST", input.action + " requires the transferId returned by start");
       if (input.action === "status") return context.transfers.status(owner, input.transferId);
-      return context.transfers.resume(owner, input.transferId);
+      return resumeWorkspaceTransfer(context, owner, input.transferId);
     }, false);
   register("remote_download", options.downloadDescription,
     z.strictObject(scope({ sessionId,
@@ -193,7 +203,7 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
       }
       if (!input.transferId) throw new RemoteAgentError("INVALID_REQUEST", input.action + " requires the transferId returned by start");
       if (input.action === "status") return context.transfers.status(owner, input.transferId);
-      return context.transfers.resume(owner, input.transferId);
+      return resumeWorkspaceTransfer(context, owner, input.transferId);
     }, false);
   register("remote_transfer_pending", "List this session's unacknowledged transfers offline; recover lost transferId here. Entries are registration snapshots, not remote progress. Use nextOffset to continue.",
     scope({ sessionId, offset: z.number().int().nonnegative().default(0) }), async ({ input, sessionId: owner, context }) => {
@@ -286,9 +296,56 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
     }, false);
 }
 
+async function resumeWorkspaceTransfer(
+  context: WorkspaceToolContext,
+  sessionId: string,
+  transferId: string,
+): Promise<unknown> {
+  const summary = await context.transfers.recordSummary(sessionId, transferId).catch(() => undefined);
+  if (summary?.background) {
+    // Local record + durable service registration; the service hosts the driver.
+    return context.transfers.resume(sessionId, transferId);
+  }
+  const delegated = await tryServiceTransferResume(context.runtime.config, sessionId, transferId);
+  if (delegated.outcome) return delegated.outcome;
+  if (summary) {
+    // Foreground/legacy record with the service unreachable: persist the
+    // durable takeover registration and return recoverable information
+    // instead of running a long transfer drive inside the MCP process.
+    await writeTransferServiceRegistration(createTransferServiceRegistration({
+      transferId,
+      profilePath: context.runtime.config.profilePath,
+      workspaceId: context.runtime.config.workspaceId,
+      ...(context.runtime.config.bindingName ? { bindingName: context.runtime.config.bindingName } : {}),
+      sessionId,
+      direction: summary.direction,
+      createdAt: summary.createdAt,
+      updatedAt: new Date().toISOString(),
+      transferDirectory: join(identityStateDirectory(context.runtime.config.localStateDir,
+        context.runtime.config.identity), "transfers", transferId),
+    })).catch(() => undefined);
+    return {
+      transferId,
+      direction: summary.direction,
+      state: summary.state ?? "transferring",
+      path: summary.path,
+      localPath: summary.localPath,
+      totalBytes: summary.totalBytes,
+      confirmedOffset: summary.confirmedOffset,
+      resumeAttempted: false,
+      resumeRequired: true,
+      driverRunning: false,
+      message: "The shared wait service is unavailable; the durable transfer registration was saved. Ensure the service (plugin hook or ssh-mcp-job service ensure) and wait/resume this transferId.",
+    };
+  }
+  return context.transfers.resume(sessionId, transferId);
+}
+
 export function createWorkspaceContext(runtime: WorkspaceRuntime): WorkspaceToolContext & { maintenance: MaintenanceService } {
   const files = new FileService(runtime.remote, runtime.config);
-  const transfers = new TransferService(runtime.remote, runtime.config, files);
+  const transfers = new TransferService(runtime.remote, runtime.config, files, {
+    driverRequest: createDurableTransferDriverRequest(runtime.config),
+  });
   const maintenance = new MaintenanceService(runtime.config, runtime.remote);
   return {
     runtime,

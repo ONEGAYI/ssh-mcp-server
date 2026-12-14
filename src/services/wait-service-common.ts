@@ -32,6 +32,7 @@ export interface WaitServicePaths {
   inboxDir: string;
   eventsDir: string;
   waitersDir: string;
+  transfersDir: string;
   startLockPath: string;
   endpoint: string;
 }
@@ -63,6 +64,7 @@ export function waitServicePaths(stateDir: string): WaitServicePaths {
     inboxDir: join(absolute, "inbox"),
     eventsDir: join(absolute, "events"),
     waitersDir: join(absolute, "waiters"),
+    transfersDir: join(absolute, "transfers"),
     startLockPath: join(absolute, ".start.lock"),
     endpoint: waitServiceEndpoint(absolute),
   };
@@ -116,7 +118,7 @@ export async function chmodPrivateFile(path: string): Promise<void> {
 export async function ensureWaitServiceDirectories(paths: WaitServicePaths): Promise<void> {
   await mkdir(paths.stateDir, { recursive: true, mode: 0o700 });
   await chmodPrivateDir(paths.stateDir);
-  for (const directory of [paths.inboxDir, paths.eventsDir]) {
+  for (const directory of [paths.inboxDir, paths.eventsDir, paths.transfersDir]) {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await chmodPrivateDir(directory);
   }
@@ -362,12 +364,39 @@ async function posixProcessStartTime(pid: number): Promise<string | undefined> {
 
 /** Opaque, comparable process creation identity used to protect against PID reuse. */
 export type ProcessStartTimeQuery = (pid: number) => Promise<string | undefined>;
+export type ProcessCommandLineQuery = (pid: number) => Promise<string | undefined>;
 
 export async function queryProcessStartTime(pid: number): Promise<string | undefined> {
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
   if (process.platform === "linux") return linuxProcessStartTime(pid);
   if (process.platform === "win32") return windowsProcessStartTime(pid);
   return posixProcessStartTime(pid);
+}
+
+/** Best-effort process command line, used only to verify legacy transfer
+ * workers before cleanup (PID reuse protection when no start identity exists). */
+export async function queryProcessCommandLine(pid: number): Promise<string | undefined> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  if (process.platform === "linux") {
+    try {
+      const raw = await readFile(`/proc/${pid}/cmdline`, "utf8");
+      const value = raw.replace(/\0/g, " ").trim();
+      return value || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (process.platform === "win32") {
+    const script = `try { $p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop; if ($p.CommandLine) { [Console]::Out.Write($p.CommandLine) } else { exit 3 } } catch { exit 3 }`;
+    const result = await runCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], 5000);
+    if (result.code !== 0) return undefined;
+    const value = result.stdout.trim();
+    return value || undefined;
+  }
+  const result = await runCommand("ps", ["-p", String(pid), "-ww", "-o", "args="], 3000);
+  if (result.code !== 0) return undefined;
+  const value = result.stdout.trim();
+  return value || undefined;
 }
 
 export function probeWaitServiceEndpoint(endpoint: string, timeoutMs = 500): Promise<boolean> {

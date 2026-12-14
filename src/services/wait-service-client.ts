@@ -28,9 +28,17 @@ import {
   type WaitServiceStopParams,
   type WaitServiceTaskAckResult,
   type WaitServiceTaskRefParams,
+  type WaitServiceTransferRefParams,
+  type WaitServiceTransferRegisterParams,
+  type WaitServiceTransferRegisterResult,
+  type WaitServiceTransferResumeParams,
+  type WaitServiceTransferStartParams,
+  type WaitServiceTransferWaitParams,
+  type WaitServiceTransferWaitResult,
   type WaitServiceWaitTaskParams,
   type WaitServiceWaitTaskResult,
 } from "./wait-service-protocol.js";
+import type { TransferOutcome } from "./transfer-service.js";
 import type { TaskObservationRegistration } from "./wait-service-inbox.js";
 
 export interface WaitServiceClientOptions {
@@ -435,6 +443,75 @@ export class WaitServiceClient {
     if (input.commandId !== undefined) params.commandId = input.commandId;
     if (input.reason !== undefined) params.reason = input.reason;
     return this.request<WaitServiceDeliveryReportResult>("reportDelivery", params, timeoutMs);
+  }
+
+  private transferRefParams(input: WaitServiceTransferRefParams): Record<string, unknown> {
+    return {
+      profilePath: input.profilePath,
+      sessionId: input.sessionId,
+      transferId: input.transferId,
+    };
+  }
+
+  /** CLI/MCP: start a transfer (CLI synchronous bounded drive, MCP background). */
+  transferStart(input: WaitServiceTransferStartParams, timeoutMs: number | null = null): Promise<TransferOutcome> {
+    const params: Record<string, unknown> = {
+      profilePath: input.profilePath,
+      sessionId: input.sessionId,
+      direction: input.direction,
+      localPath: input.localPath,
+      path: input.path,
+    };
+    if (input.create !== undefined) params.create = input.create;
+    if (input.overwrite !== undefined) params.overwrite = input.overwrite;
+    if (input.expectedVersion !== undefined) params.expectedVersion = input.expectedVersion;
+    if (input.chunkSize !== undefined) params.chunkSize = input.chunkSize;
+    if (input.budgetMs !== undefined) params.budgetMs = input.budgetMs;
+    if (input.background !== undefined) params.background = input.background;
+    return this.request<TransferOutcome>("transferStart", params, timeoutMs);
+  }
+
+  /** CLI-only: drive and wait for a transfer terminal/paused/unknown outcome. */
+  transferWait(input: WaitServiceTransferWaitParams, timeoutMs: number | null = null): Promise<WaitServiceTransferWaitResult> {
+    const params = this.transferRefParams(input);
+    if (input.budgetMs !== undefined) params.budgetMs = input.budgetMs;
+    if (input.waitTimeoutMs !== undefined) params.waitTimeoutMs = input.waitTimeoutMs;
+    return this.request<WaitServiceTransferWaitResult>("transferWait", params, timeoutMs);
+  }
+
+  /** CLI/MCP: observe a transfer. */
+  transferStatus(input: WaitServiceTransferRefParams, timeoutMs?: number): Promise<Record<string, unknown> & TransferOutcome> {
+    return this.request("transferStatus", this.transferRefParams(input), timeoutMs);
+  }
+
+  /** CLI/MCP: resume an existing transfer through the shared service. */
+  transferResume(input: WaitServiceTransferResumeParams, timeoutMs?: number | null): Promise<TransferOutcome> {
+    const params = this.transferRefParams(input);
+    if (input.budgetMs !== undefined) params.budgetMs = input.budgetMs;
+    const effectiveTimeout = timeoutMs === undefined
+      ? (input.budgetMs === undefined ? null : input.budgetMs + 120000)
+      : timeoutMs;
+    return this.request<TransferOutcome>("transferResume", params, effectiveTimeout);
+  }
+
+  /** CLI/MCP: request cancellation and return the observed outcome. */
+  transferCancel(input: WaitServiceTransferRefParams, timeoutMs?: number): Promise<TransferOutcome> {
+    return this.request<TransferOutcome>("transferCancel", this.transferRefParams(input), timeoutMs);
+  }
+
+  /** CLI/MCP: acknowledge a terminal transfer result. */
+  transferAck(input: WaitServiceTransferRefParams, timeoutMs?: number): Promise<{ acknowledged: boolean; transferId: string; state: string }> {
+    return this.request("transferAck", this.transferRefParams(input), timeoutMs);
+  }
+
+  /** MCP/CLI: durably activate a background driver for an existing record. */
+  transferRegister(
+    input: WaitServiceTransferRegisterParams,
+    timeoutMs?: number,
+  ): Promise<WaitServiceTransferRegisterResult> {
+    const params = this.transferRefParams(input);
+    if (input.cancel !== undefined) params.cancel = input.cancel;
+    return this.request<WaitServiceTransferRegisterResult>("transferRegister", params, timeoutMs);
   }
 
   close(): void {

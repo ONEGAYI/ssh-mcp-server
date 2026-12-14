@@ -7,14 +7,19 @@
  * service and plugin MCP/extension artifacts, which can be updated and picked
  * up on their next invocation.
  */
-import { isAbsolute, resolve } from "node:path";
-import { loadWorkspaceConfig, type WorkspaceConfig } from "../config/workspace.js";
+import { isAbsolute, join, resolve } from "node:path";
+import { loadWorkspaceConfig, identityStateDirectory, type WorkspaceConfig } from "../config/workspace.js";
 import {
   discoverWorkspaceBindings,
   type WorkspaceBindingDiscovery,
   type WorkspaceBindingSummary,
 } from "../services/plugin-bindings.js";
 import { TaskService, type TaskRecord } from "../services/task-service.js";
+import { TransferService, type PendingTransfer } from "../services/transfer-service.js";
+import {
+  createTransferServiceRegistration,
+  writeTransferServiceRegistration,
+} from "../services/wait-service-transfer-registry.js";
 import {
   readTaskObservations,
   type TaskObservationIssue,
@@ -65,7 +70,9 @@ interface DiscoveredBindingWork {
   binding: WorkspaceBindingSummary;
   config: WorkspaceConfig;
   pendingTasks: TaskRecord[];
+  pendingTransfers: PendingTransfer[];
   registryIssues: Array<{ jobId: string; code: string }>;
+  transferRegistryIssues: Array<{ transferId: string; code: string }>;
   registrations: TaskObservationRegistration[];
   events: CompletionEvent[];
 }
@@ -81,6 +88,15 @@ interface BindingWorkScan {
 /** Discovery is strictly local: any accidental remote call fails loudly instead of opening SSH. */
 const OFFLINE_REMOTE = {
   async call<T>(): Promise<T> {
+    throw new Error("No remote calls from plugin hook discovery");
+  },
+  async exchange<T>(): Promise<T> {
+    throw new Error("No remote calls from plugin hook discovery");
+  },
+  async exchangeBinary(): Promise<never> {
+    throw new Error("No remote calls from plugin hook discovery");
+  },
+  async localPath(): Promise<string> {
     throw new Error("No remote calls from plugin hook discovery");
   },
 };
@@ -186,6 +202,13 @@ async function collectBindingWork(
     } catch {
       pendingTasks = [];
     }
+    const transfers = new TransferService(OFFLINE_REMOTE, config, OFFLINE_REMOTE);
+    let pendingTransfers: PendingTransfer[] = [];
+    try {
+      pendingTransfers = await transfers.pending(sessionId);
+    } catch {
+      pendingTransfers = [];
+    }
     const matchesScope = (subject: { sessionId: string; workspaceId: string; profilePath: string }): boolean =>
       subject.sessionId === sessionId
       && subject.workspaceId === config.workspaceId
@@ -197,14 +220,47 @@ async function collectBindingWork(
       binding,
       config,
       pendingTasks,
+      pendingTransfers,
       registryIssues: [...tasks.registryIssues],
+      transferRegistryIssues: [...transfers.transferRegistryIssues],
       registrations,
       events,
     });
   }
   const workFound = bindings.some(entry =>
-    entry.pendingTasks.length > 0 || entry.registrations.length > 0 || entry.events.length > 0);
+    entry.pendingTasks.length > 0 || entry.pendingTransfers.length > 0
+    || entry.registrations.length > 0 || entry.events.length > 0);
   return { discovery, bindings, inboxIssues: inbox.issues, ledgerIssues: ledger.issues, workFound };
+}
+
+/** Persist durable service transfer registrations for offline-discovered
+ * pending transfers so the ensured service can take over their drivers. */
+async function registerPendingTransfers(
+  bindings: DiscoveredBindingWork[],
+  sessionId: string,
+  stateOptions: WaitServiceStateDirOptions,
+): Promise<void> {
+  for (const entry of bindings) {
+    for (const transfer of entry.pendingTransfers) {
+      try {
+        const registration = createTransferServiceRegistration({
+          transferId: transfer.transferId,
+          profilePath: entry.config.profilePath,
+          workspaceId: entry.config.workspaceId,
+          ...(entry.config.bindingName ? { bindingName: entry.config.bindingName } : {}),
+          sessionId,
+          direction: transfer.direction,
+          createdAt: transfer.createdAt,
+          updatedAt: new Date().toISOString(),
+          transferDirectory: join(identityStateDirectory(entry.config.localStateDir, entry.config.identity),
+            "transfers", transfer.transferId),
+        });
+        await writeTransferServiceRegistration(registration, stateOptions);
+      } catch {
+        // Best-effort: the local record stays the durable source of truth.
+      }
+    }
+  }
 }
 
 export interface StopHookResult {
@@ -224,6 +280,7 @@ export async function runStopHookInput(input: JsonRecord, deps: PluginHookDeps =
   const stateOptions: WaitServiceStateDirOptions = deps.env ? { env: deps.env } : {};
   const scan = await collectBindingWork(parsed.cwd, parsed.sessionId, stateOptions);
   if (!scan.workFound) return { workFound: false, ensured: false };
+  await registerPendingTransfers(scan.bindings, parsed.sessionId, stateOptions);
   const ensure = deps.ensureService ?? ensureWaitService;
   const service = await ensure(deps.env ? { env: deps.env } : {});
   return { workFound: true, ensured: true, service };
@@ -268,6 +325,7 @@ interface ServiceStatusSnapshot {
   observedTasks?: number;
   activeTasks?: number;
   pendingEvents?: number;
+  activeTransfers?: number;
   staleRegistry?: boolean;
   errorCode?: string;
 }
@@ -288,6 +346,7 @@ async function lookupServiceStatus(
         observedTasks: result.service.observedTasks,
         activeTasks: result.service.activeTasks,
         pendingEvents: result.service.pendingEvents,
+        ...(typeof result.service.activeTransfers === "number" ? { activeTransfers: result.service.activeTransfers } : {}),
       };
     }
     return { running: false, staleRegistry: result.staleRegistry === true };
@@ -324,6 +383,7 @@ async function ensureAndInspectService(
         observedTasks: result.service.observedTasks,
         activeTasks: result.service.activeTasks,
         pendingEvents: result.service.pendingEvents,
+        ...(typeof result.service.activeTransfers === "number" ? { activeTransfers: result.service.activeTransfers } : {}),
       };
     }
   } catch (error) {
@@ -342,6 +402,7 @@ function formatServiceStatusLine(status: ServiceStatusSnapshot, workFound: boole
       status.observedTasks !== undefined ? `观察任务 ${status.observedTasks}` : undefined,
       status.activeTasks !== undefined ? `活跃 ${status.activeTasks}` : undefined,
       status.pendingEvents !== undefined ? `待投递事件 ${status.pendingEvents}` : undefined,
+      status.activeTransfers !== undefined && status.activeTransfers > 0 ? `活跃传输 ${status.activeTransfers}` : undefined,
     ].filter((value): value is string => value !== undefined).join("，");
     const lifecycle = status.started === true ? "本次已启动" : status.started === false ? "复用已有实例" : "";
     return `共享等待服务：运行中（${details}${lifecycle ? `，${lifecycle}` : ""}）。`;
@@ -396,13 +457,15 @@ function buildUserPromptContext(
   lines.push("- 已有未确认任务或完成事件时先核对状态并读取输出，按原 jobId 继续处理，不要重新发起相同命令；可用 remote_pending 列出本会话未确认任务。");
   lines.push("- 单绑定可省略 binding；存在多个绑定时必须显式传 binding（绑定名或 workspaceId），不确定时先调用 remote_bindings。");
   lines.push("- 服务管理使用 ssh-mcp-job service status/list/stop；MCP 工具 remote_service 只读，支持 action=status 或 action=list。");
+  lines.push("- 大文件传输：待处理的 transferId 通过 ssh-mcp-job transfer wait/status/resume/ack 或对应 remote_upload/remote_download 的 action=status/resume/ack 跟进（后台驱动由共享服务托管）；不要对同一目标重新 start。");
   lines.push(formatServiceStatusLine(serviceStatus, scan.workFound));
   if (!scan.workFound) {
     lines.push("当前没有未确认任务、未完成观察登记或待恢复完成事件。");
   } else {
     for (const entry of scan.bindings) {
-      if (entry.pendingTasks.length === 0 && entry.registrations.length === 0
-        && entry.events.length === 0 && entry.registryIssues.length === 0) continue;
+      if (entry.pendingTasks.length === 0 && entry.pendingTransfers.length === 0
+        && entry.registrations.length === 0 && entry.events.length === 0
+        && entry.registryIssues.length === 0 && entry.transferRegistryIssues.length === 0) continue;
       lines.push(`绑定 ${entry.binding.binding}（workspaceId=${entry.config.workspaceId}；连接=${entry.config.connectionName}；远端根=${entry.config.remoteRoot}）：`);
       if (entry.pendingTasks.length > 0) {
         const listed = entry.pendingTasks.slice(0, MAX_CONTEXT_ITEMS_PER_BINDING).map(task => ({
@@ -419,6 +482,28 @@ function buildUserPromptContext(
       }
       if (entry.registryIssues.length > 0) {
         lines.push(`另有 ${entry.registryIssues.length} 条不完整或损坏的任务登记/确认记录需要检查；不能把损坏记录当成已完成。`);
+      }
+      if (entry.pendingTransfers.length > 0) {
+        const listed = entry.pendingTransfers.slice(0, MAX_CONTEXT_ITEMS_PER_BINDING).map(transfer => ({
+          transferId: transfer.transferId,
+          direction: transfer.direction,
+          state: transfer.state,
+          path: transfer.path,
+          localPath: transfer.localPath,
+          confirmedOffset: transfer.confirmedOffset,
+          totalBytes: transfer.totalBytes,
+          totalBytesKnown: transfer.totalBytesKnown,
+          createdAt: transfer.createdAt,
+        }));
+        lines.push(`待处理大文件传输（${entry.pendingTransfers.length} 个，均未确认）：`);
+        lines.push(JSON.stringify(listed));
+        if (entry.pendingTransfers.length > MAX_CONTEXT_ITEMS_PER_BINDING) {
+          lines.push(`其余 ${entry.pendingTransfers.length - MAX_CONTEXT_ITEMS_PER_BINDING} 个传输未展开；还有更多，请用 ssh-mcp-job transfer pending 或 remote_transfer_pending 查询，不要把截断理解为没有其他传输。`);
+        }
+        lines.push("传输恢复：未完成的用 ssh-mcp-job transfer wait --transfer-id <编号> 或对应 remote_upload/remote_download action=resume 接续原编号（只续传未确认数据）；终态结果处理后再 ack（action=ack）；不要对同一目标重新 start。");
+      }
+      if (entry.transferRegistryIssues.length > 0) {
+        lines.push(`另有 ${entry.transferRegistryIssues.length} 条不完整或损坏的传输登记/确认记录需要检查；不能把损坏记录当成已完成。`);
       }
       if (entry.registrations.length > 0) {
         const listed = entry.registrations.slice(0, MAX_CONTEXT_ITEMS_PER_BINDING).map(registration => ({
@@ -471,6 +556,7 @@ export async function runUserPromptSubmitInput(
   const stateOptions: WaitServiceStateDirOptions = deps.env ? { env: deps.env } : {};
   const scan = await collectBindingWork(parsed.cwd, parsed.sessionId, stateOptions);
   if (scan.bindings.length === 0) return {};
+  if (scan.workFound) await registerPendingTransfers(scan.bindings, parsed.sessionId, stateOptions);
   const serviceStatus = await ensureAndInspectService(scan.workFound, deps, stateOptions);
   const context = buildUserPromptContext(parsed.sessionId, scan, serviceStatus);
   return { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } };

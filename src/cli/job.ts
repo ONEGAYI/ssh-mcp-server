@@ -5,7 +5,14 @@ import { parseArgs } from "node:util";
 import { loadWorkspaceConfig } from "../config/workspace.js";
 import { createWorkspaceRuntime } from "../services/workspace-runtime.js";
 import { FileService } from "../services/file-service.js";
-import { TransferService, TransferOutcome } from "../services/transfer-service.js";
+import {
+  TransferService,
+  type TransferOutcome,
+  MIN_BUDGET_MS,
+  MAX_BUDGET_MS,
+  MIN_CHUNK_SIZE,
+  MAX_CHUNK_SIZE,
+} from "../services/transfer-service.js";
 import { MaintenanceService } from "../services/maintenance.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
 import { TaskService, RemoteTask } from "../services/task-service.js";
@@ -36,6 +43,9 @@ const HELP = `Usage: ssh-mcp-job <run|wait|start|status|cancel|pending|ack|clean
           [--chunk-size <bytes>] [--budget <ms>]
       wait|status|resume|cancel|ack --transfer-id <id>
       wait|resume [--budget <ms>]  wait also takes [--wait-timeout <ms>]
+      start/wait/status/resume/cancel/ack go through the shared wait service (auto ensure);
+      background transfer drivers run inside the service and survive client/session exit.
+      pending reads local transfer registrations offline (no service, SSH or network).
   cleanup [--retention-days <days>]  Delete only acknowledged terminal logs (default 7 days)
   maintain                          Run one bounded expiry-reclamation round now (both ends);
                                     normally triggered automatically, at most hourly
@@ -68,6 +78,15 @@ interface TaskCliValues {
   "execution-timeout"?: string;
   "max-output-bytes"?: string;
   intent?: string;
+  "transfer-id"?: string;
+  direction?: string;
+  local?: string;
+  remote?: string;
+  create?: boolean;
+  overwrite?: boolean;
+  "expected-version"?: string;
+  "chunk-size"?: string;
+  budget?: string;
 }
 
 function numberOption(value: string | undefined): number | undefined {
@@ -121,6 +140,22 @@ function attachJobId(error: unknown, fallbackJobId?: string): void {
 async function connectTaskService(): Promise<WaitServiceClient> {
   await ensureWaitService();
   return connectWaitService({ clientType: "cli", requestTimeoutMs: 30000 });
+}
+
+function attachTransferId(error: unknown, fallbackTransferId?: string): void {
+  if (!error || typeof error !== "object") return;
+  const record = error as { transferId?: unknown; details?: Record<string, unknown> };
+  const detailTransferId = record.details && typeof record.details.transferId === "string" && record.details.transferId
+    ? record.details.transferId
+    : undefined;
+  const transferId = (typeof record.transferId === "string" && record.transferId ? record.transferId : undefined)
+    ?? detailTransferId ?? fallbackTransferId;
+  if (!transferId) return;
+  if (typeof record.transferId !== "string" || !record.transferId) record.transferId = transferId;
+  if (record.details && typeof record.details === "object"
+    && (typeof record.details.transferId !== "string" || !record.details.transferId)) {
+    record.details = { ...record.details, transferId };
+  }
 }
 
 function writeTaskOutput(result: WaitServiceWaitTaskResult): void {
@@ -231,33 +266,159 @@ async function runServiceTaskAction(
   }
 }
 
-/** Drive one transfer to a terminal outcome with bounded backoff on transport
- * breaks. Deliberately quiet: no per-block progress is printed -- the waiter
- * reports only on completion, failure or a pause (spec 6.3). */
-async function driveTransfer(transfers: TransferService, sessionId: string, transferId: string,
-  options: { budgetMs?: number; waitTimeoutMs?: number }):
-  Promise<{ outcome?: TransferOutcome; timedOut: boolean }> {
-  const deadline = options.waitTimeoutMs === undefined ? Infinity : Date.now() + options.waitTimeoutMs;
-  let retryDelay = 500;
-  for (;;) {
-    try {
-      const outcome = await transfers.resume(sessionId, transferId, options.budgetMs);
-      if (WAIT_END_STATES.has(outcome.state) && !(outcome.state === "paused" && outcome.resumeAttempted)) return { outcome, timedOut: false };
-      retryDelay = 500; // progress happened; keep driving without backoff
-    } catch (error) {
-      if ((error as { retriable?: boolean })?.retriable !== true) {
-        // A semantic refusal is the result of the wait; never a silent success.
-        if (error instanceof Error && !("transferId" in error)) Object.assign(error, { transferId });
-        throw error;
-      }
-      // Connection trouble: bounded backoff; the pause is observable, not fatal.
-      if (Date.now() >= deadline) return { timedOut: true };
-      await new Promise(resolve => setTimeout(resolve, Math.min(retryDelay, Math.max(0, deadline - Date.now()))));
-      retryDelay = Math.min(retryDelay * 2, 8000);
-      continue;
+/** `transfer pending` is an offline local query: no service, SSH or network. */
+async function runOfflineTransferPending(values: TaskCliValues): Promise<void> {
+  const config = await loadWorkspaceConfig(values.workspace!);
+  const offline = {
+    async call<T>(): Promise<T> {
+      throw new RemoteAgentError("REMOTE_UNAVAILABLE", "Offline transfer pending does not contact the remote");
+    },
+    async exchange<T>(): Promise<T> {
+      throw new RemoteAgentError("REMOTE_UNAVAILABLE", "Offline transfer pending does not contact the remote");
+    },
+    async exchangeBinary(): Promise<never> {
+      throw new RemoteAgentError("REMOTE_UNAVAILABLE", "Offline transfer pending does not contact the remote");
+    },
+    async localPath(): Promise<string> {
+      throw new RemoteAgentError("REMOTE_UNAVAILABLE", "Offline transfer pending does not contact the remote");
+    },
+  };
+  const transfers = new TransferService(offline, config, offline);
+  console.log(JSON.stringify({ transfers: await transfers.pending(values.session!) }));
+}
+
+function validateChunkSizeOption(value: number | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isInteger(value) || value < MIN_CHUNK_SIZE || value > MAX_CHUNK_SIZE) {
+    throw new RemoteAgentError("INVALID_REQUEST", `chunkSize must be between ${MIN_CHUNK_SIZE} and ${MAX_CHUNK_SIZE}`);
+  }
+  return value;
+}
+
+function validateBudgetOption(value: number | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isInteger(value) || value < MIN_BUDGET_MS || value > MAX_BUDGET_MS) {
+    throw new RemoteAgentError("INVALID_REQUEST", `budgetMs must be between ${MIN_BUDGET_MS} and ${MAX_BUDGET_MS}`);
+  }
+  return value;
+}
+
+function transferResultOutput(outcome: TransferOutcome): void {
+  if (WAIT_END_STATES.has(outcome.state) && !(outcome.state === "paused" && outcome.resumeAttempted)) {
+    console.log(JSON.stringify({ kind: "transfer-result", ...outcome,
+      acknowledgementRequired: outcome.state !== "unknown" && outcome.state !== "paused" }));
+    process.exitCode = outcome.state === "completed" ? 0 : 1;
+  } else {
+    console.log(JSON.stringify({ kind: "transfer-started", ...outcome,
+      hint: "Use the current client's command tool to follow the durable id: ssh-mcp-job transfer wait --transfer-id " + outcome.transferId }));
+  }
+}
+
+async function runServiceTransferAction(
+  action: "start" | "wait" | "status" | "resume" | "cancel" | "ack",
+  values: TaskCliValues,
+): Promise<void> {
+  const profilePath = resolve(values.workspace!);
+  const sessionId = values.session!;
+  let transferId: string | undefined = values["transfer-id"];
+  let direction: "upload" | "download" | undefined;
+  let localPath: string | undefined;
+  let remotePath: string | undefined;
+  let chunkSize: number | undefined;
+  let budgetMs: number | undefined;
+  let waitTimeoutMs: number | undefined;
+
+  // Validate every local option before ensuring or contacting the service.
+  if (action === "start") {
+    if (values.direction !== "upload" && values.direction !== "download") {
+      throw new RemoteAgentError("INVALID_OPTION", "--direction must be upload or download");
     }
-    if (Date.now() >= deadline) return { timedOut: true };
-    await new Promise(resolve => setTimeout(resolve, 50));
+    direction = values.direction;
+    if (!values.local || !values.remote) throw new RemoteAgentError("INVALID_OPTION", "start requires --local and --remote");
+    localPath = values.local;
+    remotePath = values.remote;
+    chunkSize = validateChunkSizeOption(numberOption(values["chunk-size"]));
+    budgetMs = validateBudgetOption(numberOption(values.budget));
+  }
+  if (action === "wait" || action === "resume") {
+    budgetMs = validateBudgetOption(numberOption(values.budget));
+  }
+  if (action === "wait") {
+    waitTimeoutMs = numberOption(values["wait-timeout"]);
+  }
+  if (action !== "start") {
+    if (!transferId) throw new RemoteAgentError("INVALID_OPTION", action + " requires --transfer-id");
+  }
+
+  let client: WaitServiceClient | undefined;
+  try {
+    client = await connectTaskService();
+    if (action === "start") {
+      const outcome = await client.transferStart({
+        profilePath,
+        sessionId,
+        direction: direction!,
+        localPath: localPath!,
+        path: remotePath!,
+        ...(values.create ? { create: true } : {}),
+        ...(values.overwrite ? { overwrite: true } : {}),
+        ...(values["expected-version"] !== undefined ? { expectedVersion: values["expected-version"] } : {}),
+        ...(chunkSize !== undefined ? { chunkSize } : {}),
+        ...(budgetMs !== undefined ? { budgetMs } : {}),
+      });
+      transferResultOutput(outcome);
+      return;
+    }
+    if (action === "status") {
+      console.log(JSON.stringify(await client.transferStatus({ profilePath, sessionId, transferId: transferId! })));
+      return;
+    }
+    if (action === "cancel") {
+      console.log(JSON.stringify(await client.transferCancel({ profilePath, sessionId, transferId: transferId! })));
+      return;
+    }
+    if (action === "ack") {
+      console.log(JSON.stringify(await client.transferAck({ profilePath, sessionId, transferId: transferId! })));
+      return;
+    }
+    if (action === "resume") {
+      const outcome = await client.transferResume({
+        profilePath,
+        sessionId,
+        transferId: transferId!,
+        ...(budgetMs !== undefined ? { budgetMs } : {}),
+      });
+      if (WAIT_END_STATES.has(outcome.state) && !(outcome.state === "paused" && outcome.resumeAttempted)) {
+        console.log(JSON.stringify({ kind: "transfer-result", ...outcome,
+          acknowledgementRequired: outcome.state !== "unknown" && outcome.state !== "paused" }));
+        process.exitCode = outcome.state === "completed" ? 0 : 1;
+      } else {
+        console.log(JSON.stringify({ kind: "transfer-progress", ...outcome }));
+      }
+      return;
+    }
+    const waited = await client.transferWait({
+      profilePath,
+      sessionId,
+      transferId: transferId!,
+      ...(budgetMs !== undefined ? { budgetMs } : {}),
+      ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
+    });
+    if (waited.timedOut) {
+      console.log(JSON.stringify({ kind: "transfer-wait-paused", transferId,
+        message: "Wait timeout reached; the transfer keeps its durable progress. Reattach with transfer wait --transfer-id " + transferId }));
+      return;
+    }
+    if (!waited.outcome) throw new RemoteAgentError("SERVICE_RESPONSE_INVALID", "The shared wait service returned no transfer outcome");
+    const outcome = waited.outcome;
+    console.log(JSON.stringify({ kind: outcome.state === "paused" ? "transfer-wait-paused" : "transfer-result", ...outcome,
+      acknowledgementRequired: outcome.state !== "unknown" && outcome.state !== "paused" }));
+    process.exitCode = outcome.state === "completed" ? 0 : 1;
+  } catch (error) {
+    attachTransferId(error, transferId);
+    throw error;
+  } finally {
+    client?.close();
   }
 }
 
@@ -362,73 +523,21 @@ async function main(): Promise<void> {
     await runServiceTaskAction(action as "run" | "wait" | "start" | "status" | "cancel" | "ack", values);
     return;
   }
+  if (transferMode) {
+    if (action === "pending") {
+      await runOfflineTransferPending(values);
+      return;
+    }
+    await runServiceTransferAction(action as "start" | "wait" | "status" | "resume" | "cancel" | "ack", values);
+    return;
+  }
   const runtime = await createWorkspaceRuntime(values.workspace);
   try {
     // Hourly online maintenance rides along with every local CLI action (issue #16);
     // a failure here never blocks the requested action.
     const maintenance = new MaintenanceService(runtime.config, runtime.remote);
-    if (action !== "maintain" && action !== "pending") {
+    if (action !== "maintain") {
       await maintenance.maybeMaintain().catch(() => undefined);
-    }
-    if (transferMode) {
-      const files = new FileService(runtime.remote, runtime.config);
-      const transfers = new TransferService(runtime.remote, runtime.config, files);
-      if (action === "pending") {
-        console.log(JSON.stringify({ transfers: await transfers.pending(values.session) }));
-        return;
-      }
-      if (action === "start") {
-        if (values.direction !== "upload" && values.direction !== "download") {
-          throw new RemoteAgentError("INVALID_OPTION", "--direction must be upload or download");
-        }
-        if (!values.local || !values.remote) throw new RemoteAgentError("INVALID_OPTION", "start requires --local and --remote");
-        const request = { localPath: values.local, path: values.remote,
-          create: values.create || undefined, overwrite: values.overwrite || undefined,
-          expectedVersion: values["expected-version"], chunkSize: numberOption(values["chunk-size"]),
-          budgetMs: numberOption(values.budget) };
-        const outcome = values.direction === "upload"
-          ? await transfers.upload(values.session, request)
-          : await transfers.download(values.session, request);
-        if (WAIT_END_STATES.has(outcome.state) && !(outcome.state === "paused" && outcome.resumeAttempted)) {
-          console.log(JSON.stringify({ kind: "transfer-result", ...outcome, acknowledgementRequired: outcome.state !== "unknown" && outcome.state !== "paused" }));
-          process.exitCode = outcome.state === "completed" ? 0 : 1;
-        } else {
-          console.log(JSON.stringify({ kind: "transfer-started", ...outcome,
-            hint: "Use the current client's command tool to follow the durable id: ssh-mcp-job transfer wait --transfer-id " + outcome.transferId }));
-        }
-        return;
-      }
-      const transferId = values["transfer-id"];
-      if (!transferId) throw new RemoteAgentError("INVALID_OPTION", action + " requires --transfer-id");
-      if (action === "status") { console.log(JSON.stringify(await transfers.status(values.session, transferId))); return; }
-      if (action === "cancel") { console.log(JSON.stringify(await transfers.cancel(values.session, transferId))); return; }
-      if (action === "ack") {
-        console.log(JSON.stringify(await transfers.acknowledge(values.session, transferId)));
-        return;
-      }
-      if (action === "resume") {
-        const outcome = await transfers.resume(values.session, transferId, numberOption(values.budget));
-        if (WAIT_END_STATES.has(outcome.state) && !(outcome.state === "paused" && outcome.resumeAttempted)) {
-          console.log(JSON.stringify({ kind: "transfer-result", ...outcome, acknowledgementRequired: outcome.state !== "unknown" && outcome.state !== "paused" }));
-          process.exitCode = outcome.state === "completed" ? 0 : 1;
-        } else {
-          console.log(JSON.stringify({ kind: "transfer-progress", ...outcome }));
-        }
-        return;
-      }
-      // wait: the ZCode background waiter (spec 6.3).
-      const waited = await driveTransfer(transfers, values.session, transferId,
-        { budgetMs: numberOption(values.budget), waitTimeoutMs: numberOption(values["wait-timeout"]) });
-      if (waited.timedOut) {
-        console.log(JSON.stringify({ kind: "transfer-wait-paused", transferId,
-          message: "Wait timeout reached; the transfer keeps its durable progress. Reattach with transfer wait --transfer-id " + transferId }));
-        return;
-      }
-      const outcome = waited.outcome!;
-      console.log(JSON.stringify({ kind: outcome.state === "paused" ? "transfer-wait-paused" : "transfer-result", ...outcome,
-        acknowledgementRequired: outcome.state !== "unknown" && outcome.state !== "paused" }));
-      process.exitCode = outcome.state === "completed" ? 0 : 1;
-      return;
     }
     if (action === "cleanup") { console.log(JSON.stringify(await runtime.remote.call("cleanup", { retentionDays: numberOption(values["retention-days"]) ?? 7 }))); return; }
     if (action === "maintain") { console.log(JSON.stringify(await maintenance.maybeMaintain())); return; }
@@ -438,6 +547,7 @@ async function main(): Promise<void> {
 
 main().catch(error => {
   attachJobId(error);
+  attachTransferId(error);
   console.error(JSON.stringify({ kind: "error", code: error.code ?? "UNEXPECTED_ERROR", jobId: error.jobId,
     transferId: error.transferId, ...(error.details ? { details: error.details } : {}), message: error.message }));
   process.exitCode = 1;

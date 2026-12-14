@@ -45,8 +45,18 @@ import {
   type WaitServiceStopParams,
   type WaitServiceTaskAckResult,
   type WaitServiceTaskRefParams,
+  type WaitServiceTransferMethod,
+  type WaitServiceTransferRefParams,
+  type WaitServiceTransferRegisterParams,
+  type WaitServiceTransferRegisterResult,
+  type WaitServiceTransferResumeParams,
+  type WaitServiceTransferStartParams,
+  type WaitServiceTransferWaitParams,
+  type WaitServiceTransferWaitResult,
   type WaitServiceWaitTaskParams,
   type WaitServiceWaitTaskResult,
+  type ParamsValidation,
+  WAIT_SERVICE_TRANSFER_METHODS,
   DEFAULT_TASK_INTENT,
   MAX_TASK_DISPLAY_BYTES,
 } from "./wait-service-protocol.js";
@@ -66,6 +76,13 @@ import {
 import { RemoteAgentError } from "./remote-agent-client.js";
 import { ToolError } from "../utils/tool-error.js";
 import type { RemoteTask, TaskRecord, TaskRequest } from "./task-service.js";
+import type { TransferOutcome, UploadRequest, DownloadRequest } from "./transfer-service.js";
+import { driveTransfer } from "./transfer-wait.js";
+import {
+  WaitServiceTransferManager,
+  type TransferOperationRuntime,
+  type TransferRuntimeFactory,
+} from "./wait-service-transfer-manager.js";
 import {
   WaitServiceRuntimeCache,
   defaultTaskOperationRuntimeFactory,
@@ -134,6 +151,9 @@ export interface WaitServiceOptions {
   createRuntime?: TaskObservationOptions["createRuntime"];
   /** #68 isolated task-operation runtime factory; defaults to createWorkspaceRuntime(profile, { isolated: true }). */
   taskRuntimeFactory?: TaskOperationRuntimeFactory;
+  /** #69 isolated transfer runtime factory. */
+  transferRuntimeFactory?: TransferRuntimeFactory;
+  transferScanIntervalMs?: number;
 }
 
 type ServiceState = "idle" | "starting" | "running" | "stopping" | "stopped";
@@ -184,10 +204,13 @@ interface ConnectionSession {
   closed: boolean;
 }
 
+type ValidWaitServiceParams = Extract<ParamsValidation, { ok: true }>;
+
 interface WaitTaskWaiter {
   session: ConnectionSession;
   controller: AbortController;
   completion: Promise<void>;
+  kind?: "task" | "transfer";
 }
 
 export class WaitService {
@@ -200,6 +223,7 @@ export class WaitService {
   private readonly clock: WaitServiceClock;
   private readonly runtimeCache: WaitServiceRuntimeCache;
   private readonly observer: TaskObservationEngine;
+  private readonly transferManager: WaitServiceTransferManager;
   private readonly waiters = new Set<WaitTaskWaiter>();
   private readonly workload: WaitServiceWorkload;
   private readonly authorizeScope?: WaitServiceScopeAuthorizer;
@@ -265,6 +289,13 @@ export class WaitService {
       stateDir: this.paths.stateDir,
       clock: this.clock,
       onWorkChanged: () => this.notifyWorkChanged(),
+    });
+    this.transferManager = new WaitServiceTransferManager({
+      stateDir: this.paths.stateDir,
+      ...(options.transferRuntimeFactory ? { runtimeFactory: options.transferRuntimeFactory } : {}),
+      ...(options.transferScanIntervalMs !== undefined ? { scanIntervalMs: options.transferScanIntervalMs } : {}),
+      onWorkChanged: () => this.notifyWorkChanged(),
+      ownerInfo: () => ({ serviceId: this.serviceId, processStartTime: this.processStartTime }),
     });
     this.workload = options.workload ?? {
       observedTasks: () => this.observer.observedTasks(),
@@ -346,6 +377,7 @@ export class WaitService {
       }
 
       await this.observer.start();
+      this.transferManager.start();
       try {
         const reconciled = await markCompletionEventAttemptsUnknown(
           undefined,
@@ -370,6 +402,7 @@ export class WaitService {
     } catch (error) {
       this.state = "stopped";
       await this.observer.stop({ force: true }).catch(() => undefined);
+      await this.transferManager.close().catch(() => undefined);
       await this.runtimeCache.closeAll().catch(() => undefined);
       this.ready.reject(error);
       this.ready.promise.catch(() => undefined);
@@ -479,7 +512,7 @@ export class WaitService {
   private hasActiveWork(): boolean {
     const counts = this.counts();
     return counts.observedTasks > 0 || counts.activeTasks > 0 || counts.pendingEvents > 0
-      || this.waiters.size > 0;
+      || this.waiters.size > 0 || this.transferManager.activeCount() > 0;
   }
 
   getStatus(): WaitServiceStatus {
@@ -501,6 +534,7 @@ export class WaitService {
       observedTasks: counts.observedTasks,
       activeTasks: counts.activeTasks,
       pendingEvents: counts.pendingEvents,
+      activeTransfers: this.transferManager.activeCount(),
       issueCount: this.observer.issueCount(),
       connectionUnavailable: this.observer.connectionUnavailableCount(),
       draining: this.draining || this.versionDrainRequested,
@@ -512,8 +546,9 @@ export class WaitService {
 
   async list(scope: WaitServiceScope = {}): Promise<WaitServiceListResult> {
     const result = await this.observer.list(scope);
+    const transfers = await this.transferManager.listActive(scope);
     this.notifyWorkChanged();
-    return result;
+    return transfers.length > 0 ? { ...result, transfers } : result;
   }
 
   notifyWorkChanged(): void {
@@ -614,6 +649,7 @@ export class WaitService {
       observedTasks: status.observedTasks,
       activeTasks: status.activeTasks,
       pendingEvents: status.pendingEvents,
+      activeTransfers: status.activeTransfers,
     };
   }
 
@@ -626,7 +662,7 @@ export class WaitService {
       this.clearHandshakeTimer(session);
       this.abortWaitersForSession(
         session,
-        new WaitServiceError("SERVICE_DISCONNECTED", "The client connection closed while waiting for the task"),
+        new WaitServiceError("SERVICE_DISCONNECTED", "The client connection closed while waiting for the task or transfer"),
       );
       void this.releaseDeliveryOwners(session);
     });
@@ -709,6 +745,7 @@ export class WaitService {
       this.draining = true;
       this.versionDrainRequested = true;
       this.incompatibleReason = error.reason ?? this.incompatibleReason;
+      this.transferManager.stopScanning();
       this.clearIdleTimer();
       this.idleSince = undefined;
       await this.writeAndEnd(session.socket, this.helloError({
@@ -784,6 +821,16 @@ export class WaitService {
     }
     if (envelope.request.method === "stop") {
       await this.handleStopRequest(session, envelope.request.id, params.stop ?? {});
+      return;
+    }
+    if (this.isTransferMethod(envelope.request.method)) {
+      const permissionError = this.transferPermissionError(session.hello, envelope.request.method, params);
+      if (permissionError) {
+        await this.writeErrorResponse(session.socket, envelope.request.id, permissionError);
+        return;
+      }
+      this.touchActivity();
+      this.startTransferRequest(session, envelope.request.id, envelope.request.method, params);
       return;
     }
     if (envelope.request.method === "waitTask") {
@@ -923,11 +970,22 @@ export class WaitService {
     if (error instanceof CompletionEventStoreError) {
       return { code: error.code, message: error.message };
     }
+    if (error instanceof Error && (error as { name?: string }).name === "TransferStateWriteError") {
+      const fault = error as Error & { code?: string; toJSON?: () => Record<string, unknown> };
+      const json = typeof fault.toJSON === "function" ? fault.toJSON() : {};
+      return {
+        code: fault.code ?? "TRANSFER_STATE_WRITE_FAILED",
+        message: fault.message,
+        details: { ...json, retriable: true, phase: "transfer-state" },
+      };
+    }
     if (error instanceof RemoteAgentError || error instanceof ToolError) {
       const details: Record<string, unknown> = {};
       if (error instanceof RemoteAgentError) {
-        const withJob = error as RemoteAgentError & { jobId?: unknown; cause?: unknown };
+        const withJob = error as RemoteAgentError & { jobId?: unknown; transferId?: unknown; retriable?: unknown; cause?: unknown };
         if (typeof withJob.jobId === "string" && withJob.jobId) details.jobId = withJob.jobId;
+        if (typeof withJob.transferId === "string" && withJob.transferId) details.transferId = withJob.transferId;
+        if (withJob.retriable === true) details.retriable = true;
         const causeCode = (withJob.cause as { code?: unknown } | undefined)?.code;
         if (typeof causeCode === "string" && causeCode) details.causeCode = causeCode;
         const causeMessage = (withJob.cause as { message?: unknown } | undefined)?.message;
@@ -939,9 +997,27 @@ export class WaitService {
         ...(Object.keys(details).length > 0 ? { details } : {}),
       };
     }
+    if (error instanceof Error) {
+      const fault = error as Error & { code?: unknown; transferId?: unknown; retriable?: unknown };
+      const details: Record<string, unknown> = {};
+      if (typeof fault.transferId === "string" && fault.transferId) details.transferId = fault.transferId;
+      if (fault.retriable === true) details.retriable = true;
+      if (typeof fault.code === "string" && fault.code) {
+        return {
+          code: fault.code,
+          message: fault.message,
+          ...(Object.keys(details).length > 0 ? { details } : {}),
+        };
+      }
+      return {
+        code: "SERVICE_INTERNAL_ERROR",
+        message: fault.message || "Unexpected service error",
+        ...(Object.keys(details).length > 0 ? { details } : {}),
+      };
+    }
     return {
       code: "SERVICE_INTERNAL_ERROR",
-      message: error instanceof Error ? error.message : "Unexpected service error",
+      message: "Unexpected service error",
     };
   }
 
@@ -1177,6 +1253,269 @@ export class WaitService {
       displayedBytes: displayed,
       maxDisplayBytes: MAX_TASK_DISPLAY_BYTES,
     };
+  }
+
+  private isTransferMethod(method: string): method is WaitServiceTransferMethod {
+    return (WAIT_SERVICE_TRANSFER_METHODS as readonly string[]).includes(method);
+  }
+
+  private transferPermissionError(
+    hello: WaitServiceHello | undefined,
+    method: WaitServiceTransferMethod,
+    params: ValidWaitServiceParams,
+  ): WaitServiceRequestError | null {
+    const clientType = hello?.clientType;
+    if (clientType !== "cli" && clientType !== "mcp") {
+      return { code: "SERVICE_FORBIDDEN", message: "Only CLI and MCP clients may use transfer operations" };
+    }
+    if (clientType === "mcp") {
+      if (method === "transferWait") {
+        return { code: "SERVICE_FORBIDDEN", message: "Only CLI clients may wait for transfer completion" };
+      }
+      if (method === "transferStart" && params.transferStart?.background === false) {
+        return { code: "SERVICE_FORBIDDEN", message: "MCP clients may only start background transfers" };
+      }
+    }
+    return null;
+  }
+
+  private async authorizeTransferScope(
+    session: ConnectionSession,
+    runtime: TransferOperationRuntime,
+    sessionId: string,
+    method: string,
+  ): Promise<void> {
+    const binding = runtime.config.bindingName ?? runtime.config.workspaceId;
+    await this.authorizeTaskScope(session, {
+      workspaceId: runtime.config.workspaceId,
+      binding,
+      sessionId,
+    }, method);
+  }
+
+  private transferRequest(
+    params: WaitServiceTransferStartParams,
+  ): UploadRequest & DownloadRequest {
+    return {
+      localPath: params.localPath,
+      path: params.path,
+      ...(params.create !== undefined ? { create: params.create } : {}),
+      ...(params.overwrite !== undefined ? { overwrite: params.overwrite } : {}),
+      ...(params.expectedVersion !== undefined ? { expectedVersion: params.expectedVersion } : {}),
+      ...(params.chunkSize !== undefined ? { chunkSize: params.chunkSize } : {}),
+      ...(params.budgetMs !== undefined ? { budgetMs: params.budgetMs } : {}),
+    };
+  }
+
+  private async transferStartOperation(
+    session: ConnectionSession,
+    params: WaitServiceTransferStartParams,
+    signal: AbortSignal,
+  ): Promise<TransferOutcome> {
+    if (this.versionDrainRequested || this.draining) {
+      throw this.versionBusyError(
+        "The shared wait service is draining for a version switch and is not accepting new transfer starts",
+      );
+    }
+    const runtime = await this.transferManager.runtimeFor(params.profilePath);
+    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferStart");
+    const background = params.background ?? session.hello?.clientType === "mcp";
+    const request = this.transferRequest(params);
+    let outcome: TransferOutcome;
+    if (background) {
+      outcome = await runtime.transfers.start(params.sessionId, params.direction, request);
+      await this.transferManager.registerRecord(runtime, params.sessionId, outcome.transferId);
+    } else {
+      try {
+        outcome = params.direction === "upload"
+          ? await runtime.transfers.upload(params.sessionId, request, undefined, { signal })
+          : await runtime.transfers.download(params.sessionId, request, undefined, { signal });
+      } catch (error) {
+        const transferId = (error as { transferId?: unknown } | undefined)?.transferId;
+        if (typeof transferId === "string" && transferId) {
+          await this.transferManager.registerRecord(runtime, params.sessionId, transferId);
+        }
+        throw error;
+      }
+      await this.transferManager.registerRecord(runtime, params.sessionId, outcome.transferId);
+    }
+    this.notifyWorkChanged();
+    return outcome;
+  }
+
+  private async transferWaitOperation(
+    session: ConnectionSession,
+    params: WaitServiceTransferWaitParams,
+    signal: AbortSignal,
+  ): Promise<WaitServiceTransferWaitResult> {
+    const runtime = await this.transferManager.runtimeFor(params.profilePath);
+    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferWait");
+    await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
+    const waited = await driveTransfer(runtime.transfers, params.sessionId, params.transferId, {
+      ...(params.budgetMs !== undefined ? { budgetMs: params.budgetMs } : {}),
+      ...(params.waitTimeoutMs !== undefined ? { waitTimeoutMs: params.waitTimeoutMs } : {}),
+      signal,
+    });
+    return {
+      timedOut: waited.timedOut,
+      ...(waited.outcome ? { outcome: waited.outcome } : {}),
+    };
+  }
+
+  private async transferStatusOperation(
+    session: ConnectionSession,
+    params: WaitServiceTransferRefParams,
+  ): Promise<Record<string, unknown> & TransferOutcome> {
+    const runtime = await this.transferManager.runtimeFor(params.profilePath);
+    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferStatus");
+    await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
+    return runtime.transfers.status(params.sessionId, params.transferId);
+  }
+
+  private async transferResumeOperation(
+    session: ConnectionSession,
+    params: WaitServiceTransferResumeParams,
+    signal: AbortSignal,
+  ): Promise<TransferOutcome> {
+    const runtime = await this.transferManager.runtimeFor(params.profilePath);
+    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferResume");
+    await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
+    const outcome = await runtime.transfers.resume(
+      params.sessionId,
+      params.transferId,
+      params.budgetMs,
+      false,
+      { signal },
+    );
+    this.notifyWorkChanged();
+    return outcome;
+  }
+
+  private async transferCancelOperation(
+    session: ConnectionSession,
+    params: WaitServiceTransferRefParams,
+  ): Promise<TransferOutcome> {
+    const runtime = await this.transferManager.runtimeFor(params.profilePath);
+    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferCancel");
+    await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
+    const outcome = await runtime.transfers.cancel(params.sessionId, params.transferId);
+    this.notifyWorkChanged();
+    return outcome;
+  }
+
+  private async transferAckOperation(
+    session: ConnectionSession,
+    params: WaitServiceTransferRefParams,
+  ): Promise<{ acknowledged: boolean; transferId: string; state: string }> {
+    const runtime = await this.transferManager.runtimeFor(params.profilePath);
+    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferAck");
+    const result = await runtime.transfers.acknowledge(params.sessionId, params.transferId);
+    await this.transferManager.clearRegistration(params.transferId);
+    this.notifyWorkChanged();
+    return result;
+  }
+
+  private async transferRegisterOperation(
+    session: ConnectionSession,
+    params: WaitServiceTransferRegisterParams,
+  ): Promise<WaitServiceTransferRegisterResult> {
+    if (this.versionDrainRequested || this.draining) {
+      throw this.versionBusyError(
+        "The shared wait service is draining for a version switch and is not accepting new transfer drivers",
+      );
+    }
+    let runtime: TransferOperationRuntime;
+    try {
+      runtime = await this.transferManager.runtimeFor(params.profilePath);
+    } catch (error) {
+      await this.transferManager.recordRuntimeFailure(params.transferId, error);
+      throw error;
+    }
+    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferRegister");
+    await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
+    const started = await this.transferManager.ensureDriver({
+      profilePath: runtime.config.profilePath,
+      sessionId: params.sessionId,
+      transferId: params.transferId,
+      ...(params.cancel !== undefined ? { cancel: params.cancel } : {}),
+    });
+    let state: string | undefined;
+    let driverRunning = false;
+    try {
+      const summary = await runtime.transfers.recordSummary(params.sessionId, params.transferId);
+      state = summary.state;
+      const plan = await runtime.transfers.driverPlan(params.sessionId, params.transferId);
+      driverRunning = plan.running;
+    } catch {
+      // Best-effort observation for the response; the transfer itself was handled above.
+    }
+    return {
+      registered: true,
+      transferId: params.transferId,
+      started,
+      driverRunning,
+      ...(state !== undefined ? { state } : {}),
+    };
+  }
+
+  private async runTransferOperation(
+    session: ConnectionSession,
+    method: WaitServiceTransferMethod,
+    params: ValidWaitServiceParams,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    if (method === "transferStart") return this.transferStartOperation(session, params.transferStart!, signal);
+    if (method === "transferWait") return this.transferWaitOperation(session, params.transferWait!, signal);
+    if (method === "transferStatus") return this.transferStatusOperation(session, params.transferRef!);
+    if (method === "transferResume") return this.transferResumeOperation(session, params.transferResume!, signal);
+    if (method === "transferCancel") return this.transferCancelOperation(session, params.transferRef!);
+    if (method === "transferAck") return this.transferAckOperation(session, params.transferRef!);
+    return this.transferRegisterOperation(session, params.transferRegister!);
+  }
+
+  private startTransferRequest(
+    session: ConnectionSession,
+    id: string | number,
+    method: WaitServiceTransferMethod,
+    params: ValidWaitServiceParams,
+  ): void {
+    const controller = new AbortController();
+    let resolveCompletion!: () => void;
+    const completion = new Promise<void>(resolve => { resolveCompletion = resolve; });
+    const waiter: WaitTaskWaiter = { session, controller, completion, kind: "transfer" };
+    this.waiters.add(waiter);
+    this.transferManager.beginRequest();
+    this.notifyWorkChanged();
+    void (async () => {
+      try {
+        const result = await this.runTransferOperation(session, method, params, controller.signal);
+        if (!session.closed && !session.socket.destroyed) {
+          await this.writeMessage(session.socket, { type: "response", id, ok: true, result });
+        }
+      } catch (error) {
+        if (session.closed || session.socket.destroyed) return;
+        const effective = controller.signal.aborted && controller.signal.reason instanceof WaitServiceError
+          ? controller.signal.reason
+          : error;
+        const responseError = this.serializeServiceError(effective);
+        const transferId = typeof (effective as { transferId?: unknown } | undefined)?.transferId === "string"
+          ? (effective as { transferId: string }).transferId
+          : undefined;
+        const details = {
+          ...(responseError.details ?? {}),
+          ...(transferId && !responseError.details?.transferId ? { transferId } : {}),
+        };
+        await this.writeErrorResponse(session.socket, id, {
+          ...responseError,
+          ...(Object.keys(details).length > 0 ? { details } : {}),
+        });
+      } finally {
+        this.waiters.delete(waiter);
+        resolveCompletion();
+        this.transferManager.endRequest();
+        this.notifyWorkChanged();
+      }
+    })();
   }
 
   private startWaitTaskRequest(
@@ -1418,10 +1757,15 @@ export class WaitService {
 
   private async runShutdown(options: { force: boolean; drain?: boolean; timeoutMs?: number }): Promise<void> {
     const force = options.force;
-    await this.abortAllWaiters(
-      new WaitServiceError("SERVICE_STOPPING", "The shared wait service is stopping"),
-      force ? 500 : 1500,
-    );
+    const stopReason = new WaitServiceError("SERVICE_STOPPING", "The shared wait service is stopping");
+    this.transferManager.stopScanning();
+    const stopDriversEarly = !options.drain || force
+      ? this.transferManager.abortDrivers(stopReason, force ? 500 : 1500)
+      : Promise.resolve();
+    await Promise.all([
+      this.abortAllWaiters(stopReason, force ? 500 : 1500),
+      stopDriversEarly,
+    ]);
     let releaseLock: (() => Promise<void>) | undefined;
     try {
       releaseLock = await acquireWaitServiceStartLock(this.paths, { timeoutMs: force ? 500 : 2000 }).catch(() => undefined);
@@ -1444,14 +1788,20 @@ export class WaitService {
 
     if (!force) {
       await this.waitForInFlight();
-      if (options.drain) await this.waitForWorkloadIdle(options.timeoutMs);
+      if (options.drain) {
+        await this.waitForWorkloadIdle(options.timeoutMs);
+        await this.transferManager.abortDrivers(stopReason, 1500);
+      }
       await this.observer.stop({ force: false, timeoutMs: 500 }).catch(() => undefined);
       await this.runtimeCache.closeAll().catch(() => undefined);
+      await this.transferManager.close().catch(() => undefined);
       for (const socket of this.sockets) socket.end();
       await this.awaitServerClosed(2000, true);
     } else {
+      await this.transferManager.abortDrivers(stopReason, 500);
       await this.observer.stop({ force: true }).catch(() => undefined);
       await this.runtimeCache.closeAll().catch(() => undefined);
+      await this.transferManager.close().catch(() => undefined);
       for (const socket of this.sockets) socket.destroy();
       await this.awaitServerClosed(500, false);
     }
