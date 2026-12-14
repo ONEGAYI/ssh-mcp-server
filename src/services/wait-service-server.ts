@@ -1,6 +1,7 @@
 import { chmod, stat } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { randomUUID } from "node:crypto";
+import { posix } from "node:path";
 import { SERVER_CONFIG } from "../config/server.js";
 import {
   acquireWaitServiceStartLock,
@@ -35,17 +36,42 @@ import {
   type WaitServiceDeliveryReportParams,
   type WaitServiceDeliveryReportResult,
   type WaitServiceListResult,
+  type WaitServiceRegisterTaskResult,
+  type WaitServiceRequestError,
   type WaitServiceScope,
+  type WaitServiceStartTaskParams,
+  type WaitServiceStartTaskResult,
   type WaitServiceStatus,
   type WaitServiceStopParams,
+  type WaitServiceTaskAckResult,
+  type WaitServiceTaskRefParams,
+  type WaitServiceWaitTaskParams,
+  type WaitServiceWaitTaskResult,
+  DEFAULT_TASK_INTENT,
+  MAX_TASK_DISPLAY_BYTES,
 } from "./wait-service-protocol.js";
-import { writeTaskObservationRegistration } from "./wait-service-inbox.js";
+import {
+  createTaskObservationRegistration,
+  readTaskObservations,
+  writeTaskObservationRegistration,
+  type TaskObservationRegistration,
+} from "./wait-service-inbox.js";
 import { TaskObservationEngine, type TaskObservationOptions } from "./wait-service-observation.js";
 import {
   DEFAULT_COMPLETION_EVENT_DELIVERY_WINDOW_MS,
   CompletionEventStoreError,
+  readCompletionEvents,
   summarizeCompletionEvent,
 } from "./wait-service-events.js";
+import { RemoteAgentError } from "./remote-agent-client.js";
+import { ToolError } from "../utils/tool-error.js";
+import type { RemoteTask, TaskRecord, TaskRequest } from "./task-service.js";
+import {
+  WaitServiceRuntimeCache,
+  defaultTaskOperationRuntimeFactory,
+  type TaskOperationRuntime,
+  type TaskOperationRuntimeFactory,
+} from "./wait-service-task-runtime.js";
 import {
   DEFAULT_DELIVERY_RETRY_BASE_MS,
   DEFAULT_DELIVERY_RETRY_MAX_MS,
@@ -106,6 +132,8 @@ export interface WaitServiceOptions {
   deliveryRetryBaseMs?: number;
   deliveryRetryMaxMs?: number;
   createRuntime?: TaskObservationOptions["createRuntime"];
+  /** #68 isolated task-operation runtime factory; defaults to createWorkspaceRuntime(profile, { isolated: true }). */
+  taskRuntimeFactory?: TaskOperationRuntimeFactory;
 }
 
 type ServiceState = "idle" | "starting" | "running" | "stopping" | "stopped";
@@ -156,6 +184,12 @@ interface ConnectionSession {
   closed: boolean;
 }
 
+interface WaitTaskWaiter {
+  session: ConnectionSession;
+  controller: AbortController;
+  completion: Promise<void>;
+}
+
 export class WaitService {
   readonly serviceId = randomUUID();
   readonly paths: WaitServicePaths;
@@ -164,7 +198,9 @@ export class WaitService {
   private readonly protocolVersion: number;
   private readonly buildVersion: string;
   private readonly clock: WaitServiceClock;
+  private readonly runtimeCache: WaitServiceRuntimeCache;
   private readonly observer: TaskObservationEngine;
+  private readonly waiters = new Set<WaitTaskWaiter>();
   private readonly workload: WaitServiceWorkload;
   private readonly authorizeScope?: WaitServiceScopeAuthorizer;
   private readonly deliveryPolicy: {
@@ -210,14 +246,22 @@ export class WaitService {
     this.buildVersion = options.buildVersion ?? SERVER_CONFIG.version;
     this.clock = options.clock ?? realClock;
     this.authorizeScope = options.authorizeScope;
+    const observationFactory = options.observation?.createRuntime;
+    const baseRuntimeFactory: TaskOperationRuntimeFactory = options.taskRuntimeFactory
+      ?? (observationFactory
+        ? profilePath => observationFactory(profilePath) as unknown as Promise<TaskOperationRuntime>
+        : options.createRuntime
+          ? profilePath => options.createRuntime!(profilePath) as unknown as Promise<TaskOperationRuntime>
+          : defaultTaskOperationRuntimeFactory());
+    this.runtimeCache = new WaitServiceRuntimeCache(baseRuntimeFactory);
     this.observer = new TaskObservationEngine({
       ...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}),
       ...(options.inboxScanIntervalMs !== undefined ? { inboxScanIntervalMs: options.inboxScanIntervalMs } : {}),
       ...(options.retryBaseMs !== undefined ? { retryBaseMs: options.retryBaseMs } : {}),
       ...(options.retryMaxMs !== undefined ? { retryMaxMs: options.retryMaxMs } : {}),
       ...(options.deliveryWindowMs !== undefined ? { deliveryWindowMs: options.deliveryWindowMs } : {}),
-      ...(options.createRuntime !== undefined ? { createRuntime: options.createRuntime } : {}),
       ...options.observation,
+      createRuntime: profilePath => this.runtimeCache.get(profilePath),
       stateDir: this.paths.stateDir,
       clock: this.clock,
       onWorkChanged: () => this.notifyWorkChanged(),
@@ -326,6 +370,7 @@ export class WaitService {
     } catch (error) {
       this.state = "stopped";
       await this.observer.stop({ force: true }).catch(() => undefined);
+      await this.runtimeCache.closeAll().catch(() => undefined);
       this.ready.reject(error);
       this.ready.promise.catch(() => undefined);
       this.closed.resolve();
@@ -433,7 +478,8 @@ export class WaitService {
 
   private hasActiveWork(): boolean {
     const counts = this.counts();
-    return counts.observedTasks > 0 || counts.activeTasks > 0 || counts.pendingEvents > 0;
+    return counts.observedTasks > 0 || counts.activeTasks > 0 || counts.pendingEvents > 0
+      || this.waiters.size > 0;
   }
 
   getStatus(): WaitServiceStatus {
@@ -578,6 +624,10 @@ export class WaitService {
       session.closed = true;
       this.sockets.delete(socket);
       this.clearHandshakeTimer(session);
+      this.abortWaitersForSession(
+        session,
+        new WaitServiceError("SERVICE_DISCONNECTED", "The client connection closed while waiting for the task"),
+      );
       void this.releaseDeliveryOwners(session);
     });
     socket.on("error", () => {
@@ -736,6 +786,18 @@ export class WaitService {
       await this.handleStopRequest(session, envelope.request.id, params.stop ?? {});
       return;
     }
+    if (envelope.request.method === "waitTask") {
+      if (session.hello?.clientType !== "cli") {
+        await this.writeErrorResponse(session.socket, envelope.request.id, {
+          code: "SERVICE_FORBIDDEN",
+          message: "Only CLI clients may use task operations",
+        });
+        return;
+      }
+      this.touchActivity();
+      this.startWaitTaskRequest(session, envelope.request.id, params.waitTask!);
+      return;
+    }
     this.touchActivity();
     this.inFlight++;
     try {
@@ -744,19 +806,8 @@ export class WaitService {
         result = this.getStatus();
       } else if (envelope.request.method === "registerTask") {
         if (this.versionDrainRequested || this.draining) {
-          const counts = this.counts();
-          throw new WaitServiceError(
-            "SERVICE_VERSION_BUSY",
+          throw this.versionBusyError(
             "The shared wait service is draining for a version switch and is not accepting new task registrations",
-            {
-              ...(this.incompatibleReason ? { reason: this.incompatibleReason } : {}),
-              serviceProtocolVersion: this.protocolVersion,
-              serviceBuildVersion: this.buildVersion,
-              observedTasks: counts.observedTasks,
-              activeTasks: counts.activeTasks,
-              pendingEvents: counts.pendingEvents,
-              draining: true,
-            },
           );
         }
         const clientType = session.hello?.clientType;
@@ -789,6 +840,19 @@ export class WaitService {
         }
         result = await this.observer.registerObservation(registration);
         this.notifyWorkChanged();
+      } else if (envelope.request.method === "startTask") {
+        this.assertCliClient(session);
+        if (this.versionDrainRequested || this.draining) {
+          throw this.versionBusyError(
+            "The shared wait service is draining for a version switch and is not accepting new task starts",
+          );
+        }
+        result = await this.startTaskOperation(session, params.startTask!);
+      } else if (envelope.request.method === "taskStatus"
+        || envelope.request.method === "taskCancel"
+        || envelope.request.method === "taskAck") {
+        this.assertCliClient(session);
+        result = await this.taskOperation(session, envelope.request.method, params.taskRef!);
       } else if (envelope.request.method === "listDeliverableEvents"
         || envelope.request.method === "beginDelivery"
         || envelope.request.method === "reportDelivery") {
@@ -822,21 +886,361 @@ export class WaitService {
         result,
       });
     } catch (error) {
-      const details = error instanceof WaitServiceError ? error.details : undefined;
-      const code = error instanceof WaitServiceError
-        ? error.code
-        : error instanceof CompletionEventStoreError
-          ? error.code
-          : "SERVICE_INTERNAL_ERROR";
-      await this.writeErrorResponse(session.socket, envelope.request.id, {
-        code,
-        message: error instanceof Error ? error.message : "Unexpected service error",
-        ...(details && Object.keys(details).length > 0 ? { details } : {}),
-      });
+      await this.writeErrorResponse(session.socket, envelope.request.id, this.serializeServiceError(error));
     } finally {
       this.inFlight--;
       this.notifyInFlight();
     }
+  }
+
+  private versionBusyError(message: string): WaitServiceError {
+    const counts = this.counts();
+    return new WaitServiceError("SERVICE_VERSION_BUSY", message, {
+      ...(this.incompatibleReason ? { reason: this.incompatibleReason } : {}),
+      serviceProtocolVersion: this.protocolVersion,
+      serviceBuildVersion: this.buildVersion,
+      observedTasks: counts.observedTasks,
+      activeTasks: counts.activeTasks,
+      pendingEvents: counts.pendingEvents,
+      draining: true,
+    });
+  }
+
+  private assertCliClient(session: ConnectionSession): void {
+    if (session.hello?.clientType !== "cli") {
+      throw new WaitServiceError("SERVICE_FORBIDDEN", "Only CLI clients may use task operations");
+    }
+  }
+
+  private serializeServiceError(error: unknown): WaitServiceRequestError {
+    if (error instanceof WaitServiceError) {
+      return {
+        code: error.code,
+        message: error.message,
+        ...(error.details && Object.keys(error.details).length > 0 ? { details: error.details } : {}),
+      };
+    }
+    if (error instanceof CompletionEventStoreError) {
+      return { code: error.code, message: error.message };
+    }
+    if (error instanceof RemoteAgentError || error instanceof ToolError) {
+      const details: Record<string, unknown> = {};
+      if (error instanceof RemoteAgentError) {
+        const withJob = error as RemoteAgentError & { jobId?: unknown; cause?: unknown };
+        if (typeof withJob.jobId === "string" && withJob.jobId) details.jobId = withJob.jobId;
+        const causeCode = (withJob.cause as { code?: unknown } | undefined)?.code;
+        if (typeof causeCode === "string" && causeCode) details.causeCode = causeCode;
+        const causeMessage = (withJob.cause as { message?: unknown } | undefined)?.message;
+        if (typeof causeMessage === "string" && causeMessage) details.causeMessage = causeMessage.slice(0, 500);
+      }
+      return {
+        code: error.code,
+        message: error.message,
+        ...(Object.keys(details).length > 0 ? { details } : {}),
+      };
+    }
+    return {
+      code: "SERVICE_INTERNAL_ERROR",
+      message: error instanceof Error ? error.message : "Unexpected service error",
+    };
+  }
+
+  private async authorizeTaskScope(
+    session: ConnectionSession,
+    scope: WaitServiceScope,
+    method: string,
+  ): Promise<void> {
+    if (!this.authorizeScope) return;
+    try {
+      await this.authorizeScope(session.hello!, scope, method);
+    } catch (error) {
+      throw new WaitServiceError(
+        error instanceof WaitServiceError ? error.code : "SERVICE_FORBIDDEN",
+        error instanceof Error ? error.message : "Request scope is not authorized",
+      );
+    }
+  }
+
+  private async runtimeForTask(profilePath: string): Promise<TaskOperationRuntime> {
+    try {
+      return await this.runtimeCache.get(profilePath);
+    } catch (error) {
+      if (error instanceof WaitServiceError) throw error;
+      if (error instanceof RemoteAgentError && error.code === "INVALID_CONFIG") throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw new WaitServiceError("INVALID_CONFIG", `Could not load binding profile: ${message}`);
+    }
+  }
+
+  private async loadTaskRecord(
+    runtime: TaskOperationRuntime,
+    sessionId: string,
+    jobId: string,
+  ): Promise<TaskRecord> {
+    const record = await runtime.tasks.record(jobId);
+    if (record.sessionId !== sessionId) {
+      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another session");
+    }
+    return record;
+  }
+
+  private async writeAndObserveRegistration(
+    runtime: TaskOperationRuntime,
+    profilePath: string,
+    record: TaskRecord,
+    sessionId: string,
+    intent: string,
+  ): Promise<WaitServiceRegisterTaskResult> {
+    const registration = createTaskObservationRegistration({
+      profilePath,
+      workspaceId: runtime.config.workspaceId,
+      ...(runtime.config.bindingName !== undefined ? { bindingName: runtime.config.bindingName } : {}),
+      sessionId,
+      jobId: record.jobId,
+      intent,
+      createdAt: record.createdAt,
+    });
+    try {
+      await writeTaskObservationRegistration(registration, { stateDir: this.paths.stateDir });
+    } catch (error) {
+      throw new WaitServiceError(
+        "SERVICE_INBOX_WRITE_FAILED",
+        `Could not write task observation registration: ${error instanceof Error ? error.message : String(error)}`,
+        { jobId: record.jobId },
+      );
+    }
+    try {
+      return await this.observer.registerObservation(registration);
+    } catch (error) {
+      if (error instanceof WaitServiceError) {
+        throw new WaitServiceError(error.code, error.message, { ...(error.details ?? {}), jobId: record.jobId });
+      }
+      throw new WaitServiceError(
+        "SERVICE_OBSERVATION_FAILED",
+        `Could not register task observation: ${error instanceof Error ? error.message : String(error)}`,
+        { jobId: record.jobId },
+      );
+    }
+  }
+
+  /**
+   * Ensure a task selected by CLI wait is observed. Existing registrations are
+   * reused unchanged so an MCP-started task keeps its original intent; existing
+   * completion events mean observation already completed.
+   */
+  private async ensureTaskObservation(
+    runtime: TaskOperationRuntime,
+    profilePath: string,
+    record: TaskRecord,
+    sessionId: string,
+    intent: string,
+  ): Promise<WaitServiceRegisterTaskResult | undefined> {
+    const workspaceId = runtime.config.workspaceId;
+    const inbox = await readTaskObservations({ stateDir: this.paths.stateDir });
+    const existing = inbox.registrations.find(registration => (
+      registration.workspaceId === workspaceId && registration.jobId === record.jobId
+    ));
+    if (existing) {
+      if (existing.sessionId !== sessionId) {
+        throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task observation belongs to another session");
+      }
+      try {
+        return await this.observer.registerObservation(existing);
+      } catch (error) {
+        if (error instanceof WaitServiceError) {
+          throw new WaitServiceError(error.code, error.message, { ...(error.details ?? {}), jobId: record.jobId });
+        }
+        throw new WaitServiceError(
+          "SERVICE_OBSERVATION_FAILED",
+          `Could not register task observation: ${error instanceof Error ? error.message : String(error)}`,
+          { jobId: record.jobId },
+        );
+      }
+    }
+    const ledger = await readCompletionEvents({ stateDir: this.paths.stateDir });
+    const existingEvent = ledger.events.find(event => (
+      event.workspaceId === workspaceId && event.jobId === record.jobId && event.sessionId === sessionId
+    ));
+    if (existingEvent) return undefined;
+    return this.writeAndObserveRegistration(runtime, profilePath, record, sessionId, intent);
+  }
+
+  private async startTaskOperation(
+    session: ConnectionSession,
+    params: WaitServiceStartTaskParams,
+  ): Promise<WaitServiceStartTaskResult> {
+    const runtime = await this.runtimeForTask(params.profilePath);
+    const profilePath = runtime.config.profilePath;
+    const binding = runtime.config.bindingName ?? runtime.config.workspaceId;
+    await this.authorizeTaskScope(session, {
+      workspaceId: runtime.config.workspaceId,
+      binding,
+      sessionId: params.sessionId,
+    }, "startTask");
+    const request: TaskRequest = {
+      sessionId: params.sessionId,
+      command: params.command,
+      cwd: params.cwd !== undefined
+        ? posix.resolve(runtime.config.remoteRoot, params.cwd)
+        : runtime.config.remoteRoot,
+      env: params.env ?? {},
+      ...(params.executionTimeoutMs !== undefined ? { executionTimeoutMs: params.executionTimeoutMs } : {}),
+      ...(params.maxOutputBytes !== undefined ? { maxOutputBytes: params.maxOutputBytes } : {}),
+    };
+    const record = typeof runtime.start === "function"
+      ? await runtime.start(request)
+      : await runtime.tasks.start(request);
+    const intent = params.intent ?? DEFAULT_TASK_INTENT;
+    const observation = await this.writeAndObserveRegistration(runtime, profilePath, record, params.sessionId, intent);
+    this.notifyWorkChanged();
+    return {
+      jobId: record.jobId,
+      workspaceId: runtime.config.workspaceId,
+      binding,
+      sessionId: params.sessionId,
+      createdAt: record.createdAt,
+      intent,
+      observation,
+    };
+  }
+
+  private async taskOperation(
+    session: ConnectionSession,
+    method: "taskStatus" | "taskCancel" | "taskAck",
+    ref: WaitServiceTaskRefParams,
+  ): Promise<RemoteTask | WaitServiceTaskAckResult> {
+    const runtime = await this.runtimeForTask(ref.profilePath);
+    const record = await this.loadTaskRecord(runtime, ref.sessionId, ref.jobId);
+    await this.authorizeTaskScope(session, {
+      workspaceId: runtime.config.workspaceId,
+      binding: runtime.config.bindingName ?? runtime.config.workspaceId,
+      sessionId: record.sessionId,
+    }, method);
+    if (method === "taskStatus") return runtime.tasks.status(ref.jobId);
+    if (method === "taskCancel") return runtime.tasks.cancel(ref.jobId);
+    await runtime.tasks.acknowledge(ref.jobId, ref.sessionId);
+    try {
+      await this.observer.reconcileTaskAcknowledgement(runtime.config.workspaceId, ref.jobId, ref.sessionId);
+    } catch (error) {
+      this.lastError = error instanceof Error ? error.message : String(error);
+    }
+    return { acknowledged: true, jobId: ref.jobId };
+  }
+
+  private async waitTaskOperation(
+    session: ConnectionSession,
+    params: WaitServiceWaitTaskParams,
+    signal: AbortSignal,
+  ): Promise<WaitServiceWaitTaskResult> {
+    const abortIfNeeded = () => {
+      if (signal.aborted) throw signal.reason instanceof Error
+        ? signal.reason
+        : new WaitServiceError("SERVICE_STOPPING", "Task wait was aborted");
+    };
+    abortIfNeeded();
+    const runtime = await this.runtimeForTask(params.profilePath);
+    abortIfNeeded();
+    const profilePath = runtime.config.profilePath;
+    const record = await this.loadTaskRecord(runtime, params.sessionId, params.jobId);
+    abortIfNeeded();
+    await this.authorizeTaskScope(session, {
+      workspaceId: runtime.config.workspaceId,
+      binding: runtime.config.bindingName ?? runtime.config.workspaceId,
+      sessionId: record.sessionId,
+    }, "waitTask");
+    const intent = params.intent ?? DEFAULT_TASK_INTENT;
+    await this.ensureTaskObservation(runtime, profilePath, record, params.sessionId, intent);
+    abortIfNeeded();
+    const stdoutParts: Buffer[] = [];
+    const stderrParts: Buffer[] = [];
+    let displayed = 0;
+    const result = await runtime.tasks.wait(params.jobId, {
+      ...(params.waitTimeoutMs !== undefined ? { waitTimeoutMs: params.waitTimeoutMs } : {}),
+      displayBytes: MAX_TASK_DISPLAY_BYTES,
+      signal,
+      onOutput(stream, data) {
+        const allowed = data.subarray(0, Math.max(0, MAX_TASK_DISPLAY_BYTES - displayed));
+        displayed += allowed.length;
+        if (allowed.length === 0) return;
+        (stream === "stdout" ? stdoutParts : stderrParts).push(Buffer.from(allowed));
+      },
+    });
+    const omitted = Math.max(0, result.stdoutOffset + result.stderrOffset - displayed);
+    return {
+      task: result.task,
+      timedOut: result.timedOut,
+      stdoutOffset: result.stdoutOffset,
+      stderrOffset: result.stderrOffset,
+      stdout: Buffer.concat(stdoutParts).toString("base64"),
+      stderr: Buffer.concat(stderrParts).toString("base64"),
+      omitted,
+      displayedBytes: displayed,
+      maxDisplayBytes: MAX_TASK_DISPLAY_BYTES,
+    };
+  }
+
+  private startWaitTaskRequest(
+    session: ConnectionSession,
+    id: string | number,
+    params: WaitServiceWaitTaskParams,
+  ): void {
+    const controller = new AbortController();
+    let resolveCompletion!: () => void;
+    const completion = new Promise<void>(resolve => { resolveCompletion = resolve; });
+    const waiter: WaitTaskWaiter = { session, controller, completion };
+    this.waiters.add(waiter);
+    this.notifyWorkChanged();
+    void (async () => {
+      try {
+        const result = await this.waitTaskOperation(session, params, controller.signal);
+        if (!session.closed && !session.socket.destroyed) {
+          await this.writeMessage(session.socket, { type: "response", id, ok: true, result });
+        }
+      } catch (error) {
+        if (session.closed || session.socket.destroyed) return;
+        const effective = controller.signal.aborted && controller.signal.reason instanceof WaitServiceError
+          ? controller.signal.reason
+          : error;
+        const responseError = this.serializeServiceError(effective);
+        const jobId = typeof (effective as { jobId?: unknown } | undefined)?.jobId === "string"
+          ? (effective as { jobId: string }).jobId
+          : undefined;
+        const details = { ...(responseError.details ?? {}), ...(jobId && !responseError.details?.jobId ? { jobId } : {}) };
+        await this.writeErrorResponse(session.socket, id, {
+          ...responseError,
+          ...(Object.keys(details).length > 0 ? { details } : {}),
+        });
+      } finally {
+        this.waiters.delete(waiter);
+        resolveCompletion();
+        this.notifyWorkChanged();
+      }
+    })();
+  }
+
+  private abortWaitersForSession(session: ConnectionSession, reason: WaitServiceError): void {
+    for (const waiter of this.waiters) {
+      if (waiter.session === session && !waiter.controller.signal.aborted) {
+        waiter.controller.abort(reason);
+      }
+    }
+  }
+
+  private async abortAllWaiters(reason: WaitServiceError, timeoutMs = 1000): Promise<void> {
+    const waiters = [...this.waiters];
+    if (waiters.length === 0) return;
+    for (const waiter of waiters) {
+      if (!waiter.controller.signal.aborted) waiter.controller.abort(reason);
+    }
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.allSettled(waiters.map(waiter => waiter.completion)),
+      new Promise<void>(resolve => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
   }
 
   private deliveryOptions(now: number = this.clock.now()): DeliveryPolicyOptions {
@@ -1014,6 +1418,10 @@ export class WaitService {
 
   private async runShutdown(options: { force: boolean; drain?: boolean; timeoutMs?: number }): Promise<void> {
     const force = options.force;
+    await this.abortAllWaiters(
+      new WaitServiceError("SERVICE_STOPPING", "The shared wait service is stopping"),
+      force ? 500 : 1500,
+    );
     let releaseLock: (() => Promise<void>) | undefined;
     try {
       releaseLock = await acquireWaitServiceStartLock(this.paths, { timeoutMs: force ? 500 : 2000 }).catch(() => undefined);
@@ -1038,10 +1446,12 @@ export class WaitService {
       await this.waitForInFlight();
       if (options.drain) await this.waitForWorkloadIdle(options.timeoutMs);
       await this.observer.stop({ force: false, timeoutMs: 500 }).catch(() => undefined);
+      await this.runtimeCache.closeAll().catch(() => undefined);
       for (const socket of this.sockets) socket.end();
       await this.awaitServerClosed(2000, true);
     } else {
       await this.observer.stop({ force: true }).catch(() => undefined);
+      await this.runtimeCache.closeAll().catch(() => undefined);
       for (const socket of this.sockets) socket.destroy();
       await this.awaitServerClosed(500, false);
     }

@@ -1,4 +1,5 @@
 import type { Socket } from "node:net";
+import { isAbsolute } from "node:path";
 import {
   WAIT_SERVICE_CLIENT_TYPES,
   WaitServiceClientType,
@@ -19,12 +20,19 @@ export const WAIT_SERVICE_MAX_LINE_BYTES = 1024 * 1024;
 export const WAIT_SERVICE_METHODS = [
   "status", "list", "stop", "registerTask",
   "listDeliverableEvents", "beginDelivery", "reportDelivery",
+  "startTask", "waitTask", "taskStatus", "taskCancel", "taskAck",
 ] as const;
 export const WAIT_SERVICE_DELIVERY_METHODS = [
   "listDeliverableEvents", "beginDelivery", "reportDelivery",
 ] as const;
+export const WAIT_SERVICE_TASK_METHODS = [
+  "startTask", "waitTask", "taskStatus", "taskCancel", "taskAck",
+] as const;
 export const MAX_DELIVERY_EVENT_IDS = 50;
+export const DEFAULT_TASK_INTENT = "CLI task";
+export const MAX_TASK_DISPLAY_BYTES = 65536;
 export type WaitServiceMethod = (typeof WAIT_SERVICE_METHODS)[number];
+export type WaitServiceTaskMethod = (typeof WAIT_SERVICE_TASK_METHODS)[number];
 
 export interface WaitServiceHello {
   type: "hello";
@@ -160,6 +168,68 @@ export interface WaitServiceDeliveryReportResult {
   updated: number;
 }
 
+export interface WaitServiceStartTaskParams {
+  profilePath: string;
+  sessionId: string;
+  command: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  executionTimeoutMs?: number;
+  maxOutputBytes?: number;
+  intent?: string;
+}
+
+export interface WaitServiceWaitTaskParams {
+  profilePath: string;
+  sessionId: string;
+  jobId: string;
+  waitTimeoutMs?: number;
+  intent?: string;
+}
+
+export interface WaitServiceTaskRefParams {
+  profilePath: string;
+  sessionId: string;
+  jobId: string;
+}
+
+export interface WaitServiceStartTaskResult {
+  jobId: string;
+  workspaceId: string;
+  binding: string;
+  sessionId: string;
+  createdAt: string;
+  intent: string;
+  observation: WaitServiceRegisterTaskResult;
+}
+
+export interface WaitServiceWaitTaskResult {
+  task: {
+    jobId: string;
+    state: string;
+    exitCode?: number;
+    completedAt?: number;
+    reason?: string;
+    cancelRequested?: boolean;
+    eventId?: string;
+  };
+  timedOut: boolean;
+  stdoutOffset: number;
+  stderrOffset: number;
+  /** Base64 of the displayed stdout bytes (shared display cap across both streams). */
+  stdout: string;
+  /** Base64 of the displayed stderr bytes (shared display cap across both streams). */
+  stderr: string;
+  omitted: number;
+  displayedBytes: number;
+  maxDisplayBytes: number;
+}
+
+export interface WaitServiceTaskAckResult {
+  acknowledged: true;
+  jobId: string;
+}
+
 export interface WaitServiceRequest {
   type: "request";
   id: string | number;
@@ -193,6 +263,9 @@ export type ParamsValidation =
     registration?: TaskObservationRegistration;
     deliveryClaim?: WaitServiceDeliveryClaimParams;
     deliveryReport?: WaitServiceDeliveryReportParams;
+    startTask?: WaitServiceStartTaskParams;
+    waitTask?: WaitServiceWaitTaskParams;
+    taskRef?: WaitServiceTaskRefParams;
   }
   | { ok: false; error: WaitServiceRequestError };
 
@@ -327,6 +400,78 @@ function invalidParams(message: string): ParamsValidation {
   return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message } };
 }
 
+const TASK_JOB_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
+const MAX_PROFILE_PATH_LENGTH = 32768;
+const MAX_COMMAND_LENGTH = 262144;
+const MAX_INTENT_LENGTH = 500;
+const MAX_ENV_ENTRIES = 256;
+const MAX_ENV_KEY_LENGTH = 1024;
+const MAX_ENV_VALUE_LENGTH = 32768;
+
+function parseTaskProfilePath(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_PROFILE_PATH_LENGTH) return undefined;
+  if (value.includes("\0") || !isAbsolute(value)) return undefined;
+  return value;
+}
+
+function parseTaskIdentity(value: unknown): string | undefined {
+  if (typeof value !== "string" || !IDENTITY_FIELD_PATTERN.test(value)) return undefined;
+  return value;
+}
+
+function parseTaskJobId(value: unknown): string | undefined {
+  if (typeof value !== "string" || !TASK_JOB_ID_PATTERN.test(value)) return undefined;
+  return value;
+}
+
+function parseOptionalNonnegativeInteger(value: unknown, name: string): number | string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    return `Invalid ${name}`;
+  }
+  return value;
+}
+
+function parseOptionalIntent(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_INTENT_LENGTH
+    || value.includes("\0") || value.trim().length === 0) return null;
+  return value;
+}
+
+function parseTaskEnv(value: unknown): Record<string, string> | undefined | null {
+  if (value === undefined) return undefined;
+  if (!isPlainObject(value)) return null;
+  const entries = Object.entries(value);
+  if (entries.length > MAX_ENV_ENTRIES) return null;
+  const pairs: Array<[string, string]> = [];
+  for (const [key, item] of entries) {
+    if (key.length === 0 || key.length > MAX_ENV_KEY_LENGTH || key.includes("\0") || key.includes("=")) return null;
+    if (typeof item !== "string" || item.length > MAX_ENV_VALUE_LENGTH || item.includes("\0")) return null;
+    pairs.push([key, item]);
+  }
+  return Object.fromEntries(pairs);
+}
+
+function validateTaskRef(
+  method: string,
+  params: Record<string, unknown>,
+  allowed: readonly string[],
+): { ok: true; profilePath: string; sessionId: string; jobId: string } | { ok: false; error: WaitServiceRequestError } {
+  for (const key of Object.keys(params)) {
+    if (!allowed.includes(key)) {
+      return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message: `Unknown ${method} parameter: ${key}` } };
+    }
+  }
+  const profilePath = parseTaskProfilePath(params.profilePath);
+  if (!profilePath) return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message: `Invalid ${method} profilePath` } };
+  const sessionId = parseTaskIdentity(params.sessionId);
+  if (!sessionId) return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message: `Invalid ${method} sessionId` } };
+  const jobId = parseTaskJobId(params.jobId);
+  if (!jobId) return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message: `Invalid ${method} jobId` } };
+  return { ok: true, profilePath, sessionId, jobId };
+}
+
 export function validateWaitServiceParams(method: WaitServiceMethod, params: Record<string, unknown>): ParamsValidation {
   if (method === "status") {
     const keys = Object.keys(params);
@@ -424,6 +569,84 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
         ...(inputId !== undefined ? { inputId } : {}),
         ...(commandId !== undefined ? { commandId } : {}),
         ...(reason !== undefined ? { reason } : {}),
+      },
+    };
+  }
+  if (method === "startTask") {
+    const allowed = [
+      "profilePath", "sessionId", "command", "cwd", "env",
+      "executionTimeoutMs", "maxOutputBytes", "intent",
+    ];
+    for (const key of Object.keys(params)) {
+      if (!allowed.includes(key)) return invalidParams(`Unknown startTask parameter: ${key}`);
+    }
+    const profilePath = parseTaskProfilePath(params.profilePath);
+    if (!profilePath) return invalidParams("Invalid startTask profilePath");
+    const sessionId = parseTaskIdentity(params.sessionId);
+    if (!sessionId) return invalidParams("Invalid startTask sessionId");
+    if (typeof params.command !== "string" || params.command.length === 0
+      || params.command.length > MAX_COMMAND_LENGTH || params.command.includes("\0")) {
+      return invalidParams("Invalid startTask command");
+    }
+    let cwd: string | undefined;
+    if (params.cwd !== undefined) {
+      if (typeof params.cwd !== "string" || params.cwd.length === 0
+        || params.cwd.length > MAX_PROFILE_PATH_LENGTH || params.cwd.includes("\0")) {
+        return invalidParams("Invalid startTask cwd");
+      }
+      cwd = params.cwd;
+    }
+    const env = parseTaskEnv(params.env);
+    if (env === null) return invalidParams("Invalid startTask env");
+    const executionTimeoutMs = parseOptionalNonnegativeInteger(params.executionTimeoutMs, "startTask executionTimeoutMs");
+    if (typeof executionTimeoutMs === "string") return invalidParams(executionTimeoutMs);
+    const maxOutputBytes = parseOptionalNonnegativeInteger(params.maxOutputBytes, "startTask maxOutputBytes");
+    if (typeof maxOutputBytes === "string") return invalidParams(maxOutputBytes);
+    const intent = parseOptionalIntent(params.intent);
+    if (intent === null) return invalidParams("Invalid startTask intent");
+    return {
+      ok: true,
+      startTask: {
+        profilePath,
+        sessionId,
+        command: params.command,
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(env !== undefined ? { env } : {}),
+        ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
+        ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
+        ...(intent !== undefined ? { intent } : {}),
+      },
+    };
+  }
+  if (method === "waitTask") {
+    const parsed = validateTaskRef("waitTask", params, [
+      "profilePath", "sessionId", "jobId", "waitTimeoutMs", "intent",
+    ]);
+    if (!parsed.ok) return parsed;
+    const waitTimeoutMs = parseOptionalNonnegativeInteger(params.waitTimeoutMs, "waitTask waitTimeoutMs");
+    if (typeof waitTimeoutMs === "string") return invalidParams(waitTimeoutMs);
+    const intent = parseOptionalIntent(params.intent);
+    if (intent === null) return invalidParams("Invalid waitTask intent");
+    return {
+      ok: true,
+      waitTask: {
+        profilePath: parsed.profilePath,
+        sessionId: parsed.sessionId,
+        jobId: parsed.jobId,
+        ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
+        ...(intent !== undefined ? { intent } : {}),
+      },
+    };
+  }
+  if (method === "taskStatus" || method === "taskCancel" || method === "taskAck") {
+    const parsed = validateTaskRef(method, params, ["profilePath", "sessionId", "jobId"]);
+    if (!parsed.ok) return parsed;
+    return {
+      ok: true,
+      taskRef: {
+        profilePath: parsed.profilePath,
+        sessionId: parsed.sessionId,
+        jobId: parsed.jobId,
       },
     };
   }

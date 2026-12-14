@@ -721,6 +721,14 @@ export class TaskObservationEngine {
       });
       const written = await writeCompletionEvent(event, { stateDir: this.paths.stateDir });
       entry.eventId = written.event.eventId;
+      // Close the race where taskAck wrote ack.json after the pre-write check:
+      // never leave a pending wake event for an already-acknowledged task.
+      const lateAck = await readAckFile(taskDirectory, registration.jobId);
+      if (lateAck.state === "valid") {
+        const recorded = (await readCompletionEvents({ stateDir: this.paths.stateDir })).events
+          .find(candidate => candidate.eventId === written.event.eventId);
+        if (recorded) await this.syncSingleEventAcknowledgement(recorded);
+      }
       await removeTaskObservationRegistration(registration.registrationId, { stateDir: this.paths.stateDir });
       await this.refreshLedger();
       this.scheduleWindowTimer();
@@ -814,6 +822,33 @@ export class TaskObservationEngine {
       await this.refreshLedger();
       this.notifyWorkChanged();
     }
+  }
+
+  /**
+   * Reconcile an explicit `taskAck`: confirm any existing completion event for
+   * the acknowledged task and stop observing it (the ack file suppresses any
+   * completion event that has not been written yet).
+   */
+  async reconcileTaskAcknowledgement(workspaceId: string, jobId: string, sessionId: string): Promise<void> {
+    if (this.stopping) return;
+    for (const entry of [...this.entries.values()]) {
+      const registration = entry.registration;
+      if (registration.workspaceId !== workspaceId || registration.jobId !== jobId
+        || registration.sessionId !== sessionId) continue;
+      try {
+        const runtime = await this.getRuntime(registration.profilePath);
+        const ack = await readAckFile(taskDirectoryFor(runtime.config, jobId), jobId);
+        if (ack.state !== "valid") continue;
+        const existingEvent = await this.findEventForRegistration(registration);
+        if (existingEvent) await this.syncSingleEventAcknowledgement(existingEvent);
+        await removeTaskObservationRegistration(registration.registrationId, { stateDir: this.paths.stateDir });
+        this.finishEntry(entry);
+      } catch (error) {
+        this.recordError(error, "ACK_RECONCILE_FAILED");
+      }
+    }
+    await this.syncAcknowledgedEvents();
+    this.notifyWorkChanged();
   }
 
   private scheduleWindowTimer(): void {

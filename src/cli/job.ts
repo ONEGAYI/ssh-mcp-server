@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-import { posix } from "node:path";
+import { posix, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { parseArgs } from "node:util";
+import { loadWorkspaceConfig } from "../config/workspace.js";
 import { createWorkspaceRuntime } from "../services/workspace-runtime.js";
 import { FileService } from "../services/file-service.js";
 import { TransferService, TransferOutcome } from "../services/transfer-service.js";
 import { MaintenanceService } from "../services/maintenance.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
-import { RemoteTask } from "../services/task-service.js";
+import { TaskService, RemoteTask } from "../services/task-service.js";
 import {
   ensureWaitService,
   getWaitServiceStatus,
@@ -15,10 +16,18 @@ import {
   reapWaitService,
   stopWaitService,
 } from "../services/wait-service-admin.js";
+import { connectWaitService, WaitServiceClient } from "../services/wait-service-client.js";
+import type {
+  WaitServiceStartTaskResult,
+  WaitServiceWaitTaskResult,
+} from "../services/wait-service-protocol.js";
 
-const HELP = `Usage: ssh-mcp-job <run|wait|status|cancel|pending|ack|cleanup|doctor|maintain|service> --workspace <profile.json> --session <session-id>
-  run --command <shell text> [--cwd <remote directory>] [--env KEY=value]
+const HELP = `Usage: ssh-mcp-job <run|wait|start|status|cancel|pending|ack|cleanup|doctor|maintain|service> --workspace <profile.json> --session <session-id>
+  run --command <shell text> [--cwd <remote directory>] [--env KEY=value] [--intent <text>]
       [--execution-timeout <ms>] [--max-output-bytes <bytes>]
+  start --command <shell text> [--cwd <remote directory>] [--env KEY=value] [--intent <text>]
+        [--execution-timeout <ms>] [--max-output-bytes <bytes>]
+        Start a persistent remote task and return task-started without waiting
   wait|status|cancel|ack --job-id <id>
   run|wait [--wait-timeout <ms>]
   transfer <start|wait|status|resume|cancel|ack|pending>
@@ -35,14 +44,31 @@ const HELP = `Usage: ssh-mcp-job <run|wait|status|cancel|pending|ack|cleanup|doc
                                     Manage the per-user shared wait service (no --workspace/--session)
   service list [--workspace-id <id>] [--binding <name>] [--session <id>]
                                     Filter observed tasks and completion events by scope
+run/start/wait/status/cancel/ack go through the shared wait service and auto-start it with service ensure when unavailable;
+pending reads local task registrations offline (no service, SSH or network). The shared service is the single observer/waiter.
 Run through your client's native command tool: ZCode background Shell, Codex command-session continuation, or AGY run_command async notification. Reattach remote jobs by their original jobId after a conversation restarts.
 Ending this local waiter does not cancel the remote task or transfer. Results remain pending until ack.`;
 
-const TASK_ACTIONS = ["run", "wait", "status", "cancel", "pending", "ack", "cleanup", "doctor", "maintain"];
+const TASK_ACTIONS = ["run", "wait", "start", "status", "cancel", "pending", "ack", "cleanup", "doctor", "maintain"];
 const TRANSFER_ACTIONS = ["start", "wait", "status", "resume", "cancel", "ack", "pending"];
 const SERVICE_ACTIONS = ["ensure", "status", "list", "stop", "reap"];
+const SERVICE_TASK_ACTIONS = new Set(["run", "wait", "start", "status", "cancel", "ack"]);
+const JOB_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
 /** Unknown publication also ends a waiter, but must never be acknowledged. */
 const WAIT_END_STATES = new Set(["completed", "failed", "cancelled", "unknown", "paused"]);
+
+interface TaskCliValues {
+  workspace?: string;
+  session?: string;
+  command?: string;
+  cwd?: string;
+  env?: string[];
+  "job-id"?: string;
+  "wait-timeout"?: string;
+  "execution-timeout"?: string;
+  "max-output-bytes"?: string;
+  intent?: string;
+}
 
 function numberOption(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
@@ -51,12 +77,158 @@ function numberOption(value: string | undefined): number | undefined {
   return number;
 }
 
+function parseEnvOptions(entries: string[] | undefined): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const entry of entries ?? []) {
+    const at = entry.indexOf("=");
+    if (at <= 0) throw new RemoteAgentError("INVALID_OPTION", "--env must have the form KEY=value");
+    env[entry.slice(0, at)] = entry.slice(at + 1);
+  }
+  return env;
+}
+
+function requireJobId(value: string | undefined): string {
+  if (!value) throw new RemoteAgentError("INVALID_OPTION", "--job-id is required");
+  if (!JOB_ID_PATTERN.test(value)) throw new RemoteAgentError("INVALID_JOB_ID", "Invalid task identifier");
+  return value;
+}
+
 function taskExitCode(task: RemoteTask): number {
   if (task.state === "cancelled") return 130;
   if (task.reason === "EXECUTION_TIMEOUT") return 124;
   if (task.reason === "OUTPUT_LIMIT") return 125;
   if (task.state !== "exited" || task.exitCode === undefined) return 1;
   return task.exitCode >= 0 && task.exitCode <= 255 ? task.exitCode : 128 + Math.min(Math.abs(task.exitCode), 127);
+}
+
+/** Attach the durable jobId to any CLI error so callers never lose the task identifier. */
+function attachJobId(error: unknown, fallbackJobId?: string): void {
+  if (!error || typeof error !== "object") return;
+  const record = error as { jobId?: unknown; details?: Record<string, unknown> };
+  const detailJobId = record.details && typeof record.details.jobId === "string" && record.details.jobId
+    ? record.details.jobId
+    : undefined;
+  const jobId = (typeof record.jobId === "string" && record.jobId ? record.jobId : undefined)
+    ?? detailJobId ?? fallbackJobId;
+  if (!jobId) return;
+  if (typeof record.jobId !== "string" || !record.jobId) record.jobId = jobId;
+  if (record.details && typeof record.details === "object"
+    && (typeof record.details.jobId !== "string" || !record.details.jobId)) {
+    record.details = { ...record.details, jobId };
+  }
+}
+
+async function connectTaskService(): Promise<WaitServiceClient> {
+  await ensureWaitService();
+  return connectWaitService({ clientType: "cli", requestTimeoutMs: 30000 });
+}
+
+function writeTaskOutput(result: WaitServiceWaitTaskResult): void {
+  const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
+  const stdout = Buffer.from(result.stdout ?? "", "base64");
+  const stderr = Buffer.from(result.stderr ?? "", "base64");
+  if (stdout.length) process.stdout.write(decoders.stdout.write(stdout));
+  if (stderr.length) process.stderr.write(decoders.stderr.write(stderr));
+  process.stdout.write(decoders.stdout.end());
+  process.stderr.write(decoders.stderr.end());
+  const omitted = result.omitted ?? Math.max(0, result.stdoutOffset + result.stderrOffset - stdout.length - stderr.length);
+  if (omitted) console.log(`\n[${omitted} output bytes omitted here; use remote_output with byte offsets or tail=true to read logs]`);
+}
+
+/** `pending` is an offline recovery query: local profile load and local task records only. */
+async function runOfflinePending(values: TaskCliValues): Promise<void> {
+  const config = await loadWorkspaceConfig(values.workspace!);
+  const tasks = new TaskService({
+    call() {
+      throw new RemoteAgentError("REMOTE_UNAVAILABLE", "Offline pending lookup does not contact the remote");
+    },
+  }, config.localStateDir, config.identity);
+  console.log(JSON.stringify({ tasks: await tasks.pending(values.session!) }));
+}
+
+async function runServiceTaskAction(
+  action: "run" | "wait" | "start" | "status" | "cancel" | "ack",
+  values: TaskCliValues,
+): Promise<void> {
+  const profilePath = resolve(values.workspace!);
+  const sessionId = values.session!;
+  let jobId: string | undefined;
+  let command: string | undefined;
+  let env: Record<string, string> | undefined;
+  let cwd: string | undefined;
+  let executionTimeoutMs: number | undefined;
+  let maxOutputBytes: number | undefined;
+  let waitTimeoutMs: number | undefined;
+
+  // Validate everything locally before ensuring or contacting the shared service.
+  if (action === "run" || action === "start") {
+    if (!values.command) throw new RemoteAgentError("INVALID_OPTION", `--command is required for ${action}`);
+    command = values.command;
+    env = parseEnvOptions(values.env);
+    cwd = values.cwd ? values.cwd : undefined;
+    executionTimeoutMs = numberOption(values["execution-timeout"]);
+    maxOutputBytes = numberOption(values["max-output-bytes"]);
+  }
+  if (action === "run" || action === "wait") {
+    waitTimeoutMs = numberOption(values["wait-timeout"]);
+  }
+  if (action === "wait" || action === "status" || action === "cancel" || action === "ack") {
+    jobId = requireJobId(values["job-id"]);
+  }
+
+  let client: WaitServiceClient | undefined;
+  try {
+    client = await connectTaskService();
+    if (action === "run" || action === "start") {
+      const started: WaitServiceStartTaskResult = await client.startTask({
+        profilePath,
+        sessionId,
+        command: command!,
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(env !== undefined ? { env } : {}),
+        ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
+        ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
+        ...(values.intent !== undefined ? { intent: values.intent } : {}),
+      }, 30000);
+      jobId = started.jobId;
+      console.log(JSON.stringify({ kind: "task-started", jobId, sessionId, workspaceId: started.workspaceId }));
+      if (action === "start") return;
+    }
+    if (action === "status") {
+      console.log(JSON.stringify(await client.taskStatus({ profilePath, sessionId, jobId: jobId! }, 30000)));
+      return;
+    }
+    if (action === "cancel") {
+      console.log(JSON.stringify(await client.taskCancel({ profilePath, sessionId, jobId: jobId! }, 30000)));
+      return;
+    }
+    if (action === "ack") {
+      console.log(JSON.stringify(await client.taskAck({ profilePath, sessionId, jobId: jobId! }, 30000)));
+      return;
+    }
+    const result = await client.waitTask({
+      profilePath,
+      sessionId,
+      jobId: jobId!,
+      ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
+      ...(action === "wait" && values.intent !== undefined ? { intent: values.intent } : {}),
+    });
+    writeTaskOutput(result);
+    console.log("\n" + JSON.stringify({
+      kind: result.timedOut ? "wait-paused" : "task-result",
+      task: result.task,
+      timedOut: result.timedOut,
+      stdoutOffset: result.stdoutOffset,
+      stderrOffset: result.stderrOffset,
+      acknowledgementRequired: true,
+    }));
+    process.exitCode = result.timedOut ? 0 : taskExitCode(result.task as RemoteTask);
+  } catch (error) {
+    attachJobId(error, jobId);
+    throw error;
+  } finally {
+    client?.close();
+  }
 }
 
 /** Drive one transfer to a terminal outcome with bounded backoff on transport
@@ -162,6 +334,7 @@ async function main(): Promise<void> {
     "execution-timeout": { type: "string" }, "max-output-bytes": { type: "string" },
     "retention-days": { type: "string" }, force: { type: "boolean" }, drain: { type: "boolean" },
     "idle-timeout": { type: "string" }, "workspace-id": { type: "string" }, binding: { type: "string" },
+    intent: { type: "string" },
   } });
   if (values.help) { console.log(HELP); return; }
   // `service <sub>` is cross-host and needs neither a binding profile nor a session.
@@ -181,11 +354,18 @@ async function main(): Promise<void> {
   if (positionals.length !== expectedPositionals || !validActions.includes(action)) {
     throw new RemoteAgentError("INVALID_OPTION", HELP);
   }
+  if (!transferMode && action === "pending") {
+    await runOfflinePending(values);
+    return;
+  }
+  if (!transferMode && SERVICE_TASK_ACTIONS.has(action)) {
+    await runServiceTaskAction(action as "run" | "wait" | "start" | "status" | "cancel" | "ack", values);
+    return;
+  }
   const runtime = await createWorkspaceRuntime(values.workspace);
   try {
-    // Hourly online maintenance rides along with every CLI run (issue #16);
-    // a failure here never blocks the requested action. `pending` stays an
-    // offline-safe recovery query: no remote round-trip is added to it.
+    // Hourly online maintenance rides along with every local CLI action (issue #16);
+    // a failure here never blocks the requested action.
     const maintenance = new MaintenanceService(runtime.config, runtime.remote);
     if (action !== "maintain" && action !== "pending") {
       await maintenance.maybeMaintain().catch(() => undefined);
@@ -253,47 +433,11 @@ async function main(): Promise<void> {
     if (action === "cleanup") { console.log(JSON.stringify(await runtime.remote.call("cleanup", { retentionDays: numberOption(values["retention-days"]) ?? 7 }))); return; }
     if (action === "maintain") { console.log(JSON.stringify(await maintenance.maybeMaintain())); return; }
     if (action === "doctor") { console.log(JSON.stringify(await new FileService(runtime.remote, runtime.config).call("file_workspace", values.session))); return; }
-    if (action === "pending") { console.log(JSON.stringify({ tasks: await runtime.tasks.pending(values.session) })); return; }
-    let jobId = values["job-id"];
-    if (action === "run") {
-      if (!values.command) throw new RemoteAgentError("INVALID_OPTION", "--command is required for run");
-      const env: Record<string, string> = {};
-      for (const entry of values.env ?? []) {
-        const at = entry.indexOf("=");
-        if (at <= 0) throw new RemoteAgentError("INVALID_OPTION", "--env must have the form KEY=value");
-        env[entry.slice(0, at)] = entry.slice(at + 1);
-      }
-      const record = await runtime.start({ sessionId: values.session, command: values.command,
-        cwd: values.cwd ? posix.resolve(runtime.config.remoteRoot, values.cwd) : runtime.config.remoteRoot,
-        env, executionTimeoutMs: numberOption(values["execution-timeout"]), maxOutputBytes: numberOption(values["max-output-bytes"]),
-      });
-      jobId = record.jobId;
-      console.log(JSON.stringify({ kind: "task-started", jobId, sessionId: values.session, workspaceId: runtime.config.workspaceId }));
-    }
-    if (!jobId) throw new RemoteAgentError("INVALID_OPTION", "--job-id is required");
-    const record = await runtime.tasks.record(jobId);
-    if (record.sessionId !== values.session) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another session");
-    if (action === "status") { console.log(JSON.stringify(await runtime.tasks.status(jobId))); return; }
-    if (action === "cancel") { console.log(JSON.stringify(await runtime.tasks.cancel(jobId))); return; }
-    if (action === "ack") { await runtime.tasks.acknowledge(jobId, values.session); console.log(JSON.stringify({ acknowledged: true, jobId })); return; }
-    const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
-    let displayed = 0, omitted = 0;
-    const result = await runtime.tasks.wait(jobId, { waitTimeoutMs: numberOption(values["wait-timeout"]),
-      onOutput(stream, data) {
-        const allowed = data.subarray(0, Math.max(0, 65536 - displayed));
-        displayed += allowed.length; omitted += data.length - allowed.length;
-        if (allowed.length) process[stream].write(decoders[stream].write(allowed));
-      },
-    });
-    process.stdout.write(decoders.stdout.end()); process.stderr.write(decoders.stderr.end());
-    omitted = Math.max(omitted, result.stdoutOffset + result.stderrOffset - displayed);
-    if (omitted) console.log(`\n[${omitted} output bytes omitted here; use remote_output with byte offsets or tail=true to read logs]`);
-    console.log("\n" + JSON.stringify({ kind: result.timedOut ? "wait-paused" : "task-result", ...result, acknowledgementRequired: true }));
-    process.exitCode = result.timedOut ? 0 : taskExitCode(result.task);
   } finally { runtime.close(); }
 }
 
 main().catch(error => {
+  attachJobId(error);
   console.error(JSON.stringify({ kind: "error", code: error.code ?? "UNEXPECTED_ERROR", jobId: error.jobId,
     transferId: error.transferId, ...(error.details ? { details: error.details } : {}), message: error.message }));
   process.exitCode = 1;

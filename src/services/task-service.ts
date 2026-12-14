@@ -62,7 +62,16 @@ async function atomicJson(path: string, value: unknown): Promise<void> {
     const handle = await open(temporary, "wx", 0o600);
     try { await handle.writeFile(JSON.stringify(value)); await handle.sync(); }
     finally { await handle.close(); }
-    await rename(temporary, path);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(temporary, path);
+        break;
+      } catch (error) {
+        const fault = error as NodeJS.ErrnoException;
+        if (process.platform !== "win32" || (fault.code !== "EPERM" && fault.code !== "EBUSY") || attempt === 4) throw error;
+        await new Promise(resolveDelay => setTimeout(resolveDelay, 25 * 2 ** attempt));
+      }
+    }
   } finally { await unlink(temporary).catch(error => { if (!isMissing(error)) throw error; }); }
 }
 
@@ -75,6 +84,38 @@ async function observedBefore<T>(operation: Promise<T>, deadline: number): Promi
       timer = setTimeout(() => resolve(WAIT_ELAPSED), Math.max(0, deadline - Date.now()));
     })]);
   } finally { if (timer) clearTimeout(timer); }
+}
+
+function waitAbortReason(signal?: AbortSignal): unknown {
+  if (!signal?.aborted) return undefined;
+  return signal.reason !== undefined
+    ? signal.reason
+    : new RemoteAgentError("WAIT_ABORTED", "Task wait was aborted");
+}
+
+function throwIfWaitAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw waitAbortReason(signal);
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  throwIfWaitAborted(signal);
+  if (!signal) return new Promise(resolve => setTimeout(resolve, ms));
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(waitAbortReason(signal));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /** Durable local ownership and result acknowledgement; remote execution remains authoritative. */
@@ -240,7 +281,9 @@ export class TaskService {
     waitTimeoutMs?: number;
     onOutput?: (stream: "stdout" | "stderr", data: Buffer) => void;
     displayBytes?: number;
+    signal?: AbortSignal;
   } = {}): Promise<{ task: RemoteTask; timedOut: boolean; stdoutOffset: number; stderrOffset: number }> {
+    throwIfWaitAborted(options.signal);
     await this.record(jobId);
     if (options.waitTimeoutMs !== undefined && (!Number.isSafeInteger(options.waitTimeoutMs) || options.waitTimeoutMs < 0)) {
       throw new RemoteAgentError("INVALID_TIMEOUT", "Wait timeout must be a nonnegative integer");
@@ -252,43 +295,63 @@ export class TaskService {
     let reconciled = false;
     let delivered = 0;
     const displayBytes = options.displayBytes ?? 65536;
-    for (;;) {
-      try {
-        if (!reconciled) {
-          if (await observedBefore(this.reconcile(jobId), deadline) === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
-          reconciled = true;
-          if (await this.rejection(jobId)) return { task: await this.status(jobId), timedOut: false, stdoutOffset, stderrOffset };
-        }
-        // Once the displayed prefix is exhausted, read only a tiny tail to obtain
-        // current sizes/state. Do not transfer hundreds of MiB just to discard them.
-        const skipping = delivered >= displayBytes;
-        const output = await observedBefore(this.remote.call<TaskOutput>("output", { jobId, stdoutOffset, stderrOffset,
-          maxBytes: skipping ? 1 : 32768, ...(skipping ? { tail: true } : {}) }), deadline);
-        if (output === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
-        if (output.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
-        last = { jobId, state: output.state };
-        for (const name of ["stdout", "stderr"] as const) {
-          const chunk = Buffer.from(output[name].data, "base64");
-          const shown = chunk.subarray(0, Math.max(0, displayBytes - delivered));
-          delivered += shown.length;
-          if (shown.length) options.onOutput?.(name, shown);
-        }
-        stdoutOffset = output.stdout.nextOffset;
-        stderrOffset = output.stderr.nextOffset;
-        if ((output.terminal && !output.stdout.hasMore && !output.stderr.hasMore) || output.state === "unknown") {
-          const task = await observedBefore(this.status(jobId), deadline);
-          return { task: task === WAIT_ELAPSED ? last : task, timedOut: task === WAIT_ELAPSED, stdoutOffset, stderrOffset };
-        }
-        if (Date.now() >= deadline) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
-        if (output.stdout.hasMore || output.stderr.hasMore) continue;
-        retryDelay = 500;
-      } catch (error) {
-        if (!(error as { retriable?: boolean })?.retriable) throw error;
-        last = { jobId, state: "unknown", reason: "CONNECTION_UNAVAILABLE" };
-        if (Date.now() >= deadline) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
-        retryDelay = Math.min(retryDelay * 2, 8000);
+    const signal = options.signal;
+    let removeAbort: (() => void) | undefined;
+    const abortPromise = signal ? new Promise<never>((_, reject) => {
+      const onAbort = () => reject(waitAbortReason(signal));
+      if (signal.aborted) {
+        onAbort();
+        return;
       }
-      await new Promise(resolve => setTimeout(resolve, Math.min(retryDelay, Math.max(0, deadline - Date.now()))));
+      signal.addEventListener("abort", onAbort, { once: true });
+      removeAbort = () => signal.removeEventListener("abort", onAbort);
+    }) : undefined;
+    abortPromise?.catch(() => undefined);
+    const guarded = <T>(operation: Promise<T>): Promise<T> => (
+      abortPromise ? Promise.race([operation, abortPromise]) : operation
+    );
+    try {
+      for (;;) {
+        throwIfWaitAborted(signal);
+        try {
+          if (!reconciled) {
+            if (await guarded(observedBefore(this.reconcile(jobId), deadline)) === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
+            reconciled = true;
+            if (await guarded(this.rejection(jobId))) return { task: await guarded(this.status(jobId)), timedOut: false, stdoutOffset, stderrOffset };
+          }
+          // Once the displayed prefix is exhausted, read only a tiny tail to obtain
+          // current sizes/state. Do not transfer hundreds of MiB just to discard them.
+          const skipping = delivered >= displayBytes;
+          const output = await guarded(observedBefore(this.remote.call<TaskOutput>("output", { jobId, stdoutOffset, stderrOffset,
+            maxBytes: skipping ? 1 : 32768, ...(skipping ? { tail: true } : {}) }), deadline));
+          if (output === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
+          if (output.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
+          last = { jobId, state: output.state };
+          for (const name of ["stdout", "stderr"] as const) {
+            const chunk = Buffer.from(output[name].data, "base64");
+            const shown = chunk.subarray(0, Math.max(0, displayBytes - delivered));
+            delivered += shown.length;
+            if (shown.length) options.onOutput?.(name, shown);
+          }
+          stdoutOffset = output.stdout.nextOffset;
+          stderrOffset = output.stderr.nextOffset;
+          if ((output.terminal && !output.stdout.hasMore && !output.stderr.hasMore) || output.state === "unknown") {
+            const task = await guarded(observedBefore(this.status(jobId), deadline));
+            return { task: task === WAIT_ELAPSED ? last : task, timedOut: task === WAIT_ELAPSED, stdoutOffset, stderrOffset };
+          }
+          if (Date.now() >= deadline) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
+          if (output.stdout.hasMore || output.stderr.hasMore) continue;
+          retryDelay = 500;
+        } catch (error) {
+          if (!(error as { retriable?: boolean })?.retriable) throw error;
+          last = { jobId, state: "unknown", reason: "CONNECTION_UNAVAILABLE" };
+          if (Date.now() >= deadline) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
+          retryDelay = Math.min(retryDelay * 2, 8000);
+        }
+        await abortableDelay(Math.min(retryDelay, Math.max(0, deadline - Date.now())), signal);
+      }
+    } finally {
+      removeAbort?.();
     }
   }
 }

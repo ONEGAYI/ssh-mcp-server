@@ -22,8 +22,14 @@ import {
   type WaitServiceListResult,
   type WaitServiceRegisterTaskResult,
   type WaitServiceScope,
+  type WaitServiceStartTaskParams,
+  type WaitServiceStartTaskResult,
   type WaitServiceStatus,
   type WaitServiceStopParams,
+  type WaitServiceTaskAckResult,
+  type WaitServiceTaskRefParams,
+  type WaitServiceWaitTaskParams,
+  type WaitServiceWaitTaskResult,
 } from "./wait-service-protocol.js";
 import type { TaskObservationRegistration } from "./wait-service-inbox.js";
 
@@ -42,7 +48,15 @@ export interface WaitServiceClientOptions {
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: unknown) => void;
-  timer: NodeJS.Timeout;
+  timer?: NodeJS.Timeout;
+}
+
+function taskRefParams(input: WaitServiceTaskRefParams): Record<string, unknown> {
+  return {
+    profilePath: input.profilePath,
+    sessionId: input.sessionId,
+    jobId: input.jobId,
+  };
 }
 
 function connectEndpoint(endpoint: string, timeoutMs: number): Promise<Socket> {
@@ -196,7 +210,7 @@ export class WaitServiceClient {
       this.rejectHello(error);
     }
     for (const [id, entry] of this.pending) {
-      clearTimeout(entry.timer);
+      if (entry.timer) clearTimeout(entry.timer);
       this.pending.delete(id);
       entry.reject(error);
     }
@@ -257,7 +271,7 @@ export class WaitServiceClient {
     }
     const entry = this.pending.get(id);
     if (!entry) return;
-    clearTimeout(entry.timer);
+    if (entry.timer) clearTimeout(entry.timer);
     this.pending.delete(id);
     if (message.ok === true) {
       entry.resolve(message.result);
@@ -288,17 +302,24 @@ export class WaitServiceClient {
     });
   }
 
-  request<T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = this.requestTimeoutMs): Promise<T> {
+  request<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs: number | null = this.requestTimeoutMs,
+  ): Promise<T> {
     if (this.closed) {
       return Promise.reject(new WaitServiceError("SERVICE_DISCONNECTED", this.closeMessage));
     }
     const id = this.nextId++;
     return new Promise<T>((resolveRequest, rejectRequest) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        rejectRequest(new WaitServiceError("SERVICE_REQUEST_TIMEOUT", `Shared wait service request ${method} timed out`));
-      }, timeoutMs);
-      timer.unref?.();
+      let timer: NodeJS.Timeout | undefined;
+      if (timeoutMs !== null) {
+        timer = setTimeout(() => {
+          this.pending.delete(id);
+          rejectRequest(new WaitServiceError("SERVICE_REQUEST_TIMEOUT", `Shared wait service request ${method} timed out`));
+        }, timeoutMs);
+        timer.unref?.();
+      }
       this.pending.set(id, {
         resolve: value => resolveRequest(value as T),
         reject: rejectRequest,
@@ -307,7 +328,7 @@ export class WaitServiceClient {
       this.writeRaw({ type: "request", id, method, params }).catch(error => {
         const entry = this.pending.get(id);
         if (!entry) return;
-        clearTimeout(entry.timer);
+        if (entry.timer) clearTimeout(entry.timer);
         this.pending.delete(id);
         entry.reject(error);
       });
@@ -336,6 +357,53 @@ export class WaitServiceClient {
       registration as unknown as Record<string, unknown>,
       timeoutMs,
     );
+  }
+
+  /** CLI-only: register and start a remote task, then hand it to the observation engine. */
+  startTask(input: WaitServiceStartTaskParams, timeoutMs?: number): Promise<WaitServiceStartTaskResult> {
+    const params: Record<string, unknown> = {
+      profilePath: input.profilePath,
+      sessionId: input.sessionId,
+      command: input.command,
+    };
+    if (input.cwd !== undefined) params.cwd = input.cwd;
+    if (input.env !== undefined) params.env = { ...input.env };
+    if (input.executionTimeoutMs !== undefined) params.executionTimeoutMs = input.executionTimeoutMs;
+    if (input.maxOutputBytes !== undefined) params.maxOutputBytes = input.maxOutputBytes;
+    if (input.intent !== undefined) params.intent = input.intent;
+    return this.request<WaitServiceStartTaskResult>("startTask", params, timeoutMs);
+  }
+
+  /** CLI-only: wait for a task to reach a terminal state (or the optional wait timeout). */
+  waitTask(input: WaitServiceWaitTaskParams, timeoutMs?: number | null): Promise<WaitServiceWaitTaskResult> {
+    const params: Record<string, unknown> = {
+      profilePath: input.profilePath,
+      sessionId: input.sessionId,
+      jobId: input.jobId,
+    };
+    if (input.waitTimeoutMs !== undefined) params.waitTimeoutMs = input.waitTimeoutMs;
+    if (input.intent !== undefined) params.intent = input.intent;
+    const effectiveTimeout = timeoutMs !== undefined
+      ? timeoutMs
+      : (input.waitTimeoutMs === undefined
+        ? null
+        : input.waitTimeoutMs + this.requestTimeoutMs + 2000);
+    return this.request<WaitServiceWaitTaskResult>("waitTask", params, effectiveTimeout);
+  }
+
+  /** CLI-only: observe the current task state without waiting. */
+  taskStatus(input: WaitServiceTaskRefParams, timeoutMs?: number): Promise<Record<string, unknown>> {
+    return this.request("taskStatus", taskRefParams(input), timeoutMs);
+  }
+
+  /** CLI-only: request cancellation of a remote task and return the observed state. */
+  taskCancel(input: WaitServiceTaskRefParams, timeoutMs?: number): Promise<Record<string, unknown>> {
+    return this.request("taskCancel", taskRefParams(input), timeoutMs);
+  }
+
+  /** CLI-only: acknowledge a finished task and reconcile its completion event. */
+  taskAck(input: WaitServiceTaskRefParams, timeoutMs?: number): Promise<WaitServiceTaskAckResult> {
+    return this.request<WaitServiceTaskAckResult>("taskAck", taskRefParams(input), timeoutMs);
   }
 
   /** Extension-only: list completion events currently deliverable to a wake client. */
