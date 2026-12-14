@@ -353,6 +353,8 @@ it('workspace MCP serves the full usage guide through remote_help with zero remo
     assert.equal(typeof data.guide, 'string');
     assert.match(data.guide, /省略 readToken.*当前会话.*文件.*最新/);
     assert.match(data.guide, /Codex/, 'shared guide covers the Codex host workflow');
+    assert.match(data.guide, /remote_bash/, 'legacy guide defers to plugin remote_bash when available');
+    assert.match(data.guide, /共享等待服务/, 'legacy guide explains the shared wait service');
     for (const name of ['remote_upload', 'remote_download']) {
       assert.match(tools.tools.find(tool => tool.name === name).description, /Codex/, `${name} describes the current-host waiting workflow`);
     }

@@ -6,19 +6,27 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const { values } = parseArgs({ options: { output: { type: 'string' }, help: { type: 'boolean' } } });
+// Packaging must never ship credentials, workspace profiles, caches or temp artifacts.
+const EXCLUDED_SEGMENTS = /(^|[\\/])(\.artifacts|__pycache__|\.git|\.ssh-mcp-state)([\\/]|$)/;
+const EXCLUDED_FILES = /(^|[\\/])(\.DS_Store|Thumbs\.db|\.ssh-mcp-workspace(\.[^\\/]*)?\.json|\.ssh-mcp-connection(\.[^\\/]*)?\.json)$/i;
+const packageFilter = entry =>
+  !EXCLUDED_SEGMENTS.test(entry)
+  && !EXCLUDED_FILES.test(entry)
+  && !/\.py[co]$/i.test(entry)
+  && !/\.tmp$/i.test(entry);
 if (values.help) {
-  console.log('node scripts/package-offline.mjs --output <new-directory>\nCopies built code, installed dependencies, current Node runtime and guides. Does not copy credentials, profiles or .artifacts.');
+  console.log('node scripts/package-offline.mjs --output <new-directory>\nCopies built code, installed dependencies, current Node runtime, ZCode plugin files (manifest, marketplace, MCP, hooks, extension wrapper, setup skill) and guides. Does not copy credentials, profiles, secrets or .artifacts.');
 } else {
   if (!values.output) throw new Error('--output is required');
   const source = fileURLToPath(new URL('../', import.meta.url));
   const output = resolve(values.output);
   await mkdir(output); // Existing destinations are never overwritten.
-  for (const name of ['build', 'node_modules', 'docs', 'examples']) {
-    await cp(join(source, name), join(output, name), { recursive: true, dereference: true,
-      filter: entry => !entry.includes('.artifacts') });
+  for (const name of ['build', 'node_modules', 'docs', 'examples',
+    '.zcode-plugin', 'hooks', 'extension', 'plugin-skills']) {
+    await cp(join(source, name), join(output, name), { recursive: true, dereference: true, filter: packageFilter });
   }
   for (const name of ['package.json', 'package-lock.json', 'LICENSE', 'README.md',
-    'scripts/setup-workspace.mjs', 'scripts/install-agy-plugin.mjs', 'plugin-skills/setup/scripts/set-default-config.mjs']) {
+    '.mcp.json', 'marketplace.json', 'scripts/setup-workspace.mjs', 'scripts/install-agy-plugin.mjs']) {
     await mkdir(dirname(join(output, name)), { recursive: true });
     await copyFile(join(source, name), join(output, name));
   }

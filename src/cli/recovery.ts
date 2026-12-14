@@ -142,7 +142,7 @@ async function main() {
   const sharedArgs = ["--workspace", config.profilePath, "--session", sessionId];
   const mcpServiceName = client === "agy" ? `${serverName}_workspace` : serverName;
   const hostGuidance = client === "zcode"
-    ? "文件读写优先使用该工作区的 MCP 文件工具。命令用 ZCode 原生后台 Shell 的 run_in_background: true 执行，不要仅在命令后添加 &。"
+    ? "文件读写优先使用该工作区的 MCP 文件工具。若插件全局 MCP 可用，远端命令优先使用 remote_bash（由共享等待服务观察、插件扩展唤醒）；本恢复钩子对应的旧工作区接入用 ZCode 原生后台 Shell 的 run_in_background: true 执行 job CLI，不要仅在命令后添加 &。"
     : client === "codex"
       ? "当前宿主是 Codex。文件读写优先使用该工作区的 MCP 文件工具。远端命令通过 job CLI 执行；本机命令工具返回等待会话后，用其会话续读功能跟进输出。跨对话恢复时按远端原 jobId 重新 wait，不能借用或猜测本机等待会话。"
       : `当前宿主是 AGY。文件读写优先使用工作区 MCP（${mcpServiceName}）的文件工具。远端命令通过 job CLI 执行：使用 AGY 原生 run_command（设 WaitMsBeforeAsync 与 NotificationTimeoutSeconds），未即时完成会自动转入后台任务，停止调用工具等待系统异步唤醒，或用 manage_task 跟进，不循环轮询，也不靠末尾加 & 后台。本机 TaskId 与远端 jobId 不得混用；跨对话恢复按原 jobId 重新 wait。`;

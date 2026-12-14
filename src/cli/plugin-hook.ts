@@ -456,7 +456,7 @@ function buildUserPromptContext(
   lines.push("- 处理终态结果后调用 remote_ack 确认；多项可用 jobIds 批量确认。未确认前任务仍属于待处理，不要重复执行原命令。");
   lines.push("- 已有未确认任务或完成事件时先核对状态并读取输出，按原 jobId 继续处理，不要重新发起相同命令；可用 remote_pending 列出本会话未确认任务。");
   lines.push("- 单绑定可省略 binding；存在多个绑定时必须显式传 binding（绑定名或 workspaceId），不确定时先调用 remote_bindings。");
-  lines.push("- 服务管理使用 ssh-mcp-job service status/list/stop；MCP 工具 remote_service 只读，支持 action=status 或 action=list。");
+  lines.push("- 服务管理使用 ssh-mcp-job service status/list/stop（也可用 ensure/reap）；MCP 工具 remote_service 只读，支持 action=status 或 action=list。");
   lines.push("- 大文件传输：待处理的 transferId 通过 ssh-mcp-job transfer wait/status/resume/ack 或对应 remote_upload/remote_download 的 action=status/resume/ack 跟进（后台驱动由共享服务托管）；不要对同一目标重新 start。");
   lines.push(formatServiceStatusLine(serviceStatus, scan.workFound));
   if (!scan.workFound) {

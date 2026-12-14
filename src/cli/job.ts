@@ -56,7 +56,8 @@ const HELP = `Usage: ssh-mcp-job <run|wait|start|status|cancel|pending|ack|clean
                                     Filter observed tasks and completion events by scope
 run/start/wait/status/cancel/ack go through the shared wait service and auto-start it with service ensure when unavailable;
 pending reads local task registrations offline (no service, SSH or network). The shared service is the single observer/waiter.
-Run through your client's native command tool: ZCode background Shell, Codex command-session continuation, or AGY run_command async notification. Reattach remote jobs by their original jobId after a conversation restarts.
+ZCode plugin mode: start remote commands with the plugin MCP's remote_bash and let plugin extension wake deliver completion; this CLI remains for Codex/AGY, legacy hooks, automation and recovery.
+Run through your client's native command tool: legacy ZCode background Shell, Codex command-session continuation, or AGY run_command async notification. Reattach remote jobs by their original jobId after a conversation restarts.
 Ending this local waiter does not cancel the remote task or transfer. Results remain pending until ack.`;
 
 const TASK_ACTIONS = ["run", "wait", "start", "status", "cancel", "pending", "ack", "cleanup", "doctor", "maintain"];

@@ -35,6 +35,13 @@ description: 安装或升级 ssh-mcp-server 插件的 npm 依赖并完成构建�
 
 `remote_setup` 只在项目根目录生成绑定配置（`.ssh-mcp-workspace.json` / `.ssh-mcp-workspace.<名称>.json`）与连接配置，**不向项目 `.zcode/config.json` 写入 hook 或 MCP 条目**；ZCode 的远端工具、会话恢复与唤醒由插件全局 MCP 和插件级 hook 提供，不需要确认项目 hook 信任，日常命令使用插件的 `remote_bash` 等工具，不再依赖 ZCode 原生后台 Bash 挂等待器。选择 Codex/AGY 时的 `.codex/`、`.agents/plugins/` 接入与信任流程保持不变。
 
+### 共享等待服务、唤醒与传输
+
+- 每用户单例共享等待服务按需由插件 `Stop`/`UserPromptSubmit` hook 或 CLI `ssh-mcp-job service ensure` 以脱离方式拉起，`~/.ssh-mcp-agent/service/` 保存 `service.json`、`token`、`inbox/`、`events/`、`transfers/` 等状态；空闲 5 分钟自动退出，退出不删除任务与账本。
+- 插件扩展负责把命令任务完成事件以 2 秒合并窗经 `sessions.sendToSession` 唤醒原会话；首次使用可能出现 `sessions.write` 授权弹窗，允许后即可自动唤醒。未授权或拒绝时任务/事件仍保留在账本，由恢复提示与 `remote_pending`/`service list` 接管。
+- 大文件传输（`remote_upload`/`remote_download`）的后台驱动同样由共享服务托管，CLI `ssh-mcp-job transfer ...` 自动接入服务；传输不进入扩展唤醒完成事件账本，仍需读取终态并 `ack`。
+- 排查与管理使用 `ssh-mcp-job service status|list|stop|reap`（`list` 支持 `--workspace-id/--binding/--session`；`stop` 支持 `--drain/--force`）；MCP 的 `remote_service` 只提供只读 `status`/`list`。
+
 ### 旧项目迁移
 
 如果项目 `.zcode/config.json` 里仍有旧版 setup 写入的 `ssh-workspace-*` MCP 条目或 `recovery.js`/`session-start.js` hook，先让 Agent 调用：
@@ -66,7 +73,7 @@ node "<本技能目录>/scripts/set-default-config.mjs" --show                  
 
 ## 升级说明
 
-市场刷新并更新插件后，缓存中出现新的版本目录（旧目录保留），在新版本目录上重跑步骤 1–4。正在运行的旧 MCP 进程按仓库升级说明需重启。
+市场刷新并更新插件后，缓存中出现新的版本目录（旧目录保留），在新版本目录上重跑步骤 1–4。升级前先停掉共用本机状态目录的旧 MCP 进程、CLI 命令与传输任务；共享等待服务在空闲时会自动切换到新版本，忙碌时旧服务排空并返回 `SERVICE_VERSION_BUSY`，排空后再由新客户端拉起。正在运行的旧 MCP 进程也需重启；旧版工作区钩子可用 `migrate_zcode` 预览后清理（见上一节），不要手工覆盖非归属配置。
 
 ## 边界
 
