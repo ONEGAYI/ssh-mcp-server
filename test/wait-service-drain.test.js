@@ -459,7 +459,9 @@ it('keeps a busy incompatible service alive, returns SERVICE_VERSION_BUSY, drain
         protocolVersion: 1,
       });
       try {
-        const listed = await oldClient.list();
+        const listed = await oldClient.list({
+          workspaceId: 'ws-busy', binding: 'alpha', sessionId: first.record.sessionId,
+        });
         assert.deepEqual(listed.tasks.map(task => task.jobId), [first.record.jobId]);
         assert.equal(listed.tasks[0].state, 'running');
         await assert.rejects(oldClient.registerTask(registration), error => {

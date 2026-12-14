@@ -7,11 +7,13 @@ import { SERVER_CONFIG } from "../config/server.js";
 import { createWorkspaceRuntime } from "../services/workspace-runtime.js";
 import {
   discoverWorkspaceBindings,
+  readWorkspaceRequestMeta,
   resolvePluginSessionId,
   resolveWorkspaceRoot,
   selectWorkspaceBinding,
   type WorkspaceBindingSummary,
 } from "../services/plugin-bindings.js";
+import { RemoteAgentError } from "../services/remote-agent-client.js";
 import {
   createTaskObservationRegistration,
   taskObservationRegistrationId,
@@ -263,11 +265,22 @@ export async function runPluginWorkspaceServer(): Promise<void> {
           service: status.service,
           staleRegistry: status.staleRegistry ?? false,
           ...(status.registry ? { registry: status.registry } : {}),
+          ...(status.ledger ? { ledger: status.ledger } : {}),
         });
       }
       const meta = extra?._meta;
       const discovery = await discoverWorkspaceBindings(resolveWorkspaceRoot(meta));
       const selected = selectWorkspaceBinding(discovery, input.binding);
+      // Explicit sessionId stays available for non-ZCode callers without
+      // request metadata, but must not override a host-supplied session when
+      // the service scope is read back through the list action.
+      const metadataSession = readWorkspaceRequestMeta(meta).sessionId;
+      if (typeof input.sessionId === "string" && metadataSession && input.sessionId !== metadataSession) {
+        throw new RemoteAgentError(
+          "SESSION_SCOPE_MISMATCH",
+          "Explicit sessionId must match the request metadata session for remote_service list",
+        );
+      }
       const ownerSession = resolvePluginSessionId(input.sessionId, meta);
       // Scope contract for #64: workspaceId is the profile workspaceId and
       // binding is the binding identity (bindingName when named, otherwise the
@@ -280,6 +293,7 @@ export async function runPluginWorkspaceServer(): Promise<void> {
         service: result.service,
         tasks: result.tasks,
         events: result.events,
+        ...(result.transfers && result.transfers.length > 0 ? { transfers: result.transfers } : {}),
       });
     } catch (error) {
       return toolFailure(error, input);

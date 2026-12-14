@@ -370,6 +370,7 @@
 | 定向重跑（时序抖动） | `node --test test/wait-service-drain.test.js` | `.artifacts/retest-wait-service-drain.log`，退出码 `0` | 该套件 6 项全部通过（6/6） |
 | 离线脚本检查 | `node --check scripts/package-offline.mjs`；`node scripts/package-offline.mjs --help` | `.artifacts/offline-script-check.log`（退出码 `0`）；`.artifacts/offline-help.log`（退出码 `0`） | 语法与帮助输出正常；插件文件清单已纳入打包脚本 |
 | 引导文案红→绿检查 | `node --test test/plugin-workspace-mcp.test.js test/workspace-mcp.test.js` 等 | `.artifacts/tdd-guide-red.log` / `.artifacts/tdd-guide-green.log` | 新增断言先失败后通过；受影响测试 25 项通过 |
+| 审查发现修复后本地回归（`fix/review-findings`） | `npm run build`；`npm test` | `.artifacts/final-build.log`（退出码 `0`）；`.artifacts/final-full-test.log`（退出码 `1`） | `tests 640`、`pass 617`、`fail 2`、`skipped 21`、`duration_ms 58737.5019`；2 项为既有 AGY `--strict` 环境基线（父/子计数），新增审查修复契约测试 21 项全部通过；真实 ZCode Desktop 4.2.1 / CentOS 7 仍待人工验收 |
 
 ### 7.2 环境与失败明细
 

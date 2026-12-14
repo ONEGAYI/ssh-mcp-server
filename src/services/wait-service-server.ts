@@ -675,7 +675,7 @@ export class WaitService {
       socket.destroy();
       return;
     }
-    if (this.state !== "running" || socket.destroyed) {
+    if ((this.state !== "running" && this.state !== "stopping") || socket.destroyed) {
       socket.destroy();
       return;
     }
@@ -793,7 +793,6 @@ export class WaitService {
       this.clearHandshakeTimer(session);
       session.authenticated = true;
       session.hello = validation.hello;
-      if (this.state === "running") this.touchActivity();
       await this.writeMessage(session.socket, this.helloOkMessage());
       return;
     }
@@ -807,16 +806,28 @@ export class WaitService {
       }
       return;
     }
-    if (this.state === "stopping" || this.state === "stopped") {
-      await this.writeErrorResponse(session.socket, envelope.request.id, {
-        code: "SERVICE_STOPPING",
-        message: "The shared wait service is stopping",
-      });
-      return;
-    }
     const params = validateWaitServiceParams(envelope.request.method, envelope.request.params);
     if (!params.ok) {
       await this.writeErrorResponse(session.socket, envelope.request.id, params.error);
+      return;
+    }
+    if (this.state === "stopping" || this.state === "stopped") {
+      if (this.state === "stopping" && envelope.request.method === "status") {
+        // Ensure/status probes must observe the draining state without
+        // starting a second service instance.
+        await this.writeMessage(session.socket, {
+          type: "response",
+          id: envelope.request.id,
+          ok: true,
+          result: this.getStatus(),
+        });
+        return;
+      }
+      await this.writeErrorResponse(session.socket, envelope.request.id, {
+        code: "SERVICE_STOPPING",
+        message: "The shared wait service is stopping",
+        details: { draining: this.draining || this.versionDrainRequested },
+      });
       return;
     }
     if (envelope.request.method === "stop") {
@@ -829,7 +840,9 @@ export class WaitService {
         await this.writeErrorResponse(session.socket, envelope.request.id, permissionError);
         return;
       }
-      this.touchActivity();
+      // Transfer requests are tracked as active waiters/requests and hosted
+      // drivers; they hold the lease through workload rather than read-only
+      // activity timestamps.
       this.startTransferRequest(session, envelope.request.id, envelope.request.method, params);
       return;
     }
@@ -841,11 +854,9 @@ export class WaitService {
         });
         return;
       }
-      this.touchActivity();
       this.startWaitTaskRequest(session, envelope.request.id, params.waitTask!);
       return;
     }
-    this.touchActivity();
     this.inFlight++;
     try {
       let result: unknown;
@@ -877,6 +888,11 @@ export class WaitService {
             );
           }
         }
+        // Production requests have no external authorizer: validate ownership
+        // against the binding profile, task record and existing registration
+        // before any inbox/observer state is touched.
+        await this.validateRegistrationOwnership(registration);
+        await this.assertRegistrationConflictFree(registration);
         try {
           await writeTaskObservationRegistration(registration, { stateDir: this.paths.stateDir });
         } catch (error) {
@@ -886,6 +902,7 @@ export class WaitService {
           );
         }
         result = await this.observer.registerObservation(registration);
+        this.touchActivity();
         this.notifyWorkChanged();
       } else if (envelope.request.method === "startTask") {
         this.assertCliClient(session);
@@ -895,11 +912,13 @@ export class WaitService {
           );
         }
         result = await this.startTaskOperation(session, params.startTask!);
+        this.touchActivity();
       } else if (envelope.request.method === "taskStatus"
         || envelope.request.method === "taskCancel"
         || envelope.request.method === "taskAck") {
         this.assertCliClient(session);
         result = await this.taskOperation(session, envelope.request.method, params.taskRef!);
+        if (envelope.request.method !== "taskStatus") this.touchActivity();
       } else if (envelope.request.method === "listDeliverableEvents"
         || envelope.request.method === "beginDelivery"
         || envelope.request.method === "reportDelivery") {
@@ -915,6 +934,7 @@ export class WaitService {
         }
       } else {
         const scope = params.scope ?? {};
+        this.assertListScope(session.hello, scope);
         try {
           if (this.authorizeScope) await this.authorizeScope(session.hello!, scope, envelope.request.method);
         } catch (error) {
@@ -1037,6 +1057,90 @@ export class WaitService {
     }
   }
 
+  /**
+   * Non-CLI list callers (plugin MCP and hooks) share the per-user service
+   * token and do not carry an independently verifiable session identity, so
+   * the service cannot prove a caller's claimed session. It does require a
+   * complete workspaceId/binding/sessionId scope so partial filters can never
+   * dump every workspace/session, and exact matching prevents cross-scope
+   * rows from being returned.
+   */
+  private assertListScope(hello: WaitServiceHello | undefined, scope: WaitServiceScope): void {
+    const clientType = hello?.clientType;
+    if (clientType !== "mcp" && clientType !== "hook") return;
+    if (!scope.workspaceId || !scope.binding || !scope.sessionId) {
+      throw new WaitServiceError(
+        "SERVICE_FORBIDDEN",
+        "MCP and hook list requests require a complete workspaceId, binding and sessionId scope",
+      );
+    }
+  }
+
+  private async validateRegistrationOwnership(registration: TaskObservationRegistration): Promise<TaskOperationRuntime> {
+    const runtime = await this.runtimeForTask(registration.profilePath);
+    const config = runtime.config;
+    const profileBinding = config.bindingName ?? config.workspaceId;
+    const registrationBinding = registration.bindingName ?? registration.workspaceId;
+    if (config.workspaceId !== registration.workspaceId || profileBinding !== registrationBinding) {
+      throw new WaitServiceError(
+        "TASK_SCOPE_MISMATCH",
+        "Task observation registration does not match the binding profile scope",
+      );
+    }
+    let record: TaskRecord;
+    try {
+      record = await runtime.tasks.record(registration.jobId);
+    } catch (error) {
+      if (error instanceof WaitServiceError || error instanceof RemoteAgentError) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw new WaitServiceError(
+        "SERVICE_OBSERVATION_FAILED",
+        `Could not read the task record for ownership validation: ${message}`,
+      );
+    }
+    // TaskService records the binding identity (WorkspaceConfig.identity) as
+    // their local workspace ownership key, not the profile workspaceId.
+    if (record.workspaceId !== runtime.config.identity || record.sessionId !== registration.sessionId) {
+      throw new WaitServiceError(
+        "TASK_SCOPE_MISMATCH",
+        "Task observation registration does not match the task record owner",
+      );
+    }
+    return runtime;
+  }
+
+  private async assertRegistrationConflictFree(registration: TaskObservationRegistration): Promise<void> {
+    this.observer.assertRegistrationCompatible(registration);
+    const inbox = await readTaskObservations({ stateDir: this.paths.stateDir });
+    const existing = inbox.registrations.find(item => item.registrationId === registration.registrationId);
+    if (existing && JSON.stringify(existing) !== JSON.stringify(registration)) {
+      throw new WaitServiceError(
+        "SERVICE_REGISTRATION_CONFLICT",
+        "A different task observation registration already exists for this task",
+      );
+    }
+  }
+
+  /** Hourly maintenance rides along with service-hosted CLI operations; it
+   * must never block or fail the requested task/transfer action. */
+  private async runMaintenance(runtime: { maintain?(): Promise<unknown> }): Promise<void> {
+    if (typeof runtime.maintain !== "function") return;
+    try {
+      await runtime.maintain();
+    } catch {
+      // A maintenance failure is already recorded by MaintenanceService when
+      // applicable; the requested operation continues regardless.
+    }
+  }
+
+  private async maintainForCli(
+    session: ConnectionSession,
+    runtime: { maintain?(): Promise<unknown> },
+  ): Promise<void> {
+    if (session.hello?.clientType !== "cli") return;
+    await this.runMaintenance(runtime);
+  }
+
   private async runtimeForTask(profilePath: string): Promise<TaskOperationRuntime> {
     try {
       return await this.runtimeCache.get(profilePath);
@@ -1076,6 +1180,7 @@ export class WaitService {
       intent,
       createdAt: record.createdAt,
     });
+    await this.assertRegistrationConflictFree(registration);
     try {
       await writeTaskObservationRegistration(registration, { stateDir: this.paths.stateDir });
     } catch (error) {
@@ -1166,6 +1271,9 @@ export class WaitService {
     const record = typeof runtime.start === "function"
       ? await runtime.start(request)
       : await runtime.tasks.start(request);
+    // Policy-rejected or failed starts are error paths and must not create
+    // maintenance state for a task that never started.
+    await this.runMaintenance(runtime);
     const intent = params.intent ?? DEFAULT_TASK_INTENT;
     const observation = await this.writeAndObserveRegistration(runtime, profilePath, record, params.sessionId, intent);
     this.notifyWorkChanged();
@@ -1192,6 +1300,7 @@ export class WaitService {
       binding: runtime.config.bindingName ?? runtime.config.workspaceId,
       sessionId: record.sessionId,
     }, method);
+    await this.runMaintenance(runtime);
     if (method === "taskStatus") return runtime.tasks.status(ref.jobId);
     if (method === "taskCancel") return runtime.tasks.cancel(ref.jobId);
     await runtime.tasks.acknowledge(ref.jobId, ref.sessionId);
@@ -1224,6 +1333,7 @@ export class WaitService {
       binding: runtime.config.bindingName ?? runtime.config.workspaceId,
       sessionId: record.sessionId,
     }, "waitTask");
+    await this.runMaintenance(runtime);
     const intent = params.intent ?? DEFAULT_TASK_INTENT;
     await this.ensureTaskObservation(runtime, profilePath, record, params.sessionId, intent);
     abortIfNeeded();
@@ -1319,6 +1429,7 @@ export class WaitService {
     }
     const runtime = await this.transferManager.runtimeFor(params.profilePath);
     await this.authorizeTransferScope(session, runtime, params.sessionId, "transferStart");
+    await this.maintainForCli(session, runtime);
     const background = params.background ?? session.hello?.clientType === "mcp";
     const request = this.transferRequest(params);
     let outcome: TransferOutcome;
@@ -1350,6 +1461,7 @@ export class WaitService {
   ): Promise<WaitServiceTransferWaitResult> {
     const runtime = await this.transferManager.runtimeFor(params.profilePath);
     await this.authorizeTransferScope(session, runtime, params.sessionId, "transferWait");
+    await this.maintainForCli(session, runtime);
     await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
     const waited = await driveTransfer(runtime.transfers, params.sessionId, params.transferId, {
       ...(params.budgetMs !== undefined ? { budgetMs: params.budgetMs } : {}),
@@ -1368,6 +1480,7 @@ export class WaitService {
   ): Promise<Record<string, unknown> & TransferOutcome> {
     const runtime = await this.transferManager.runtimeFor(params.profilePath);
     await this.authorizeTransferScope(session, runtime, params.sessionId, "transferStatus");
+    await this.maintainForCli(session, runtime);
     await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
     return runtime.transfers.status(params.sessionId, params.transferId);
   }
@@ -1379,6 +1492,7 @@ export class WaitService {
   ): Promise<TransferOutcome> {
     const runtime = await this.transferManager.runtimeFor(params.profilePath);
     await this.authorizeTransferScope(session, runtime, params.sessionId, "transferResume");
+    await this.maintainForCli(session, runtime);
     await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
     const outcome = await runtime.transfers.resume(
       params.sessionId,
@@ -1397,6 +1511,7 @@ export class WaitService {
   ): Promise<TransferOutcome> {
     const runtime = await this.transferManager.runtimeFor(params.profilePath);
     await this.authorizeTransferScope(session, runtime, params.sessionId, "transferCancel");
+    await this.maintainForCli(session, runtime);
     await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
     const outcome = await runtime.transfers.cancel(params.sessionId, params.transferId);
     this.notifyWorkChanged();
@@ -1409,6 +1524,7 @@ export class WaitService {
   ): Promise<{ acknowledged: boolean; transferId: string; state: string }> {
     const runtime = await this.transferManager.runtimeFor(params.profilePath);
     await this.authorizeTransferScope(session, runtime, params.sessionId, "transferAck");
+    await this.maintainForCli(session, runtime);
     const result = await runtime.transfers.acknowledge(params.sessionId, params.transferId);
     await this.transferManager.clearRegistration(params.transferId);
     this.notifyWorkChanged();
@@ -1603,6 +1719,7 @@ export class WaitService {
     claim: WaitServiceDeliveryClaimParams,
   ): Promise<WaitServiceDeliveryClaimResult> {
     const claimed = await claimCompletionEventDeliveries(claim, this.deliveryOptions());
+    this.touchActivity();
     const eventIds = claimed.map(event => event.eventId);
     if (session.closed || session.socket.destroyed) {
       // The connection dropped while the attempt was being persisted; reconcile immediately
@@ -1625,7 +1742,16 @@ export class WaitService {
     session: ConnectionSession,
     report: WaitServiceDeliveryReportParams,
   ): Promise<WaitServiceDeliveryReportResult> {
+    for (const owner of this.deliveryOwners.values()) {
+      if (owner.requestId === report.requestId && owner.connection !== session) {
+        throw new WaitServiceError(
+          "SERVICE_FORBIDDEN",
+          "A delivery report may only be sent by the extension connection that claimed the attempt",
+        );
+      }
+    }
     const result = await reportCompletionEventDelivery(report, this.deliveryOptions());
+    this.touchActivity();
     for (const eventId of result.eventIds) {
       const owner = this.deliveryOwners.get(eventId);
       if (owner && owner.requestId === report.requestId) this.deliveryOwners.delete(eventId);
@@ -1683,6 +1809,7 @@ export class WaitService {
     this.state = "stopping";
     const force = params.force === true;
     const drain = params.drain === true;
+    if (drain && !force) this.draining = true;
     await this.writeMessage(session.socket, {
       type: "response",
       id,
@@ -1734,6 +1861,7 @@ export class WaitService {
   private beginShutdown(options: { force: boolean; drain?: boolean; timeoutMs?: number }): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.state = "stopping";
+    if (options.drain && !options.force) this.draining = true;
     this.clearIdleTimer();
     this.clearHeartbeatTimer();
     this.shutdownPromise = this.runShutdown(options)
@@ -1755,20 +1883,10 @@ export class WaitService {
     }
   }
 
-  private async runShutdown(options: { force: boolean; drain?: boolean; timeoutMs?: number }): Promise<void> {
-    const force = options.force;
-    const stopReason = new WaitServiceError("SERVICE_STOPPING", "The shared wait service is stopping");
-    this.transferManager.stopScanning();
-    const stopDriversEarly = !options.drain || force
-      ? this.transferManager.abortDrivers(stopReason, force ? 500 : 1500)
-      : Promise.resolve();
-    await Promise.all([
-      this.abortAllWaiters(stopReason, force ? 500 : 1500),
-      stopDriversEarly,
-    ]);
+  private async closeEndpointAndRegistry(fast: boolean): Promise<void> {
     let releaseLock: (() => Promise<void>) | undefined;
     try {
-      releaseLock = await acquireWaitServiceStartLock(this.paths, { timeoutMs: force ? 500 : 2000 }).catch(() => undefined);
+      releaseLock = await acquireWaitServiceStartLock(this.paths, { timeoutMs: fast ? 500 : 2000 }).catch(() => undefined);
       this.serverClosePromise = new Promise<void>(resolveClose => {
         try {
           this.server.close(() => resolveClose());
@@ -1785,26 +1903,46 @@ export class WaitService {
     } finally {
       if (releaseLock) await releaseLock().catch(() => undefined);
     }
+  }
 
-    if (!force) {
-      await this.waitForInFlight();
-      if (options.drain) {
-        await this.waitForWorkloadIdle(options.timeoutMs);
-        await this.transferManager.abortDrivers(stopReason, 1500);
-      }
-      await this.observer.stop({ force: false, timeoutMs: 500 }).catch(() => undefined);
-      await this.runtimeCache.closeAll().catch(() => undefined);
-      await this.transferManager.close().catch(() => undefined);
-      for (const socket of this.sockets) socket.end();
-      await this.awaitServerClosed(2000, true);
-    } else {
-      await this.transferManager.abortDrivers(stopReason, 500);
+  private async runShutdown(options: { force: boolean; drain?: boolean; timeoutMs?: number }): Promise<void> {
+    const force = options.force;
+    const drain = options.drain === true && !force;
+    const stopReason = new WaitServiceError("SERVICE_STOPPING", "The shared wait service is stopping");
+    this.transferManager.stopScanning();
+    const stopDriversEarly = !drain
+      ? this.transferManager.abortDrivers(stopReason, force ? 500 : 1500)
+      : Promise.resolve();
+    await Promise.all([
+      this.abortAllWaiters(stopReason, force ? 500 : 1500),
+      stopDriversEarly,
+    ]);
+
+    if (force) {
+      await this.closeEndpointAndRegistry(true);
       await this.observer.stop({ force: true }).catch(() => undefined);
       await this.runtimeCache.closeAll().catch(() => undefined);
       await this.transferManager.close().catch(() => undefined);
       for (const socket of this.sockets) socket.destroy();
       await this.awaitServerClosed(500, false);
+      return;
     }
+
+    // Graceful/drain shutdown: keep the listener and registry alive while
+    // in-flight requests and (for --drain) observed workload settle; the
+    // stopping state guard rejects new tasks. Only then release the endpoint
+    // and registry so ensure cannot start a concurrent second instance.
+    await this.waitForInFlight();
+    if (drain) {
+      await this.waitForWorkloadIdle(options.timeoutMs);
+      await this.transferManager.abortDrivers(stopReason, 1500);
+    }
+    await this.observer.stop({ force: false, timeoutMs: 500 }).catch(() => undefined);
+    await this.runtimeCache.closeAll().catch(() => undefined);
+    await this.transferManager.close().catch(() => undefined);
+    await this.closeEndpointAndRegistry(false);
+    for (const socket of this.sockets) socket.end();
+    await this.awaitServerClosed(2000, true);
   }
 
   private async awaitServerClosed(timeoutMs: number, destroyOnTimeout: boolean): Promise<void> {

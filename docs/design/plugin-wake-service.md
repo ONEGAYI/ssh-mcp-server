@@ -169,7 +169,7 @@ CLI ssh-mcp-job
 
 1. MCP `remote_bash` 或 CLI `run`/`start` 完成远端 `task_register` + `task_start` 并写本机任务记录后，向 `~/.ssh-mcp-agent/service/inbox/` 写一个任务观察登记（含绑定 profile 路径、`workspaceId`、`bindingName`（若有）、`sessionId`、`jobId`、`intent`、创建时间、稳定登记 id）；若服务正在运行，在同一操作中经 IPC 注册（失败或服务忙时依赖 inbox 持久文件并返回可观察 warning/状态）。
 2. 插件 hook 或 CLI `ensure` 拉起服务；服务读取 inbox（每 1 秒扫描），按绑定加载配置并与既有 `TaskService`/远端执行器交互，轮询任务状态与输出偏移（复用现有 `TaskService.wait` 逻辑）；连接失败按 500ms–8s 指数退避。
-3. 任务到达终态后，服务写本地完成记录与完成事件（含 schemaVersion、稳定 64 位十六进制 `eventId`、`jobId`、`workspaceId`、`binding`、`sessionId`、`intent`、最多 200 字符命令预览、状态、退出码/原因、耗时、完成时间、输出与 ack 提示），更新唤醒账本为 `pending`。事件按稳定 `eventId` 幂等，不重复生成。
+3. 任务到达终态后，服务写本地完成记录与完成事件（含 schemaVersion、稳定 64 位十六进制 `eventId`、`jobId`、`workspaceId`、`binding`、`sessionId`、`intent`、最多 200 字符命令预览、状态、退出码/原因、耗时、完成时间、输出与 ack 提示），更新唤醒账本为 `pending`。事件按稳定 `eventId` 幂等，不重复生成。`eventId` 沿用 `TaskService.status()` 的派生 `sha256(JSON.stringify([workspaceId, jobId, state, completedAt]))`；其中派生首项历史上标记为 `workspaceId`，实际是绑定本地身份 `WorkspaceConfig.identity` 而非 profile 的 `workspaceId`，规则保持不变以兼容既有事件。
 4. 扩展进程轮询服务可投递事件，服务将可投递事件按会话分组；扩展按 2 秒短窗合并后调用 `sessions.sendToSession`，投递前持久化尝试（`requestId`/`attemptAt`），接受后写 `delivered`（含 `inputId`/`commandId` 回执标识），可重试拒绝按有界退避（1s–30s）重试，最多 5 次；未知结果/未回报尝试转为待恢复且不自动重发。
 5. 若事件在 5 分钟投递窗口内无法送达（扩展未授权、会话不可达、会话已删除等），保留在账本并转为 `deferred` 待恢复；不阻止服务空闲退出，不向其他会话转发；下一次 `UserPromptSubmit` 或 `remote_pending` 读取账本并注入未确认结果。
 6. 任务终态后的 `remote_ack` 仍由现有工具/CLI 完成；只有 ack 后才从待处理语义中移除并确认事件，避免“只打印结果不等于已处理”。任务在完成事件可投递前已被 ack 时抑制/确认对应唤醒事件。

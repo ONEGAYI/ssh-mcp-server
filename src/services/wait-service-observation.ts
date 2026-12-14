@@ -55,6 +55,8 @@ export interface ObservationClock {
 export interface ObservationTaskService {
   status(jobId: string): Promise<RemoteTask>;
   record(jobId: string): Promise<TaskRecord>;
+  /** Replay an unconfirmed register-then-execute startup once; real TaskService implements this. */
+  reconcile?(jobId: string): Promise<void>;
 }
 
 export interface ObservationRuntime {
@@ -108,6 +110,7 @@ interface ObservationEntry {
   ackIssue?: EntryIssue;
   eventId?: string;
   terminal: boolean;
+  reconciled?: boolean;
   retryDelayMs: number;
   inFlight: boolean;
   timer?: NodeJS.Timeout;
@@ -216,6 +219,8 @@ function completedAtIso(task: RemoteTask, nowMs: number): string {
   return new Date(nowMs).toISOString();
 }
 
+/** `workspaceIdentity` is WorkspaceConfig.identity (the binding-local task
+ * ownership identity), not the profile workspaceId field. */
 function taskEventIdFor(workspaceIdentity: string, task: RemoteTask): string {
   if (typeof task.eventId === "string" && /^[0-9a-f]{64}$/.test(task.eventId)) return task.eventId;
   return createHash("sha256")
@@ -525,15 +530,24 @@ export class TaskObservationEngine {
     return result("observing", true);
   }
 
-  async registerObservation(registrationInput: TaskObservationRegistration): Promise<WaitServiceRegisterTaskResult> {
+  /** Reject a different payload for an already observed stable registration id
+   * before the caller writes inbox state. */
+  assertRegistrationCompatible(registrationInput: TaskObservationRegistration): void {
     const registration = parseTaskObservationRegistration(registrationInput);
     if (!registration) throw new WaitServiceError("SERVICE_INVALID_PARAMS", "Invalid task observation registration");
     const existing = this.entries.get(registration.registrationId);
+    if (existing && JSON.stringify(existing.registration) !== JSON.stringify(registration)) {
+      existing.issue = { code: "REGISTRATION_CONFLICT", message: "A different registration exists for this task identifier" };
+      throw new WaitServiceError("SERVICE_REGISTRATION_CONFLICT", "A different registration already watches this task");
+    }
+  }
+
+  async registerObservation(registrationInput: TaskObservationRegistration): Promise<WaitServiceRegisterTaskResult> {
+    const registration = parseTaskObservationRegistration(registrationInput);
+    if (!registration) throw new WaitServiceError("SERVICE_INVALID_PARAMS", "Invalid task observation registration");
+    this.assertRegistrationCompatible(registration);
+    const existing = this.entries.get(registration.registrationId);
     if (existing) {
-      if (JSON.stringify(existing.registration) !== JSON.stringify(registration)) {
-        existing.issue = { code: "REGISTRATION_CONFLICT", message: "A different registration exists for this task identifier" };
-        throw new WaitServiceError("SERVICE_REGISTRATION_CONFLICT", "A different registration already watches this task");
-      }
       return {
         registered: true,
         registrationId: registration.registrationId,
@@ -630,6 +644,44 @@ export class TaskObservationEngine {
     }
     if (this.stopping) return { nextDelayMs: this.pollIntervalMs };
 
+    const profileBinding = runtime.config.bindingName ?? runtime.config.workspaceId;
+    const registrationBinding = registration.bindingName ?? registration.workspaceId;
+    if (runtime.config.workspaceId !== registration.workspaceId || profileBinding !== registrationBinding) {
+      const message = `Registration scope (${registration.workspaceId}/${registrationBinding}) does not match the binding profile (${runtime.config.workspaceId}/${profileBinding})`;
+      entry.issue = { code: "REGISTRATION_SCOPE_MISMATCH", message };
+      entry.lastError = message;
+      this.recordError(new WaitServiceError("REGISTRATION_SCOPE_MISMATCH", message), "REGISTRATION_SCOPE_MISMATCH");
+      return { nextDelayMs: this.nextFailureDelay(entry) };
+    }
+    let record: TaskRecord;
+    try {
+      record = await runtime.tasks.record(registration.jobId);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "TASK_SCOPE_MISMATCH") {
+        const message = `Task record does not match this binding workspace: ${boundedMessage(error)}`;
+        entry.issue = { code: "TASK_SCOPE_MISMATCH", message };
+        entry.lastError = message;
+        this.recordError(error, "TASK_SCOPE_MISMATCH");
+      } else {
+        entry.issue = {
+          code: "TASK_RECORD_MISSING",
+          message: `Task record is missing or invalid (${code ?? "TASK_RECORD_MISSING"}): ${boundedMessage(error)}`,
+        };
+        entry.lastError = entry.issue.message;
+        this.recordError(error, "TASK_RECORD_MISSING");
+      }
+      return { nextDelayMs: this.nextFailureDelay(entry) };
+    }
+    if (record.workspaceId !== runtime.config.identity || record.sessionId !== registration.sessionId) {
+      const message = "Task record belongs to a different workspace or session than the observation registration";
+      entry.issue = { code: "TASK_SCOPE_MISMATCH", message };
+      entry.lastError = message;
+      this.recordError(new WaitServiceError("TASK_SCOPE_MISMATCH", message), "TASK_SCOPE_MISMATCH");
+      return { nextDelayMs: this.nextFailureDelay(entry) };
+    }
+    if (this.stopping) return { nextDelayMs: this.pollIntervalMs };
+
     const taskDirectory = taskDirectoryFor(runtime.config, registration.jobId);
     const ack = await readAckFile(taskDirectory, registration.jobId);
     if (ack.state === "invalid") {
@@ -643,6 +695,26 @@ export class TaskObservationEngine {
       await removeTaskObservationRegistration(registration.registrationId, { stateDir: this.paths.stateDir });
       this.finishEntry(entry);
       return "done";
+    }
+    if (this.stopping) return { nextDelayMs: this.pollIntervalMs };
+
+    if (!entry.reconciled) {
+      const reconcile = runtime.tasks.reconcile;
+      if (typeof reconcile === "function") {
+        try {
+          await reconcile.call(runtime.tasks, registration.jobId);
+          entry.reconciled = true;
+        } catch (error) {
+          const code = errorCode(error);
+          const message = `Task startup reconcile failed (${code ?? "START_RECONCILE_FAILED"}): ${boundedMessage(error)}`;
+          entry.issue = { code: "START_RECONCILE_FAILED", message };
+          entry.lastError = message;
+          this.recordError(error, "START_RECONCILE_FAILED");
+          return { nextDelayMs: this.nextFailureDelay(entry) };
+        }
+      } else {
+        entry.reconciled = true;
+      }
     }
     if (this.stopping) return { nextDelayMs: this.pollIntervalMs };
 
@@ -700,7 +772,6 @@ export class TaskObservationEngine {
     if (this.stopping) return { nextDelayMs: this.pollIntervalMs };
 
     try {
-      const record = await runtime.tasks.record(registration.jobId);
       const completedAt = completedAtIso(task, this.clock.now());
       const eventId = taskEventIdFor(runtime.config.identity, task);
       const state = task.state as CompletionEventState;

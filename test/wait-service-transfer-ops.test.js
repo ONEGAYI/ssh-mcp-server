@@ -578,7 +578,7 @@ it('active transfers block idle exit and service list reports scoped transfer su
       const alive = await client.status();
       assert.ok(alive.activeTransfers >= 1, 'active transfer must block idle exit');
       assert.equal(service.status.pid, process.pid);
-      const scoped = await client.list({ sessionId: 'session-a' });
+      const scoped = await client.list({ workspaceId: 'ws-idle', binding: 'alpha', sessionId: 'session-a' });
       assert.deepEqual(scoped.tasks, []);
       assert.deepEqual(scoped.events, []);
       assert.ok(Array.isArray(scoped.transfers) && scoped.transfers.length >= 1);
@@ -587,7 +587,7 @@ it('active transfers block idle exit and service list reports scoped transfer su
       assert.equal(summary.binding, 'alpha');
       assert.equal(summary.direction, 'upload');
       assert.equal(summary.driverRunning, true);
-      const other = await client.list({ sessionId: 'session-other' });
+      const other = await client.list({ workspaceId: 'ws-idle', binding: 'alpha', sessionId: 'session-other' });
       assert.equal(other.transfers, undefined);
       await waitUntil(async () => (await remote.state(transferId)).state === 'completed', 8000);
       client.close();

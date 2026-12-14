@@ -21,12 +21,15 @@ import {
   type TransferServiceRegistration,
 } from "./wait-service-transfer-registry.js";
 import { writeTransferState } from "./transfer-state.js";
+import { MaintenanceService } from "./maintenance.js";
 import type { WaitServiceScope } from "./wait-service-protocol.js";
 
 export interface TransferOperationRuntime {
   config: WorkspaceConfig;
   transfers: TransferService;
   close(): void;
+  /** Optional hourly-maintenance seam restored for service-hosted CLI transfer commands. */
+  maintain?(): Promise<unknown>;
 }
 
 export interface TransferRuntimeFactoryHelpers {
@@ -106,6 +109,7 @@ async function defaultTransferRuntimeFactory(
     config: runtime.config,
     transfers,
     close: () => runtime.close(),
+    maintain: () => new MaintenanceService(runtime.config, runtime.remote).maybeMaintain().catch(() => undefined),
   };
 }
 

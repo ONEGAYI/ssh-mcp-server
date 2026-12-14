@@ -187,6 +187,8 @@ it('MCP start with no service stays explicitly recoverable and a later service e
       }, 3000);
       transferId = started.transferId;
       assert.equal(started.state, 'preparing');
+      assert.equal(started.driverRunning, false);
+      assert.equal(started.resumeRequired, true);
       const registrations = await readTransferServiceRegistrations({ stateDir: h.stateDir });
       assert.ok(registrations.registrations.some(entry => entry.transferId === transferId));
       assert.equal(await h.pathExists(join(h.transferDir(transferId), 'driver.json')), false);

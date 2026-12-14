@@ -327,14 +327,15 @@ it('accepts validated, authorized and idempotent IPC registerTask calls and star
       assert.equal(first.status, 'observing');
       assert.equal(first.observing, true);
       assert.deepEqual(await readdir(join(stateDir, 'inbox')), [`${registration.registrationId}.json`]);
-      await waitUntil(async () => (await mcp.list()).tasks.some(task => task.jobId === record.jobId && task.state === 'running'));
+      const mcpScope = { workspaceId: 'ws-obs', binding: 'alpha', sessionId: 'sess-1' };
+      await waitUntil(async () => (await mcp.list(mcpScope)).tasks.some(task => task.jobId === record.jobId && task.state === 'running'));
 
       const duplicate = await mcp.registerTask(registration);
       assert.equal(duplicate.registered, true);
       assert.equal(duplicate.status, 'already-observing');
       assert.equal(duplicate.observing, true);
       assert.deepEqual(await readdir(join(stateDir, 'inbox')), [`${registration.registrationId}.json`]);
-      assert.equal((await mcp.list()).tasks.filter(task => task.jobId === record.jobId).length, 1);
+      assert.equal((await mcp.list(mcpScope)).tasks.filter(task => task.jobId === record.jobId).length, 1);
 
       await assert.rejects(
         mcp.request('registerTask', { ...registration, unexpected: true }),

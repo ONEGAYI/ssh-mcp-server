@@ -466,14 +466,19 @@ export async function cleanupStaleStartLock(lockPath: string, staleMs = WAIT_SER
   } catch (error) {
     return false;
   }
-  let stale = Date.now() - lockStat.mtimeMs > staleMs;
+  let stale = false;
   try {
     const parsed = JSON.parse(await readFile(lockPath, "utf8")) as { pid?: unknown };
-    if (typeof parsed?.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0 && !isProcessAlive(parsed.pid)) {
-      stale = true;
+    if (typeof parsed?.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
+      // A live holder protects its lock regardless of file age; only a dead
+      // owner is stale. Missing/unreadable lock metadata falls back to age.
+      stale = !isProcessAlive(parsed.pid);
+    } else {
+      stale = Date.now() - lockStat.mtimeMs > staleMs;
     }
   } catch {
     // An unreadable lock is judged by age only.
+    stale = Date.now() - lockStat.mtimeMs > staleMs;
   }
   if (!stale) return false;
   try {

@@ -643,7 +643,11 @@ export async function runPluginSessionStartInput(
   };
   const outcomes = await Promise.all(discovery.bindings.map(async binding => {
     try {
-      const result = await sessionStartContext(binding.profilePath, "zcode", normalized, deps.openRuntime);
+      // Parallel multi-binding reads must never reconfigure or disconnect the
+      // process-wide SSH singleton; each profile gets its own isolated runtime.
+      const result = await sessionStartContext(
+        binding.profilePath, "zcode", normalized, deps.openRuntime, { isolated: true },
+      );
       const text = extractSessionContextText(result);
       return text ? { binding, text } : undefined;
     } catch (error) {

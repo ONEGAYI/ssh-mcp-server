@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import type { RemoteTask, TaskRecord, TaskRequest } from "./task-service.js";
 import type { ObservationRuntime, ObservationTaskService } from "./wait-service-observation.js";
 import { createWorkspaceRuntime } from "./workspace-runtime.js";
+import { MaintenanceService } from "./maintenance.js";
 
 /**
  * Task-operation runtime contract for CLI task commands (#68).
@@ -31,12 +32,20 @@ export interface TaskOperationRuntime extends ObservationRuntime {
   tasks: TaskOperationTaskService;
   /** Policy/whitelist wrapper exposed by createWorkspaceRuntime; preferred over tasks.start. */
   start?(request: TaskRequest): Promise<TaskRecord>;
+  /** Optional hourly-maintenance seam restored for service-hosted CLI task commands. */
+  maintain?(): Promise<unknown>;
 }
 
 export type TaskOperationRuntimeFactory = (profilePath: string) => Promise<TaskOperationRuntime>;
 
 export function defaultTaskOperationRuntimeFactory(): TaskOperationRuntimeFactory {
-  return profilePath => createWorkspaceRuntime(profilePath, { isolated: true });
+  return async profilePath => {
+    const runtime = await createWorkspaceRuntime(profilePath, { isolated: true });
+    return {
+      ...runtime,
+      maintain: () => new MaintenanceService(runtime.config, runtime.remote).maybeMaintain().catch(() => undefined),
+    };
+  };
 }
 
 export function taskRuntimeCacheKey(profilePath: string): string {

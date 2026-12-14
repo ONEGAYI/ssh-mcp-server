@@ -17,8 +17,10 @@ import {
  * Files live in `~/.ssh-mcp-agent/service/events/<eventId>.json` (0600, atomic
  * temp-file + rename) and use a strict schemaVersion 1 shape. `eventId` is
  * always produced by TaskService.status() from
- * sha256(JSON.stringify([workspaceId, jobId, state, completedAt])) and is
- * written once; delivery progress is updated in place without changing the
+ * sha256(JSON.stringify([workspaceId, jobId, state, completedAt])) — here
+ * `workspaceId` in that historical derivation is the binding-local identity
+ * (WorkspaceConfig.identity), not the event's profile workspaceId field — and
+ * is written once; delivery progress is updated in place without changing the
  * completion identity. `commandPreview` is bounded and never contains env,
  * stdout or stderr.
  *

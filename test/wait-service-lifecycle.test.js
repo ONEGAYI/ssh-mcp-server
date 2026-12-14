@@ -82,13 +82,14 @@ it('reuses the service inside the idle window and exits gracefully at expiry wit
     const status = await client.status();
     assert.equal(status.serviceId, service.serviceId);
 
-    // The request at +4m moved the idle deadline to +9m, past the original +5m exit.
-    clock.advance(1 * 60 * 1000 + 30 * 1000); // +5m30s
+    // A read-only status request inside the idle window reuses the instance
+    // but must not move the original +5m idle deadline.
+    clock.advance(30 * 1000); // +4m30s
     await flush();
     assert.equal(await probeWaitServiceEndpoint(paths.endpoint), true);
     assert.equal((await stat(paths.registryPath)).isFile(), true);
 
-    clock.advance(3 * 60 * 1000 + 30 * 1000 + 1); // +9m00.001s: idle deadline passed
+    clock.advance(30 * 1000 + 1); // +5m00.001s: original idle deadline passed
     await Promise.race([
       service.whenClosed,
       realDelay(1500).then(() => { throw new Error('service did not exit on idle expiry'); }),

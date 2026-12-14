@@ -226,8 +226,8 @@ it('validates request envelopes, scopes and CLI-only stop authorization', async 
     const token = (await readFile(paths.tokenPath, 'utf8')).trim();
     const mcp = await rawExchange(paths.endpoint, [
       { ...hello({ token }), clientType: 'mcp' },
-      { type: 'request', id: 'a', method: 'list', params: { sessionId: 'session-allowed' } },
-      { type: 'request', id: 'b', method: 'list', params: { sessionId: 'session-other' } },
+      { type: 'request', id: 'a', method: 'list', params: { workspaceId: 'ws-a', binding: 'alpha', sessionId: 'session-allowed' } },
+      { type: 'request', id: 'b', method: 'list', params: { workspaceId: 'ws-a', binding: 'alpha', sessionId: 'session-other' } },
       { type: 'request', id: 'c', method: 'list', params: { unknown: true } },
       { type: 'request', id: 'd', method: 'status', params: { extra: 1 } },
       { type: 'request', id: 'e', method: 'stop', params: {} },

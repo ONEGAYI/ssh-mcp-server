@@ -231,18 +231,26 @@ it('remote_service reports a running service status and scopes list calls by bin
       scope: { workspaceId: 'ws-alpha', binding: 'alpha', sessionId: 'sess-scope' },
     }]);
 
-    // Explicit binding (workspaceId) and sessionId override the request metadata.
+    // Explicit binding (workspaceId) and a matching sessionId are accepted,
+    // while a conflicting sessionId cannot read another session through list.
     const overrideReply = await client.callTool({
       name: 'remote_service',
-      arguments: { action: 'list', binding: 'ws-alpha', sessionId: 'sess-explicit' },
-      _meta: { session_id: 'sess-meta-ignored', workspace_path: root },
+      arguments: { action: 'list', binding: 'ws-alpha', sessionId: 'sess-scope' },
+      _meta: rootMeta,
     });
     assert.equal(overrideReply.isError, undefined, overrideReply.content?.[0]?.text);
     assert.deepEqual(observed[1], {
       clientType: 'mcp',
       method: 'list',
-      scope: { workspaceId: 'ws-alpha', binding: 'alpha', sessionId: 'sess-explicit' },
+      scope: { workspaceId: 'ws-alpha', binding: 'alpha', sessionId: 'sess-scope' },
     });
+    const conflictReply = await client.callTool({
+      name: 'remote_service',
+      arguments: { action: 'list', binding: 'ws-alpha', sessionId: 'sess-explicit' },
+      _meta: rootMeta,
+    });
+    expectError(conflictReply, 'SESSION_SCOPE_MISMATCH');
+    assert.equal(observed.length, 2, 'conflicting session overrides never reach the service');
 
     const unknownReply = await client.callTool({ name: 'remote_service',
       arguments: { action: 'list', binding: 'unknown' }, _meta: rootMeta });

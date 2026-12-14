@@ -324,8 +324,15 @@ export class TransferService {
       Object.assign(error as Error, { transferId });
       throw error;
     }
+    let observedPlan: TransferDriverPlan | undefined;
+    try { observedPlan = await this.driverPlan(sessionId, transferId); } catch { observedPlan = undefined; }
+    const driverRunning = observedPlan?.running === true;
+    const resumeRequired = !driverRunning && (observedPlan
+      ? !observedPlan.terminal && !observedPlan.unknown
+      : true);
     return { transferId, direction, state: "preparing", path: record.remotePath, localPath,
       totalBytes: record.totalBytes, totalBytesKnown: record.totalBytesKnown, confirmedOffset: 0,
+      driverRunning, resumeRequired,
       message: "Durably registered locally; attach ssh-mcp-job transfer wait to this identifier for completion delivery" };
   }
 

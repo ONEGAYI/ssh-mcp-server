@@ -21,9 +21,13 @@ export const TASK_OBSERVATION_KIND = "task" as const;
  * The task completion eventId itself remains generated only by
  * TaskService.status() when a task reaches a terminal state:
  *   sha256(JSON.stringify([workspaceId, jobId, state, completedAt]))
- * This rule/version marker tells the wait service which derivation it must
- * keep consuming; it never authorizes inventing a different eventId and
- * does not reserve one at registration time.
+ * The historical "workspaceId" label above denotes the binding-local identity
+ * (WorkspaceConfig.identity), not the profile's workspaceId field: TaskService
+ * is constructed with config.identity for local task ownership. This rule and
+ * its string value stay unchanged for stored-registration compatibility; it
+ * tells the wait service which derivation it must keep consuming, never
+ * authorizes inventing a different eventId, and does not reserve one at
+ * registration time.
  */
 export const TASK_OBSERVATION_COMPLETION_EVENT_RULE = {
   version: 1,
