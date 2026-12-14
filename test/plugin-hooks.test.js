@@ -1,0 +1,228 @@
+import { it } from 'node:test';
+import assert from 'node:assert/strict';
+import { access, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { getWaitServiceStatus } from '../build/services/wait-service-admin.js';
+import {
+  countServiceHosts,
+  exists,
+  homeEnv,
+  isAlive,
+  makeRoot,
+  offlineTask,
+  parseHookOutput,
+  removeRoot,
+  runHook,
+  stopService,
+  waitNoServiceHosts,
+  waitUntil,
+  writeEvent,
+  writeInbox,
+  writeProfile,
+  writeSshConfig,
+} from './fixtures/plugin-hooks.mjs';
+
+async function withRoot(name, run) {
+  const root = await makeRoot(`plugin-hooks-${name}-`);
+  const { env, home, stateDir } = homeEnv(root);
+  try {
+    await run({ root, env, home, stateDir });
+  } finally {
+    await stopService(stateDir);
+    await removeRoot(root);
+  }
+}
+
+function stopInput(cwd, sessionId = 'session-own', extra = {}) {
+  return {
+    hook_event_name: 'Stop',
+    stop_hook_active: false,
+    last_assistant_message: 'done',
+    session_id: sessionId,
+    cwd,
+    ...extra,
+  };
+}
+
+function assertQuietNonBlocking(run, label = 'stop') {
+  assert.equal(run.status, 0, `${label}: ${run.stdout}\n${run.stderr}`);
+  const text = run.stdout.trim();
+  assert.ok(text === '' || text === '{}', `${label}: unexpected stdout ${JSON.stringify(run.stdout)}`);
+  const output = parseHookOutput(run, label);
+  assert.equal(output.decision, undefined, `${label}: Stop must never emit a blocking decision`);
+  assert.notEqual(output.continue, false, `${label}: Stop must not stop the continuation control`);
+  return output;
+}
+
+it('exits quickly without creating service state when there is no pending work', async () => {
+  await withRoot('stop-idle', async ({ root, env, home, stateDir }) => {
+    await writeSshConfig(root);
+    await writeProfile(root);
+    const run = runHook('stop', { input: stopInput(root), env });
+    assertQuietNonBlocking(run);
+    assert.ok(run.elapsedMs < 4000, `idle Stop hook should return quickly (${run.elapsedMs}ms)`);
+    assert.equal(await exists(join(home, '.ssh-mcp-agent')), false, 'idle Stop must not create the service state directory');
+    assert.equal(countServiceHosts(stateDir), 0);
+    await assert.rejects(access(join(root, '.zcode')), { code: 'ENOENT' });
+    await assert.rejects(access(join(root, '.codex')), { code: 'ENOENT' });
+  });
+});
+
+it('safely exits 0 for invalid input, non-Stop events, missing bindings and invalid binding files', async () => {
+  await withRoot('stop-invalid', async ({ root, env, home, stateDir }) => {
+    await writeSshConfig(root);
+    const cases = [
+      ['broken JSON', { rawInput: '{broken' }],
+      ['empty input', { rawInput: '' }],
+      ['oversized input', { rawInput: 'x'.repeat(1048577) }],
+      ['wrong event', { input: stopInput(root, 'session-own', { hook_event_name: 'UserPromptSubmit' }) }],
+      ['relative cwd', { input: { ...stopInput(root), cwd: 'relative/path' } }],
+      ['missing cwd', { input: { hook_event_name: 'Stop', session_id: 'session-own' } }],
+      ['missing session', { input: { hook_event_name: 'Stop', cwd: root } }],
+      ['no binding', { input: stopInput(root) }],
+    ];
+    for (const [label, args] of cases) {
+      const run = runHook('stop', { ...args, env });
+      assertQuietNonBlocking(run, label);
+    }
+    await assert.rejects(access(join(home, '.ssh-mcp-agent')), { code: 'ENOENT' });
+
+    await writeFile(join(root, '.ssh-mcp-workspace.alpha.json'), JSON.stringify({
+      workspaceId: 'ws-alpha', bindingName: 'wrong-name', connectionName: 'conn',
+      sshConfigFile: './ssh.json', remoteRoot: '/work', remoteStateDir: '/state', localStateDir: './state',
+    }));
+    await writeFile(join(root, '.ssh-mcp-workspace.broken.json'), '{bad json');
+    const invalid = runHook('stop', { input: stopInput(root), env });
+    assertQuietNonBlocking(invalid, 'invalid bindings');
+    assert.equal(await exists(join(home, '.ssh-mcp-agent')), false);
+    assert.equal(countServiceHosts(stateDir), 0);
+  });
+});
+
+it('ensures one detached service for local pending work, supports camelCase, ignores stop_hook_active and stays idempotent', async () => {
+  await withRoot('stop-task', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    const profile = await writeProfile(root, '.ssh-mcp-workspace.alpha.json', { workspaceId: 'ws-alpha' });
+    await offlineTask(profile, { sessionId: 'session-own', command: 'npm run build' });
+    const input = {
+      hook_event_name: 'Stop',
+      hookEventName: 'NotStop',
+      session_id: 'session-own',
+      sessionId: 'session-other',
+      stop_hook_active: true,
+      cwd: root,
+      last_assistant_message: 'done',
+    };
+    const first = runHook('stop', { input, env });
+    assertQuietNonBlocking(first, 'first stop');
+    assert.ok(first.elapsedMs < 12000, `first ensure took ${first.elapsedMs}ms`);
+    const registryPath = join(stateDir, 'service.json');
+    await waitUntil(() => exists(registryPath), 3000);
+    const registry = JSON.parse(await readFile(registryPath, 'utf8'));
+    assert.ok(isAlive(registry.pid), 'detached service stays alive after the hook exits');
+    const status = await getWaitServiceStatus({ stateDir });
+    assert.equal(status.running, true);
+    assert.equal(status.service.serviceId, registry.serviceId);
+
+    const second = runHook('stop', { input, env });
+    assertQuietNonBlocking(second, 'second stop');
+    assert.ok(second.elapsedMs < 8000, `second ensure took ${second.elapsedMs}ms`);
+    const registryAfter = JSON.parse(await readFile(registryPath, 'utf8'));
+    assert.equal(registryAfter.serviceId, registry.serviceId);
+    assert.equal(registryAfter.pid, registry.pid);
+    assert.equal(countServiceHosts(stateDir), 1, 'repeated Stop hooks keep one service process');
+    await assert.rejects(access(join(root, '.zcode')), { code: 'ENOENT' });
+
+    await stopService(stateDir);
+    await waitNoServiceHosts(stateDir, 4000);
+    assert.equal(countServiceHosts(stateDir), 0, 'no service host process may remain after cleanup');
+  });
+});
+
+it('accepts camelCase Stop fields when snake_case fields are absent', async () => {
+  await withRoot('stop-camel', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    const profile = await writeProfile(root);
+    await offlineTask(profile, { sessionId: 'session-own' });
+    const run = runHook('stop', {
+      input: { hookEventName: 'Stop', sessionId: 'session-own', cwd: root, stop_hook_active: true },
+      env,
+    });
+    assertQuietNonBlocking(run, 'camelCase stop');
+    await waitUntil(() => exists(join(stateDir, 'service.json')), 3000);
+    const status = await getWaitServiceStatus({ stateDir });
+    assert.equal(status.running, true);
+    await stopService(stateDir);
+    await waitNoServiceHosts(stateDir, 4000);
+  });
+});
+
+it('ensures service for a matching unfinished inbox registration', async () => {
+  await withRoot('stop-inbox', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    const profile = await writeProfile(root, '.ssh-mcp-workspace.alpha.json', { workspaceId: 'ws-alpha' });
+    await writeInbox(stateDir, profile, { sessionId: 'session-own', jobId: 'job-inbox-own', intent: 'inbox build' });
+    const run = runHook('stop', { input: stopInput(root), env });
+    assertQuietNonBlocking(run, 'inbox stop');
+    await waitUntil(() => exists(join(stateDir, 'service.json')), 3000);
+    const status = await getWaitServiceStatus({ stateDir });
+    assert.equal(status.running, true);
+    await stopService(stateDir);
+    await waitNoServiceHosts(stateDir, 4000);
+  });
+});
+
+it('ensures service for unconfirmed completion events in the ledger', async () => {
+  await withRoot('stop-events', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    const profile = await writeProfile(root);
+    await writeEvent(stateDir, profile, { sessionId: 'session-own', jobId: 'job-event-pending', intent: 'pending tests' });
+    await writeEvent(stateDir, profile, {
+      sessionId: 'session-own', jobId: 'job-event-deferred', intent: 'deferred tests',
+      delivery: { status: 'deferred', attempts: 2 },
+    });
+    const run = runHook('stop', { input: stopInput(root), env });
+    assertQuietNonBlocking(run, 'event stop');
+    await waitUntil(() => exists(join(stateDir, 'service.json')), 3000);
+    const status = await getWaitServiceStatus({ stateDir });
+    assert.equal(status.running, true);
+    await stopService(stateDir);
+    await waitNoServiceHosts(stateDir, 4000);
+  });
+});
+
+it('ignores work belonging to other sessions or bindings, and confirmed events', async () => {
+  await withRoot('stop-isolation', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    const alpha = await writeProfile(root, '.ssh-mcp-workspace.alpha.json', { workspaceId: 'ws-alpha', localStateDir: './state-alpha' });
+    const beta = await writeProfile(root, '.ssh-mcp-workspace.beta.json', { workspaceId: 'ws-beta', localStateDir: './state-beta' });
+    await offlineTask(alpha, { sessionId: 'session-other', command: 'other build' });
+    await writeInbox(stateDir, beta, { sessionId: 'session-other', jobId: 'job-inbox-other' });
+    await writeEvent(stateDir, beta, { sessionId: 'session-other', jobId: 'job-event-other' });
+    await writeEvent(stateDir, alpha, {
+      sessionId: 'session-own', jobId: 'job-event-confirmed', state: 'exited', exitCode: 0,
+      delivery: { status: 'confirmed', attempts: 1 },
+    });
+    const run = runHook('stop', { input: stopInput(root, 'session-own'), env });
+    assertQuietNonBlocking(run, 'isolation stop');
+    assert.ok(run.elapsedMs < 4000, `offline work check stays fast (${run.elapsedMs}ms)`);
+    assert.equal(await exists(join(stateDir, 'service.json')), false, 'unrelated work must not start the service');
+    assert.equal(await exists(join(stateDir, 'token')), false);
+    assert.equal(countServiceHosts(stateDir), 0);
+  });
+});
+
+it('safely exits 0 when service state cannot be read', async () => {
+  await withRoot('stop-unusable', async ({ root, env }) => {
+    await writeSshConfig(root);
+    const profile = await writeProfile(root);
+    await offlineTask(profile, { sessionId: 'session-own' });
+    const badState = join(root, 'not-a-directory');
+    await writeFile(badState, 'file');
+    const run = runHook('stop', {
+      input: stopInput(root),
+      env: { ...env, SSH_MCP_SERVICE_STATE_DIR: badState },
+    });
+    assertQuietNonBlocking(run, 'unusable state');
+  });
+});
