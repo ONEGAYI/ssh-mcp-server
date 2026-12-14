@@ -18,6 +18,47 @@ import { removeWorkspaceBinding } from '../build/services/workspace-setup.js';
 import * as setupServer from '../build/core/setup-server.js';
 const { configureFromTool, setupFromTool } = setupServer;
 
+const buildRoot = fileURLToPath(new URL('../build', import.meta.url));
+
+function legacyMcpEntry(profilePath) {
+  return { command: process.execPath, args: [join(buildRoot, 'index.js'), '--workspace', profilePath], enable: true };
+}
+
+function legacyHookEntry(event, profilePath) {
+  return {
+    type: 'process',
+    command: process.execPath,
+    args: [join(buildRoot, 'cli', event === 'SessionStart' ? 'session-start.js' : 'recovery.js'),
+      '--workspace', profilePath, '--client', 'zcode'],
+    ...(event === 'SessionStart' ? { timeoutMs: 65000 } : {}),
+  };
+}
+
+// New ZCode setup writes no project .zcode/config.json entries; remove tests
+// seed the legacy shape old setup produced so unhook behavior stays covered.
+async function seedLegacyZcode(root, bindings) {
+  const path = join(root, '.zcode', 'config.json');
+  await mkdir(join(root, '.zcode'), { recursive: true });
+  let config = {};
+  try { config = JSON.parse(await readFile(path, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const servers = { ...(config.mcp?.servers ?? {}) };
+  const events = { ...(config.hooks?.events ?? {}) };
+  const promptGroups = [...(events.UserPromptSubmit ?? [])];
+  const sessionGroups = [...(events.SessionStart ?? [])];
+  for (const { profilePath, serverName } of bindings) {
+    servers[serverName] = legacyMcpEntry(profilePath);
+    promptGroups.push({ hooks: [legacyHookEntry('UserPromptSubmit', profilePath)] });
+    sessionGroups.push({ hooks: [legacyHookEntry('SessionStart', profilePath)] });
+  }
+  const next = {
+    ...config,
+    mcp: { ...(config.mcp ?? {}), servers },
+    hooks: { ...(config.hooks ?? {}), events: { ...events, UserPromptSubmit: promptGroups, SessionStart: sessionGroups } },
+  };
+  await writeFile(path, JSON.stringify(next, null, 2) + '\n');
+}
+
 function fakeRemote() {
   let sequence = 0;
   return {
@@ -41,6 +82,7 @@ it('remove takes out exactly one binding and reports the remote directory withou
     const common = { localRoot: root, sshConfigFile: ssh, remoteStateDir: '/state', localStateDir: join(root, 'state') };
     const main = await configureFromTool({ ...common, bindingName: 'eda-main', connectionName: 'eda', remoteRoot: '/main' });
     const build = await configureFromTool({ ...common, bindingName: 'builder', connectionName: 'other', remoteRoot: '/build' });
+    await seedLegacyZcode(root, [main, build]);
     // A finished, acknowledged task leaves removable state behind on the main binding.
     const configMain = await loadWorkspaceConfig(main.profilePath);
     const tasks = new TaskService(fakeRemote(), configMain.localStateDir, configMain.identity);
@@ -147,9 +189,10 @@ it('remove keeps empty nodes and foreign entries, deletes the generated connecti
     const configPath = join(root, '.zcode', 'config.json');
     await writeFile(configPath, JSON.stringify({ mcp: { servers: { existing: { command: 'keep' } } }, hooks: { enabled: true, events: { Stop: [] } } }));
     // Inline SSH fields make configure generate .ssh-mcp-connection.json (port 1 is never contacted).
-    await configureFromTool({ localRoot: root, host: '127.0.0.1', port: 1, username: 'test', sshAgent: 'pageant',
+    const configured = await configureFromTool({ localRoot: root, host: '127.0.0.1', port: 1, username: 'test', sshAgent: 'pageant',
       remoteRoot: '/work', remoteStateDir: '/state', localStateDir: join(root, 'state') });
     const profilePath = join(root, '.ssh-mcp-workspace.json');
+    await seedLegacyZcode(root, [configured]);
     const generated = join(root, '.ssh-mcp-connection.json');
     const inspected = await setupFromTool({ action: 'inspect', localRoot: root });
     const remove = () => setupFromTool({ action: 'remove', localRoot: root, revision: inspected.revision });
@@ -209,9 +252,10 @@ it('remove reclaims legacy generated documents only when the last binding goes',
 it('remove recognizes its hook and MCP entry through path spellings that differ in text but not on disk', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-semantic-'));
   try {
-    await configureFromTool({ localRoot: root, host: '127.0.0.1', port: 1, username: 'test', sshAgent: 'pageant',
+    const configured = await configureFromTool({ localRoot: root, host: '127.0.0.1', port: 1, username: 'test', sshAgent: 'pageant',
       remoteRoot: '/work', remoteStateDir: '/state', localStateDir: join(root, 'state') });
     const profilePath = join(root, '.ssh-mcp-workspace.json');
+    await seedLegacyZcode(root, [configured]);
     // Point the integration at the same profile through a spelling configure would not have written.
     let variant;
     if (process.platform === 'win32') variant = profilePath.replace('ssh-mcp-semantic', 'SSH-MCP-Semantic');
@@ -250,6 +294,7 @@ it('the manual CLI previews a removal and executes it with the printed revision'
       remoteRoot: '/work', remoteStateDir: '/state', localStateDir: './state' }));
     await mkdir(join(root, '.zcode'));
     await writeFile(join(root, '.zcode', 'config.json'), JSON.stringify({ mcp: { servers: {} } }));
+    await seedLegacyZcode(root, [{ profilePath: profile, serverName: 'ssh-workspace-cli-remove' }]);
     const run = args => spawnSync(process.execPath, [cli, '--workspace', profile, ...args], { encoding: 'utf8', timeout: 10000 });
 
     assert.equal(run(['--apply']).status, 0, 'integration first');
@@ -361,9 +406,10 @@ it('removal treats a torn registration record as reported damage but a torn ackn
 it('removal preview explains a squatted server entry instead of showing a bare false', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-remove-squat-'));
   try {
-    await configureFromTool({ localRoot: root, host: '127.0.0.1', port: 1, username: 'test', sshAgent: 'pageant',
+    const configured = await configureFromTool({ localRoot: root, host: '127.0.0.1', port: 1, username: 'test', sshAgent: 'pageant',
       remoteRoot: '/work', remoteStateDir: '/state', localStateDir: join(root, 'state') });
     const profilePath = join(root, '.ssh-mcp-workspace.json');
+    await seedLegacyZcode(root, [configured]);
     // Point the generated server entry at some other workspace: same name,
     // not our binding.
     const configPath = join(root, '.zcode', 'config.json');

@@ -4,10 +4,52 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { setupFromTool } from '../build/core/setup-server.js';
 import { loadWorkspaceConfig } from '../build/config/workspace.js';
+
+const buildRoot = fileURLToPath(new URL('../build', import.meta.url));
+
+function legacyMcpEntry(profilePath) {
+  return { command: process.execPath, args: [join(buildRoot, 'index.js'), '--workspace', profilePath], enable: true };
+}
+
+function legacyHookEntry(event, profilePath) {
+  return {
+    type: 'process',
+    command: process.execPath,
+    args: [join(buildRoot, 'cli', event === 'SessionStart' ? 'session-start.js' : 'recovery.js'),
+      '--workspace', profilePath, '--client', 'zcode'],
+    ...(event === 'SessionStart' ? { timeoutMs: 65000 } : {}),
+  };
+}
+
+// New ZCode setup writes no project .zcode/config.json entries; seed the old
+// setup shape to keep host-switch cleanup and rollback coverage.
+async function seedLegacyZcode(root, bindings) {
+  const path = join(root, '.zcode', 'config.json');
+  await mkdir(join(root, '.zcode'), { recursive: true });
+  let config = {};
+  try { config = JSON.parse(await readFile(path, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const servers = { ...(config.mcp?.servers ?? {}) };
+  const events = { ...(config.hooks?.events ?? {}) };
+  const promptGroups = [...(events.UserPromptSubmit ?? [])];
+  const sessionGroups = [...(events.SessionStart ?? [])];
+  for (const { profilePath, serverName } of bindings) {
+    servers[serverName] = legacyMcpEntry(profilePath);
+    promptGroups.push({ hooks: [legacyHookEntry('UserPromptSubmit', profilePath)] });
+    sessionGroups.push({ hooks: [legacyHookEntry('SessionStart', profilePath)] });
+  }
+  const next = {
+    ...config,
+    mcp: { ...(config.mcp ?? {}), servers },
+    hooks: { ...(config.hooks ?? {}), events: { ...events, UserPromptSubmit: promptGroups, SessionStart: sessionGroups } },
+  };
+  await writeFile(path, JSON.stringify(next, null, 2) + '\n');
+}
 
 it('updates session context per binding without changing identity or requiring SSH details', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-context-config-'));
@@ -45,6 +87,7 @@ it('rolls back profile and all written integrations if a client switch cannot be
     const auth = join(root, 'ssh.json');
     await writeFile(auth, JSON.stringify({ vm: { host: '127.0.0.1', port: 1, username: 'test', password: 'fixture' } }));
     const configured = await setupFromTool({ localRoot: root, sshConfigFile: auth, connectionName: 'vm', remoteRoot: '/work', remoteStateDir: '/state' });
+    await seedLegacyZcode(root, [configured]);
     const beforeProfile = await readFile(configured.profilePath, 'utf8');
     const beforeZcode = await readFile(join(root, '.zcode/config.json'), 'utf8');
     for (const destination of [join(root, '.zcode/config.json'), join(root, '.codex/hooks.json')]) {
@@ -102,6 +145,7 @@ it('rejects invalid or colliding Codex config before changing an existing bindin
     const auth = join(root, 'ssh.json');
     await writeFile(auth, JSON.stringify({ vm: { host: '127.0.0.1', port: 1, username: 'test', password: 'fixture' } }));
     const configured = await setupFromTool({ localRoot: root, sshConfigFile: auth, connectionName: 'vm', remoteRoot: '/work', remoteStateDir: '/state' });
+    await seedLegacyZcode(root, [configured]);
     const before = await readFile(configured.profilePath, 'utf8');
     const zcode = await readFile(join(root, '.zcode/config.json'), 'utf8');
     const inspected = await setupFromTool({ action: 'inspect', localRoot: root });
@@ -132,6 +176,7 @@ it('installs both client integrations idempotently and removes only the addresse
     const input = { localRoot: root, sshConfigFile: auth, connectionName: 'vm', remoteRoot: '/work', remoteStateDir: '/state', clients: ['zcode', 'codex'] };
     const a = await setupFromTool({ ...input, bindingName: 'a' });
     const b = await setupFromTool({ ...input, bindingName: 'b' });
+    await seedLegacyZcode(root, [a, b]);
     const files = ['.zcode/config.json', '.codex/config.toml', '.codex/hooks.json'];
     const before = await Promise.all(files.map(file => readFile(join(root, file), 'utf8')));
     await setupFromTool({ ...input, bindingName: 'a' });
@@ -161,5 +206,10 @@ it('installs both client integrations idempotently and removes only the addresse
     assert.equal(remainingHooks.UserPromptSubmit.length, 1);
     assert.equal(remainingHooks.SessionStart.length, 1);
     assert.equal(remainingHooks.Stop[0].hooks[0].command, 'foreign-hook');
+    const remainingZcode = JSON.parse(await readFile(join(root, '.zcode/config.json'), 'utf8'));
+    assert.equal(remainingZcode.mcp.servers[a.serverName], undefined, "removed binding's legacy ZCode entry goes");
+    assert.ok(remainingZcode.mcp.servers[b.serverName], "sibling binding's legacy ZCode entry stays");
+    assert.equal(remainingZcode.hooks.events.UserPromptSubmit.length, 1);
+    assert.equal(remainingZcode.hooks.events.SessionStart.length, 1);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
