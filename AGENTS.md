@@ -20,6 +20,7 @@
 - [v2.6.0](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v2.6.0) 发布 `remote_ack` 同会话批量确认（功能 PR #53、发布准备 PR #54）：共用 45 秒预算，超时或取消后不启动后续确认，保留单条调用。发布提交 Node 回归 339 项通过、17 项跳过，WSL Python 214 项通过、1 项跳过；Windows x64 离线 ZIP 可解压，包内工作区与 setup MCP 握手均返回 2.6.0。真实客户端和 CentOS 7 批量确认待人工验收。
 - [v2.6.1](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v2.6.1) 修复本机与远端维护、Windows 状态锁及工作区搜索预算（PR #56，关联 #23–#26）。发布提交通过 Node 回归 347 项（20 项跳过）、WSL Python 回归 222 项；Windows x64 离线 ZIP 可解压，包内工作区与 setup 握手均返回 2.6.1。真实客户端和 CentOS 7 待人工验收。Windows 升级或回退前须停掉所有共用状态目录的 MCP、CLI 和传输驱动。
 - [v3.0.0](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v3.0.0) 发布 Antigravity (AGY) 多宿主适配、自包含全局插件安装器与连接库描述展示（功能 PR #58、#59，发布准备 PR #60）：新增 `"agy"` client（每绑定独立 `.agents/plugins/<pluginName>/` 工作区插件、`<pluginName>_workspace` MCP、`PreInvocation` 按 `invocationNum === 0` 防刷屏恢复与 `SessionStart` 远端扫描）、`scripts/install-agy-plugin.mjs`（含绿色安全令牌 `assets/logo.svg` 与离线包单文件 `runtime/` 自包含复制，零破坏 ZCode/Codex 与 `~/.gemini/config/config.json`）及连接库可选 `description`。经多轮 Codex 双轴 `/code-review` 零阻断收口；功能提交通过 Node 回归 441 项中 420 项（20 项环境跳过，1 项并发负载抖动 `windows-state-locks.test.js` 单套件 3/3 通过，含 67 项 AGY 契约全过）、WSL Python 222 项复用有效记录（`remote/` 零变更）；Windows x64 离线 ZIP（`ssh-mcp-3.0.0-offline.zip`）可完整解压，包内 setup / workspace / 原版三入口 MCP 握手均返回 3.0.0，`agy plugin validate --strict` 零错误零警告零提示。真实 AGY 桌面端、ZCode/Codex 展示与 CentOS 7 远端工程仍待人工验收。设计见 `docs/design/agy-adapter.md`。
+- ZCode 插件化共享等待服务方案已定案（2026-12-15，未实施）：插件全局 MCP + 插件级 hook + 扩展唤醒 + 每用户单例共享等待服务，ZCode 路径移除工作区 hook/MCP 配置；ADRs 见 `docs/adr/0014-zcode-plugin-shared-wait-service.md`，规格见 `docs/design/plugin-wake-service.md`，票据 #62–#70 见 `docs/design/plugin-wake-service-tickets.md`。
 - 保留边界：用户已人工验收通过（2026-09-14，覆盖 v2.0.0 全部功能）；审查记档项在 issues #23–#26 跟踪；远端 Windows 适配在 #4 跟踪；无 root 与旧 glibc 约束不变。
 - 需求、术语和调查记录统一放在 `docs/design/`；已确认且难以逆转的架构决策放在 `docs/adr/`，按需创建。
 - 未确认的建议必须标明待定；客户端支持、远端环境未经实测不得写成既成事实。
@@ -44,7 +45,9 @@
 - `docs/design/scoped-edit-spec.md`：已读范围全部替换、同会话不重叠并行编辑、10 分钟变更追踪与资源预算。
 - `docs/design/short-read-token-spec.md`：14 字符读取凭据、原子防碰撞、旧 32 位凭据兼容及验收边界。
 - `docs/design/setup-advanced-params.md`：setup 高级参数按需提供的独立设计方案，待评审，尚未实施。
-- `docs/adr/`：已确认的远端兼容约束、ZCode 后台 Shell 回传、文件写保护范围，以及非交互任务断线恢复要求。
+- `docs/design/plugin-wake-service.md` / `plugin-wake-service-tickets.md`：ZCode 插件化共享等待服务规格与 #62–#70 实施票据（2026-12-15 定案，尚未实施）。
+- `GLOSSARY.md`：工作区、绑定、任务、完成事件、共享等待服务与插件 hook 等领域术语。
+- `docs/adr/`：已确认的远端兼容约束、ZCode 后台 Shell 回传（已被 ADR-0014 取代）、文件写保护范围，以及非交互任务断线恢复要求；`0014` 记录 ZCode 插件优先与共享等待服务决策。
 - `README.md`：本 fork 的中文入门、setup、日常使用与升级说明；每次离线打包放入包根目录。
 - `README_EN.md`：保留的上游英文旧模式说明。
 - `src/`：MCP 服务、工具、SSH 连接与配置实现。
