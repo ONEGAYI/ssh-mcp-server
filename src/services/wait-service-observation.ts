@@ -461,6 +461,13 @@ export class TaskObservationEngine {
     }));
   }
 
+  /** Re-read the ledger after external (delivery) mutations so workload and timers stay accurate. */
+  async reloadLedger(): Promise<void> {
+    await this.refreshLedger();
+    this.scheduleWindowTimer();
+    this.notifyWorkChanged();
+  }
+
   private async scanInbox(): Promise<void> {
     const read = await readTaskObservations({ stateDir: this.paths.stateDir });
     this.setInboxIssues(read.issues);

@@ -14,6 +14,11 @@ import {
   isPlainObject,
   type WaitServiceHello,
   type WaitServiceHelloOk,
+  type WaitServiceDeliverableEventsResult,
+  type WaitServiceDeliveryClaimParams,
+  type WaitServiceDeliveryClaimResult,
+  type WaitServiceDeliveryReportParams,
+  type WaitServiceDeliveryReportResult,
   type WaitServiceListResult,
   type WaitServiceRegisterTaskResult,
   type WaitServiceScope,
@@ -331,6 +336,37 @@ export class WaitServiceClient {
       registration as unknown as Record<string, unknown>,
       timeoutMs,
     );
+  }
+
+  /** Extension-only: list completion events currently deliverable to a wake client. */
+  listDeliverableEvents(timeoutMs?: number): Promise<WaitServiceDeliverableEventsResult> {
+    return this.request<WaitServiceDeliverableEventsResult>("listDeliverableEvents", {}, timeoutMs);
+  }
+
+  /** Extension-only: atomically persist a delivery attempt batch before calling sendToSession. */
+  beginDelivery(input: WaitServiceDeliveryClaimParams, timeoutMs?: number): Promise<WaitServiceDeliveryClaimResult> {
+    return this.request<WaitServiceDeliveryClaimResult>(
+      "beginDelivery",
+      {
+        sessionId: input.sessionId,
+        requestId: input.requestId,
+        eventIds: [...input.eventIds],
+      },
+      timeoutMs,
+    );
+  }
+
+  /** Extension-only: report the host sendToSession receipt for a persisted attempt. */
+  reportDelivery(input: WaitServiceDeliveryReportParams, timeoutMs?: number): Promise<WaitServiceDeliveryReportResult> {
+    const params: Record<string, unknown> = {
+      sessionId: input.sessionId,
+      requestId: input.requestId,
+      outcome: input.outcome,
+    };
+    if (input.inputId !== undefined) params.inputId = input.inputId;
+    if (input.commandId !== undefined) params.commandId = input.commandId;
+    if (input.reason !== undefined) params.reason = input.reason;
+    return this.request<WaitServiceDeliveryReportResult>("reportDelivery", params, timeoutMs);
   }
 
   close(): void {

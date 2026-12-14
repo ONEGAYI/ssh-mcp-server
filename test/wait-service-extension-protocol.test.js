@@ -1,0 +1,655 @@
+import { it } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, relative, isAbsolute } from 'node:path';
+import { WaitService } from '../build/services/wait-service-server.js';
+import { connectWaitService } from '../build/services/wait-service-client.js';
+import {
+  createCompletionEvent,
+  getCompletionEvent,
+  readCompletionEvents,
+  writeCompletionEvent,
+} from '../build/services/wait-service-events.js';
+import { MAX_DELIVERY_BATCH_EVENTS } from '../build/services/wait-service-delivery.js';
+
+const BASE_TIME = Date.parse('2026-12-15T00:00:00.000Z');
+
+class ManualClock {
+  constructor(start = BASE_TIME) {
+    this.nowMs = start;
+    this.timers = new Map();
+    this.nextId = 1;
+  }
+
+  now = () => this.nowMs;
+
+  setTimeout = (callback, ms) => {
+    const id = this.nextId++;
+    this.timers.set(id, { callback, at: this.nowMs + Math.max(0, ms) });
+    return id;
+  };
+
+  clearTimeout = id => {
+    this.timers.delete(id);
+  };
+
+  async advance(ms) {
+    this.nowMs += ms;
+    for (;;) {
+      const due = [...this.timers.entries()]
+        .filter(([, timer]) => timer.at <= this.nowMs)
+        .sort((left, right) => left[1].at - right[1].at);
+      if (due.length === 0) break;
+      for (const [id, timer] of due) {
+        if (!this.timers.has(id)) continue;
+        this.timers.delete(id);
+        try { timer.callback(); } catch { /* timers must not crash the test */ }
+      }
+      await flushAsync();
+    }
+  }
+}
+
+async function flushAsync() {
+  await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+}
+
+async function waitUntil(condition, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await condition()) return;
+    if (Date.now() >= deadline) throw new Error('condition timed out');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+function iso(ms) {
+  return new Date(ms).toISOString();
+}
+
+function eventIdFor(jobId) {
+  return createHash('sha256').update(`event:${jobId}`).digest('hex');
+}
+
+function makeEvent(stateDir, jobId, options = {}) {
+  const clock = options.clock;
+  const now = options.now ?? clock.now();
+  const completedAt = options.completedAt ?? iso(now - 1000);
+  const event = createCompletionEvent({
+    eventId: eventIdFor(jobId),
+    jobId,
+    workspaceId: options.workspaceId ?? 'ws-alpha',
+    bindingName: options.bindingName ?? 'alpha',
+    profilePath: options.profilePath ?? '/workspace/.ssh-mcp-workspace.alpha.json',
+    sessionId: options.sessionId ?? 'sess-1',
+    intent: options.intent ?? `run ${jobId}`,
+    commandPreview: options.commandPreview ?? `echo ${jobId}`,
+    state: options.state ?? 'exited',
+    exitCode: options.exitCode ?? 0,
+    createdAt: options.createdAt ?? iso(now - 2000),
+    completedAt,
+    ...(options.reason !== undefined ? { reason: options.reason } : {}),
+    ...(options.delivery !== undefined ? { delivery: options.delivery } : {}),
+  });
+  return writeCompletionEvent(event, { stateDir, env: {} }).then(result => result.event);
+}
+
+async function withService(options, run) {
+  const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-ext-proto-'));
+  const stateDir = join(root, 'state');
+  const clock = options.clock ?? new ManualClock();
+  const service = new WaitService({
+    stateDir,
+    buildVersion: '3.0.0',
+    processStartTime: 'test:1',
+    idleTimeoutMs: 600000,
+    heartbeatIntervalMs: 600000,
+    deliveryWindowMs: 60000,
+    maxDeliveryAttempts: options.maxDeliveryAttempts ?? 3,
+    deliveryRetryBaseMs: options.deliveryRetryBaseMs ?? 1000,
+    deliveryRetryMaxMs: options.deliveryRetryMaxMs ?? 4000,
+    ...options.serviceOptions,
+    clock,
+  });
+  try {
+    await service.start();
+    await run({ root, stateDir, clock, service });
+  } finally {
+    await service.stop({ force: true }).catch(() => {});
+    const child = relative(tmpdir(), root);
+    assert.ok(child && !isAbsolute(child) && !child.startsWith('..'));
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
+  }
+}
+
+async function connect(stateDir, clientType = 'extension') {
+  return connectWaitService({ stateDir, clientType, requestTimeoutMs: 3000 });
+}
+
+it('lists deliverable events across sessions for extension clients only and validates strict params', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-ext-proto-list-'));
+  const stateDir = join(root, 'state');
+  const clock = new ManualClock();
+  const now = clock.now();
+  try {
+    const pending = await makeEvent(stateDir, 'job-pending', { clock });
+    const due = await makeEvent(stateDir, 'job-due', {
+      clock,
+      delivery: {
+        status: 'pending', attempts: 1, outcome: 'rejected', requestId: 'req-old',
+        attemptAt: iso(now - 5000), lastAttemptAt: iso(now - 5000),
+        nextAttemptAt: iso(now - 1000), lastError: 'busy',
+      },
+    });
+    const backoff = await makeEvent(stateDir, 'job-backoff', {
+      clock,
+      delivery: {
+        status: 'pending', attempts: 1, outcome: 'rejected', requestId: 'req-wait',
+        attemptAt: iso(now - 500), lastAttemptAt: iso(now - 500),
+        nextAttemptAt: iso(now + 5000), lastError: 'busy',
+      },
+    });
+    const offline = await makeEvent(stateDir, 'job-offline', {
+      clock, sessionId: 'sess-2',
+      delivery: { status: 'deferred', attempts: 0 },
+    });
+    const deferredFailed = await makeEvent(stateDir, 'job-deferred-failed', {
+      clock,
+      delivery: {
+        status: 'deferred', attempts: 1, outcome: 'not-granted', requestId: 'req-deferred',
+        attemptAt: iso(now - 6000), lastAttemptAt: iso(now - 6000), lastError: 'not granted',
+      },
+    });
+    const delivered = await makeEvent(stateDir, 'job-delivered', {
+      clock,
+      delivery: {
+        status: 'delivered', attempts: 1, outcome: 'accepted', requestId: 'req-done',
+        attemptAt: iso(now - 5000), lastAttemptAt: iso(now - 5000),
+        deliveredAt: iso(now - 4000), inputId: 'input-done',
+      },
+    });
+    const confirmed = await makeEvent(stateDir, 'job-confirmed', {
+      clock, sessionId: 'sess-2',
+      delivery: {
+        status: 'confirmed', attempts: 1, outcome: 'accepted', requestId: 'req-confirmed',
+        attemptAt: iso(now - 5000), lastAttemptAt: iso(now - 5000),
+        deliveredAt: iso(now - 4000), inputId: 'input-confirmed',
+      },
+    });
+    const unresolved = await makeEvent(stateDir, 'job-unresolved', {
+      clock,
+      delivery: {
+        status: 'pending', attempts: 1, requestId: 'req-unresolved',
+        attemptAt: iso(now - 500), lastAttemptAt: iso(now - 500),
+      },
+    });
+
+    const service = new WaitService({
+      stateDir,
+      buildVersion: '3.0.0',
+      processStartTime: 'test:1',
+      idleTimeoutMs: 600000,
+      heartbeatIntervalMs: 600000,
+      deliveryWindowMs: 60000,
+      clock,
+    });
+    await service.start();
+    try {
+      const extension = await connect(stateDir);
+      try {
+        const listed = await extension.listDeliverableEvents();
+        assert.deepEqual(
+          listed.events.map(event => event.jobId).sort(),
+          ['job-due', 'job-offline', 'job-pending'],
+        );
+        const byJob = Object.fromEntries(listed.events.map(event => [event.jobId, event]));
+        assert.equal(byJob['job-pending'].sessionId, 'sess-1');
+        assert.equal(byJob['job-offline'].sessionId, 'sess-2');
+        assert.equal(byJob['job-pending'].eventId, pending.eventId);
+        assert.equal(byJob['job-due'].eventId, due.eventId);
+        assert.equal(byJob['job-offline'].eventId, offline.eventId);
+        assert.equal('profilePath' in byJob['job-pending'], false);
+        assert.equal(byJob['job-due'].delivery.requestId, 'req-old');
+        assert.equal(listed.events.some(event => event.jobId === 'job-backoff'), false);
+        assert.equal(listed.events.some(event => event.jobId === 'job-deferred-failed'), false);
+        assert.equal(listed.events.some(event => event.jobId === 'job-delivered'), false);
+        assert.equal(listed.events.some(event => event.jobId === 'job-confirmed'), false);
+        assert.equal(listed.events.some(event => event.jobId === 'job-unresolved'), false);
+
+        await assert.rejects(
+          extension.request('listDeliverableEvents', { extra: true }),
+          error => error.code === 'SERVICE_INVALID_PARAMS',
+        );
+        const badBegin = [
+          [{ sessionId: 'sess-1', requestId: 'req-1', eventIds: [pending.eventId], extra: 1 }, 'unknown field'],
+          [{ sessionId: 'sess-1', requestId: 'req-1', eventIds: [] }, 'empty eventIds'],
+          [{ sessionId: 'sess-1', requestId: 'req-1', eventIds: [pending.eventId, pending.eventId] }, 'duplicate eventIds'],
+          [{ sessionId: 'sess-1', requestId: 'req-1', eventIds: ['not-a-hash'] }, 'bad eventId'],
+          [{
+            sessionId: 'sess-1', requestId: 'req-1',
+            eventIds: Array.from({ length: MAX_DELIVERY_BATCH_EVENTS + 1 }, (_, index) => createHash('sha256').update(`x${index}`).digest('hex')),
+          }, 'too many eventIds'],
+          [{ sessionId: 'sess-1', requestId: 'bad id!', eventIds: [pending.eventId] }, 'bad requestId'],
+          [{ sessionId: '', requestId: 'req-1', eventIds: [pending.eventId] }, 'empty sessionId'],
+          [{ sessionId: 'sess-1', requestId: 'req-1' }, 'missing eventIds'],
+        ];
+        for (const [params, label] of badBegin) {
+          await assert.rejects(
+            extension.request('beginDelivery', params),
+            error => error.code === 'SERVICE_INVALID_PARAMS',
+            label,
+          );
+        }
+        const badReport = [
+          [{ sessionId: 'sess-1', requestId: 'req-1', outcome: 'accepted', extra: 1 }, 'unknown field'],
+          [{ sessionId: 'sess-1', requestId: 'req-1' }, 'missing outcome'],
+          [{ sessionId: 'sess-1', requestId: 'req-1', outcome: 'delivered' }, 'invalid outcome'],
+          [{ sessionId: 'sess-1', requestId: 'bad id!', outcome: 'accepted' }, 'bad requestId'],
+          [{ sessionId: 'sess-1', requestId: 'req-1', outcome: 'accepted', inputId: '' }, 'empty inputId'],
+          [{ sessionId: 'sess-1', requestId: 'req-1', outcome: 'accepted', reason: 'x'.repeat(501) }, 'overlong reason'],
+        ];
+        for (const [params, label] of badReport) {
+          await assert.rejects(
+            extension.request('reportDelivery', params),
+            error => error.code === 'SERVICE_INVALID_PARAMS',
+            label,
+          );
+        }
+      } finally {
+        extension.close();
+      }
+
+      for (const clientType of ['mcp', 'cli']) {
+        const denied = await connect(stateDir, clientType);
+        try {
+          await assert.rejects(
+            denied.listDeliverableEvents(),
+            error => error.code === 'SERVICE_FORBIDDEN',
+            `${clientType} listDeliverableEvents`,
+          );
+          await assert.rejects(
+            denied.beginDelivery({ sessionId: 'sess-1', requestId: 'req-x', eventIds: [pending.eventId] }),
+            error => error.code === 'SERVICE_FORBIDDEN',
+            `${clientType} beginDelivery`,
+          );
+          await assert.rejects(
+            denied.reportDelivery({ sessionId: 'sess-1', requestId: 'req-x', outcome: 'accepted' }),
+            error => error.code === 'SERVICE_FORBIDDEN',
+            `${clientType} reportDelivery`,
+          );
+        } finally {
+          denied.close();
+        }
+      }
+
+      const extensionClient = await connect(stateDir);
+      try {
+        await assert.rejects(
+          extensionClient.registerTask({
+            schemaVersion: 1,
+            kind: 'task',
+            registrationId: createHash('sha256').update(JSON.stringify(['ws-alpha', 'job-x'])).digest('hex'),
+            profilePath: '/workspace/.ssh-mcp-workspace.alpha.json',
+            workspaceId: 'ws-alpha',
+            sessionId: 'sess-1',
+            jobId: 'job-x',
+            intent: 'x',
+            createdAt: iso(now),
+            completionEventRule: {
+              version: 1,
+              eventIdSource: 'task_service_status_terminal',
+              eventIdDerivation: 'sha256(JSON.stringify([workspaceId, jobId, state, completedAt]))',
+            },
+          }),
+          error => error.code === 'SERVICE_FORBIDDEN',
+        );
+      } finally {
+        extensionClient.close();
+      }
+    } finally {
+      await service.stop({ force: true });
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+it('atomically persists delivery attempts before send and rejects concurrent or cross-session claims', async () => {
+  await withService({}, async ({ stateDir, clock, service }) => {
+    const now = clock.now();
+    const e1 = await makeEvent(stateDir, 'job-c1', { clock });
+    const e2 = await makeEvent(stateDir, 'job-c2', { clock });
+    const e3 = await makeEvent(stateDir, 'job-c3', { clock, sessionId: 'sess-2' });
+    const due = await makeEvent(stateDir, 'job-c-due', {
+      clock,
+      delivery: {
+        status: 'pending', attempts: 1, outcome: 'rejected', requestId: 'req-prev',
+        attemptAt: iso(now - 5000), lastAttemptAt: iso(now - 5000),
+        nextAttemptAt: iso(now - 100), lastError: 'busy',
+      },
+    });
+    const a = await connect(stateDir);
+    const b = await connect(stateDir);
+    try {
+      const claimed = await a.beginDelivery({
+        sessionId: 'sess-1', requestId: 'req-claim-1', eventIds: [e1.eventId, e2.eventId],
+      });
+      assert.deepEqual(claimed, {
+        requestId: 'req-claim-1', sessionId: 'sess-1', eventIds: [e1.eventId, e2.eventId],
+      });
+      for (const jobId of ['job-c1', 'job-c2']) {
+        const stored = await getCompletionEvent(eventIdFor(jobId), { stateDir, env: {} });
+        assert.equal(stored.delivery.status, 'pending');
+        assert.equal(stored.delivery.attempts, 1);
+        assert.equal(stored.delivery.requestId, 'req-claim-1');
+        assert.equal(stored.delivery.attemptAt, iso(now));
+        assert.equal(stored.delivery.lastAttemptAt, iso(now));
+        assert.equal('outcome' in stored.delivery, false);
+        assert.equal('nextAttemptAt' in stored.delivery, false);
+        assert.equal('lastError' in stored.delivery, false);
+      }
+      const untouched = await getCompletionEvent(e3.eventId, { stateDir, env: {} });
+      assert.deepEqual(untouched.delivery, { status: 'pending', attempts: 0 });
+
+      const remaining = await a.listDeliverableEvents();
+      assert.deepEqual(remaining.events.map(event => event.jobId).sort(), ['job-c-due', 'job-c3']);
+
+      // A second client cannot claim an event whose attempt is already persisted.
+      await assert.rejects(
+        b.beginDelivery({ sessionId: 'sess-1', requestId: 'req-claim-2', eventIds: [e1.eventId] }),
+        error => error.code === 'EVENT_NOT_DELIVERABLE',
+      );
+      const stillOneAttempt = await getCompletionEvent(e1.eventId, { stateDir, env: {} });
+      assert.equal(stillOneAttempt.delivery.attempts, 1);
+      assert.equal(stillOneAttempt.delivery.requestId, 'req-claim-1');
+
+      // A session filter that does not match the event session is refused.
+      await assert.rejects(
+        b.beginDelivery({ sessionId: 'sess-1', requestId: 'req-cross', eventIds: [e3.eventId] }),
+        error => error.code === 'EVENT_SESSION_MISMATCH',
+      );
+      await assert.rejects(
+        b.beginDelivery({ sessionId: 'sess-1', requestId: 'req-missing', eventIds: [createHash('sha256').update('missing').digest('hex')] }),
+        error => error.code === 'EVENT_NOT_FOUND',
+      );
+
+      // Concurrent claims across two connections serialize: exactly one wins and one attempt is recorded.
+      const outcomes = await Promise.allSettled([
+        a.beginDelivery({ sessionId: 'sess-1', requestId: 'req-race-a', eventIds: [due.eventId] }),
+        b.beginDelivery({ sessionId: 'sess-1', requestId: 'req-race-b', eventIds: [due.eventId] }),
+      ]);
+      const fulfilled = outcomes.filter(item => item.status === 'fulfilled');
+      const rejected = outcomes.filter(item => item.status === 'rejected');
+      assert.equal(fulfilled.length, 1);
+      assert.equal(rejected.length, 1);
+      assert.equal(rejected[0].reason.code, 'EVENT_NOT_DELIVERABLE');
+      const raced = await getCompletionEvent(due.eventId, { stateDir, env: {} });
+      assert.equal(raced.delivery.attempts, 2);
+      assert.equal(raced.delivery.requestId, fulfilled[0].value.requestId);
+      assert.equal('outcome' in raced.delivery, false);
+
+      // Extension-approved other-session claims remain isolated to that session.
+      const other = await b.beginDelivery({ sessionId: 'sess-2', requestId: 'req-s2', eventIds: [e3.eventId] });
+      assert.equal(other.sessionId, 'sess-2');
+      const listed = await service.list(); // sanity: service observation still reads the ledger
+      assert.ok(Array.isArray(listed.events));
+    } finally {
+      a.close();
+      b.close();
+    }
+  });
+});
+
+it('reports accepted delivery receipts idempotently and clears pending workload when idle', async () => {
+  const clock = new ManualClock();
+  await withService({ clock, maxDeliveryAttempts: 3 }, async ({ stateDir, service }) => {
+    // Events written after start still count once the service reloads the ledger on claim/report.
+    const e1 = await makeEvent(stateDir, 'job-acc-1', { clock });
+    const e2 = await makeEvent(stateDir, 'job-acc-2', { clock });
+    const client = await connect(stateDir);
+    try {
+      const claimed = await client.beginDelivery({
+        sessionId: 'sess-1', requestId: 'req-accepted', eventIds: [e1.eventId, e2.eventId],
+      });
+      assert.deepEqual(claimed.eventIds, [e1.eventId, e2.eventId]);
+      const first = await client.reportDelivery({
+        sessionId: 'sess-1', requestId: 'req-accepted', outcome: 'accepted',
+        inputId: 'input-abc', commandId: 'cmd-9',
+      });
+      assert.deepEqual(first, { requestId: 'req-accepted', sessionId: 'sess-1', matched: 2, updated: 2 });
+      for (const jobId of ['job-acc-1', 'job-acc-2']) {
+        const stored = await getCompletionEvent(eventIdFor(jobId), { stateDir, env: {} });
+        assert.equal(stored.delivery.status, 'delivered');
+        assert.equal(stored.delivery.outcome, 'accepted');
+        assert.equal(stored.delivery.inputId, 'input-abc');
+        assert.equal(stored.delivery.commandId, 'cmd-9');
+        assert.equal(stored.delivery.deliveredAt, iso(clock.now()));
+        assert.equal(stored.delivery.requestId, 'req-accepted');
+        assert.equal(stored.delivery.attempts, 1);
+        assert.equal('nextAttemptAt' in stored.delivery, false);
+        assert.equal('lastError' in stored.delivery, false);
+      }
+      await clock.advance(500);
+      const second = await client.reportDelivery({
+        sessionId: 'sess-1', requestId: 'req-accepted', outcome: 'accepted',
+        inputId: 'input-abc', commandId: 'cmd-9',
+      });
+      assert.equal(second.matched, 2);
+      assert.equal(second.updated, 0);
+      const again = await getCompletionEvent(e1.eventId, { stateDir, env: {} });
+      assert.equal(again.delivery.deliveredAt, iso(BASE_TIME));
+
+      const list = await service.list();
+      const delivered = list.events.filter(event => event.delivery.status === 'delivered');
+      assert.equal(delivered.length, 2);
+      assert.equal(delivered[0].delivery.outcome, 'accepted');
+      assert.equal(delivered[0].delivery.inputId, 'input-abc');
+      assert.equal(delivered[0].delivery.commandId, 'cmd-9');
+      assert.equal((await client.listDeliverableEvents()).events.length, 0);
+      await waitUntil(async () => (await service.status).pendingEvents === 0);
+
+      // With no pending work, moving the clock past the idle window leaves the service cleanly.
+      await clock.advance(600000 + 1);
+      await Promise.race([
+        service.whenClosed,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('service did not idle-exit')), 3000)),
+      ]);
+    } finally {
+      client.close();
+    }
+  });
+});
+
+it('retries rejected/not-granted outcomes with bounded backoff and defers after budget or window expiry', async () => {
+  const clock = new ManualClock();
+  await withService({
+    clock, maxDeliveryAttempts: 2, deliveryRetryBaseMs: 1000, deliveryRetryMaxMs: 4000, deliveryWindowMs: 60000,
+  }, async ({ stateDir }) => {
+    const e1 = await makeEvent(stateDir, 'job-retry-1', { clock });
+    const client = await connect(stateDir);
+    try {
+      await client.beginDelivery({ sessionId: 'sess-1', requestId: 'req-r1', eventIds: [e1.eventId] });
+      const first = await client.reportDelivery({
+        sessionId: 'sess-1', requestId: 'req-r1', outcome: 'rejected', reason: 'Session is busy',
+      });
+      assert.equal(first.updated, 1);
+      let stored = await getCompletionEvent(e1.eventId, { stateDir, env: {} });
+      assert.equal(stored.delivery.status, 'pending');
+      assert.equal(stored.delivery.outcome, 'rejected');
+      assert.equal(stored.delivery.attempts, 1);
+      assert.equal(stored.delivery.nextAttemptAt, iso(clock.now() + 1000));
+      assert.equal(stored.delivery.lastError, 'Session is busy');
+      assert.equal(stored.delivery.requestId, 'req-r1');
+      assert.equal((await client.listDeliverableEvents()).events.length, 0);
+
+      // Repeating the same report is idempotent even after the clock advances.
+      await clock.advance(500);
+      const repeated = await client.reportDelivery({
+        sessionId: 'sess-1', requestId: 'req-r1', outcome: 'rejected', reason: 'Session is busy',
+      });
+      assert.equal(repeated.updated, 0);
+      stored = await getCompletionEvent(e1.eventId, { stateDir, env: {} });
+      assert.equal(stored.delivery.nextAttemptAt, iso(BASE_TIME + 1000));
+
+      await clock.advance(499);
+      assert.equal((await client.listDeliverableEvents()).events.length, 0);
+      await clock.advance(1);
+      const due = await client.listDeliverableEvents();
+      assert.deepEqual(due.events.map(event => event.eventId), [e1.eventId]);
+
+      // Second attempt consumes maxDeliveryAttempts -> deferred and never auto-delivered again.
+      await client.beginDelivery({ sessionId: 'sess-1', requestId: 'req-r2', eventIds: [e1.eventId] });
+      const second = await client.reportDelivery({
+        sessionId: 'sess-1', requestId: 'req-r2', outcome: 'not-granted', reason: 'sessions.write not granted',
+      });
+      assert.equal(second.updated, 1);
+      stored = await getCompletionEvent(e1.eventId, { stateDir, env: {} });
+      assert.equal(stored.delivery.status, 'deferred');
+      assert.equal(stored.delivery.outcome, 'not-granted');
+      assert.equal(stored.delivery.attempts, 2);
+      assert.equal(stored.delivery.lastError, 'sessions.write not granted');
+      assert.equal('nextAttemptAt' in stored.delivery, false);
+      await clock.advance(300000);
+      assert.equal((await client.listDeliverableEvents()).events.length, 0);
+      const listed = await client.list();
+      const summary = listed.events.find(event => event.eventId === e1.eventId);
+      assert.equal(summary.delivery.status, 'deferred');
+      assert.equal(summary.delivery.outcome, 'not-granted');
+
+      // A pending event whose retry window elapsed becomes deferred instead of retrying forever.
+      const e2 = await makeEvent(stateDir, 'job-retry-window', { clock });
+      await client.beginDelivery({ sessionId: 'sess-1', requestId: 'req-w1', eventIds: [e2.eventId] });
+      await clock.advance(60001);
+      await client.reportDelivery({
+        sessionId: 'sess-1', requestId: 'req-w1', outcome: 'forbidden', reason: 'Target session was deleted',
+      });
+      const expired = await getCompletionEvent(e2.eventId, { stateDir, env: {} });
+      assert.equal(expired.delivery.status, 'deferred');
+      assert.equal(expired.delivery.outcome, 'forbidden');
+      assert.equal(expired.delivery.lastError, 'Target session was deleted');
+      assert.equal('nextAttemptAt' in expired.delivery, false);
+    } finally {
+      client.close();
+    }
+  });
+});
+
+it('defers unknown outcomes and unreported attempts for recovery without automatic resend across disconnects or restarts', async () => {
+  const clock = new ManualClock();
+  const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-ext-proto-unknown-'));
+  const stateDir = join(root, 'state');
+  try {
+    const eUnknown = await makeEvent(stateDir, 'job-unknown', { clock });
+    const eCrash = await makeEvent(stateDir, 'job-crash', { clock });
+    const eFresh = await makeEvent(stateDir, 'job-fresh', { clock, sessionId: 'sess-2' });
+    const eRestart = await makeEvent(stateDir, 'job-restart', {
+      clock,
+      delivery: {
+        status: 'pending', attempts: 1, requestId: 'req-before-restart',
+        attemptAt: iso(clock.now() - 1000), lastAttemptAt: iso(clock.now() - 1000),
+      },
+    });
+    const service = new WaitService({
+      stateDir,
+      buildVersion: '3.0.0',
+      processStartTime: 'test:1',
+      idleTimeoutMs: 600000,
+      heartbeatIntervalMs: 600000,
+      deliveryWindowMs: 60000,
+      maxDeliveryAttempts: 3,
+      clock,
+    });
+    await service.start();
+    try {
+      // Service startup reconciles a persisted unresolved attempt (previous process crash) as deferred.
+      const restarted = await getCompletionEvent(eRestart.eventId, { stateDir, env: {} });
+      assert.equal(restarted.delivery.status, 'deferred');
+      assert.equal(restarted.delivery.outcome, 'unknown');
+      assert.equal(restarted.delivery.attempts, 1);
+      assert.equal(restarted.delivery.requestId, 'req-before-restart');
+      assert.match(restarted.delivery.lastError, /restart/i);
+
+      const client = await connect(stateDir);
+      try {
+        // Explicit unknown admission: deferred, visible, and not retried.
+        await client.beginDelivery({ sessionId: 'sess-1', requestId: 'req-unknown', eventIds: [eUnknown.eventId] });
+        const reported = await client.reportDelivery({
+          sessionId: 'sess-1', requestId: 'req-unknown', outcome: 'unknown', reason: 'Admission result unavailable',
+        });
+        assert.equal(reported.updated, 1);
+        const unknown = await getCompletionEvent(eUnknown.eventId, { stateDir, env: {} });
+        assert.equal(unknown.delivery.status, 'deferred');
+        assert.equal(unknown.delivery.outcome, 'unknown');
+        assert.equal(unknown.delivery.lastError, 'Admission result unavailable');
+        assert.equal(unknown.delivery.attempts, 1);
+        assert.equal('nextAttemptAt' in unknown.delivery, false);
+        const repeat = await client.reportDelivery({
+          sessionId: 'sess-1', requestId: 'req-unknown', outcome: 'unknown', reason: 'Admission result unavailable',
+        });
+        assert.equal(repeat.updated, 0);
+        assert.deepEqual(
+          (await client.listDeliverableEvents()).events.map(event => event.jobId).sort(),
+          ['job-crash', 'job-fresh'],
+        );
+        const summaries = (await client.list()).events;
+        const unknownSummary = summaries.find(event => event.eventId === eUnknown.eventId);
+        assert.equal(unknownSummary.delivery.status, 'deferred');
+        assert.equal(unknownSummary.delivery.outcome, 'unknown');
+
+        // Attempt persisted, then the extension connection dies before reporting: never deliverable again.
+        await client.beginDelivery({ sessionId: 'sess-1', requestId: 'req-crash', eventIds: [eCrash.eventId] });
+        client.close();
+        await waitUntil(async () => {
+          const stored = await getCompletionEvent(eCrash.eventId, { stateDir, env: {} });
+          return stored.delivery.status === 'deferred' && stored.delivery.outcome === 'unknown';
+        });
+        const crashed = await getCompletionEvent(eCrash.eventId, { stateDir, env: {} });
+        assert.equal(crashed.delivery.attempts, 1);
+        assert.equal(crashed.delivery.requestId, 'req-crash');
+        assert.match(crashed.delivery.lastError, /connection closed/i);
+
+        const reconnected = await connect(stateDir);
+        try {
+          const deliverable = await reconnected.listDeliverableEvents();
+          assert.deepEqual(deliverable.events.map(event => event.jobId), ['job-fresh']);
+          // Cross-session isolation: the fresh event belongs only to its own session.
+          await assert.rejects(
+            reconnected.beginDelivery({ sessionId: 'sess-1', requestId: 'req-cross-fresh', eventIds: [eFresh.eventId] }),
+            error => error.code === 'EVENT_SESSION_MISMATCH',
+          );
+          // Never-attempted deferred events are catch-up deliverable.
+          const offline = await makeEvent(stateDir, 'job-offline-catchup', {
+            clock, sessionId: 'sess-2', delivery: { status: 'deferred', attempts: 0 },
+          });
+          const catchup = await reconnected.listDeliverableEvents();
+          assert.deepEqual(catchup.events.map(event => event.jobId).sort(), ['job-fresh', 'job-offline-catchup']);
+          const claimed = await reconnected.beginDelivery({
+            sessionId: 'sess-2', requestId: 'req-catchup', eventIds: [offline.eventId],
+          });
+          assert.deepEqual(claimed.eventIds, [offline.eventId]);
+          const persisted = await getCompletionEvent(offline.eventId, { stateDir, env: {} });
+          assert.equal(persisted.delivery.status, 'pending');
+          assert.equal(persisted.delivery.attempts, 1);
+          await reconnected.reportDelivery({
+            sessionId: 'sess-2', requestId: 'req-catchup', outcome: 'accepted', inputId: 'input-catchup',
+          });
+          const delivered = await getCompletionEvent(offline.eventId, { stateDir, env: {} });
+          assert.equal(delivered.delivery.status, 'delivered');
+          assert.equal(delivered.delivery.outcome, 'accepted');
+          assert.equal(delivered.delivery.inputId, 'input-catchup');
+        } finally {
+          reconnected.close();
+        }
+      } finally {
+        client.close();
+      }
+    } finally {
+      await service.stop({ force: true });
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+  }
+});
