@@ -1,0 +1,509 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { readdir, readFile, stat, unlink } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  acquireWaitServiceStartLock,
+  cleanupStaleStartLock,
+  isMissingError,
+  isProcessAlive,
+  probeWaitServiceEndpoint,
+  queryProcessStartTime,
+  readWaitServiceRegistry,
+  resolveWaitServiceStateDir,
+  unlinkIfExists,
+  waitServicePaths,
+  WaitServiceError,
+  WAIT_SERVICE_TEMP_MAX_AGE_MS,
+  type ProcessStartTimeQuery,
+  type WaitServiceClientType,
+  type WaitServicePaths,
+  type WaitServiceRegistry,
+  type WaitServiceStateDirOptions,
+} from "./wait-service-common.js";
+import {
+  connectWaitService,
+  type WaitServiceClientOptions,
+} from "./wait-service-client.js";
+import type {
+  WaitServiceListResult,
+  WaitServiceStatus,
+  WaitServiceStopParams,
+} from "./wait-service-protocol.js";
+
+export interface WaitServiceAdminOptions extends WaitServiceStateDirOptions {
+  protocolVersion?: number;
+  buildVersion?: string;
+  connectTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  processStartTimeQuery?: ProcessStartTimeQuery;
+}
+
+function clientOptions(options: WaitServiceAdminOptions, clientType: WaitServiceClientType): WaitServiceClientOptions {
+  return {
+    stateDir: options.stateDir,
+    homeDir: options.homeDir,
+    env: options.env,
+    clientType,
+    protocolVersion: options.protocolVersion,
+    buildVersion: options.buildVersion,
+    connectTimeoutMs: options.connectTimeoutMs,
+    requestTimeoutMs: options.requestTimeoutMs,
+  };
+}
+
+function adminPaths(options: WaitServiceAdminOptions): WaitServicePaths {
+  return waitServicePaths(resolveWaitServiceStateDir(options));
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise(resolveDelay => {
+    setTimeout(resolveDelay, ms);
+  });
+}
+
+function isUnavailable(error: unknown): boolean {
+  return error instanceof WaitServiceError && error.code === "SERVICE_UNAVAILABLE";
+}
+
+function isTransientUnavailable(error: unknown): boolean {
+  return error instanceof WaitServiceError
+    && (error.code === "SERVICE_UNAVAILABLE" || error.code === "SERVICE_STOPPING" || error.code === "SERVICE_DISCONNECTED");
+}
+
+export interface WaitServiceStatusResult {
+  running: boolean;
+  service: WaitServiceStatus | null;
+  staleRegistry?: boolean;
+  registry?: WaitServiceRegistry;
+}
+
+export async function getWaitServiceStatus(options: WaitServiceAdminOptions = {}): Promise<WaitServiceStatusResult> {
+  const paths = adminPaths(options);
+  try {
+    const client = await connectWaitService(clientOptions(options, "cli"));
+    try {
+      return { running: true, service: await client.status() };
+    } finally {
+      client.close();
+    }
+  } catch (error) {
+    if (!isUnavailable(error)) throw error;
+  }
+  const read = await readWaitServiceRegistry(paths.registryPath);
+  if (read.status === "valid") {
+    return { running: false, service: null, staleRegistry: true, registry: read.registry };
+  }
+  if (read.status === "invalid") return { running: false, service: null, staleRegistry: true };
+  return { running: false, service: null };
+}
+
+export interface WaitServiceListAdminResult extends WaitServiceListResult {
+  running: boolean;
+  service: WaitServiceStatus | null;
+}
+
+export async function listWaitService(options: WaitServiceAdminOptions = {}): Promise<WaitServiceListAdminResult> {
+  try {
+    const client = await connectWaitService(clientOptions(options, "cli"));
+    try {
+      const service = await client.status();
+      const list = await client.list();
+      return { running: true, service, tasks: list.tasks, events: list.events };
+    } finally {
+      client.close();
+    }
+  } catch (error) {
+    if (!isUnavailable(error)) throw error;
+  }
+  // Task observation and event ledgers arrive with later tickets; offline list
+  // still answers with the stable empty structure.
+  return { running: false, service: null, tasks: [], events: [] };
+}
+
+export interface WaitServiceEnsureOptions extends WaitServiceAdminOptions {
+  idleTimeoutMs?: number;
+  startTimeoutMs?: number;
+}
+
+export interface WaitServiceEnsureResult {
+  running: true;
+  started: boolean;
+  service: WaitServiceStatus;
+}
+
+function hostEntrypoint(): string {
+  return fileURLToPath(new URL("../cli/service-host.js", import.meta.url));
+}
+
+export async function ensureWaitService(options: WaitServiceEnsureOptions = {}): Promise<WaitServiceEnsureResult> {
+  const stateDir = resolveWaitServiceStateDir(options);
+  const paths = waitServicePaths(stateDir);
+  const connectOptions = { ...options, stateDir };
+  try {
+    const client = await connectWaitService(clientOptions(connectOptions, "cli"));
+    try {
+      return { running: true, started: false, service: await client.status() };
+    } finally {
+      client.close();
+    }
+  } catch (error) {
+    if (!isTransientUnavailable(error)) throw error;
+  }
+
+  const startTimeoutMs = options.startTimeoutMs ?? 5000;
+  const deadline = Date.now() + startTimeoutMs;
+  const env: NodeJS.ProcessEnv = { ...process.env, ...(options.env ?? {}), SSH_MCP_SERVICE_STATE_DIR: paths.stateDir };
+  let child: ChildProcess | undefined;
+  let spawnCount = 0;
+  let lastSpawnAt = 0;
+  let childExitCode: number | null | undefined;
+  const spawnHost = () => {
+    const args = [hostEntrypoint(), "--state-dir", paths.stateDir];
+    if (options.idleTimeoutMs !== undefined) args.push("--idle-timeout", String(options.idleTimeoutMs));
+    const spawned = spawn(process.execPath, args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env,
+    });
+    spawned.once("error", () => undefined);
+    spawned.once("exit", code => {
+      if (child === spawned) childExitCode = code;
+    });
+    spawned.unref();
+    child = spawned;
+    childExitCode = undefined;
+    spawnCount++;
+    lastSpawnAt = Date.now();
+  };
+  spawnHost();
+
+  while (Date.now() < deadline) {
+    try {
+      const client = await connectWaitService({ ...clientOptions(connectOptions, "cli"), connectTimeoutMs: 300 });
+      let status: WaitServiceStatus;
+      try {
+        status = await client.status();
+      } finally {
+        client.close();
+      }
+      return { running: true, started: child?.pid === status.pid, service: status };
+    } catch (error) {
+      if (!isTransientUnavailable(error)) throw error;
+    }
+    const exited = childExitCode !== undefined;
+    if ((!child || exited) && spawnCount < 4) {
+      const waitAfterExit = exited && childExitCode === 0 ? 250 : 0;
+      if (Date.now() - lastSpawnAt >= waitAfterExit) spawnHost();
+    }
+    await delay(Math.max(1, Math.min(25, deadline - Date.now())));
+  }
+  throw new WaitServiceError("SERVICE_START_TIMEOUT", "Timed out waiting for the shared wait service to start", {
+    stateDir: paths.stateDir,
+    spawnedPid: child?.pid,
+  });
+}
+
+export interface WaitServiceStopOptions extends WaitServiceAdminOptions {
+  force?: boolean;
+  drain?: boolean;
+  timeoutMs?: number;
+  waitTimeoutMs?: number;
+}
+
+export interface WaitServiceStopResult {
+  running: false;
+  stopped: boolean;
+  serviceId?: string;
+  forced?: boolean;
+  drained?: boolean;
+}
+
+export async function stopWaitService(options: WaitServiceStopOptions = {}): Promise<WaitServiceStopResult> {
+  const paths = adminPaths(options);
+  const force = options.force === true;
+  const drain = options.drain === true;
+  let client;
+  try {
+    client = await connectWaitService(clientOptions(options, "cli"));
+  } catch (error) {
+    if (isUnavailable(error)) {
+      return { running: false, stopped: false, forced: force, drained: drain };
+    }
+    throw error;
+  }
+  const serviceId = client.hello.serviceId;
+  const pid = client.hello.pid;
+  try {
+    const params: WaitServiceStopParams = {};
+    if (force) params.force = true;
+    if (drain) params.drain = true;
+    if (options.timeoutMs !== undefined) params.timeoutMs = options.timeoutMs;
+    try {
+      await client.stop(params);
+    } catch (error) {
+      // A forced stop may close the connection before its acknowledgement arrives.
+      const tolerated = error instanceof WaitServiceError
+        && (error.code === "SERVICE_DISCONNECTED" || error.code === "SERVICE_REQUEST_TIMEOUT");
+      if (!(force && tolerated)) throw error;
+    }
+  } finally {
+    client.close();
+  }
+
+  const waitTimeoutMs = options.waitTimeoutMs ?? 5000;
+  const deadline = Date.now() + waitTimeoutMs;
+  while (Date.now() < deadline) {
+    const reachable = await probeWaitServiceEndpoint(paths.endpoint, 150);
+    const read = await readWaitServiceRegistry(paths.registryPath);
+    const stillRegistered = read.status === "valid" && read.registry.serviceId === serviceId;
+    if (!reachable && !stillRegistered) {
+      return { running: false, stopped: true, serviceId, forced: force, drained: drain };
+    }
+    await delay(25);
+  }
+
+  if (force) {
+    // Verify service identity (start time + serviceId) before any kill fallback;
+    // never signal a PID that may have been reused by an unrelated process.
+    const read = await readWaitServiceRegistry(paths.registryPath);
+    const registry = read.status === "valid" ? read.registry : undefined;
+    if (registry && registry.serviceId === serviceId && registry.pid === pid) {
+      const liveStart = await (options.processStartTimeQuery ?? queryProcessStartTime)(registry.pid).catch(() => undefined);
+      if (liveStart && registry.processStartTime !== "unavailable" && liveStart === registry.processStartTime) {
+        try {
+          process.kill(registry.pid);
+        } catch {
+          // ESRCH or refused: wait for the normal exit check below.
+        }
+        const killDeadline = Date.now() + 1000;
+        while (Date.now() < killDeadline) {
+          if (!isProcessAlive(registry.pid)) {
+            await unlinkIfExists(paths.registryPath).catch(() => undefined);
+            return { running: false, stopped: true, serviceId, forced: true, drained: drain };
+          }
+          await delay(25);
+        }
+      }
+    }
+  }
+  throw new WaitServiceError("SERVICE_STOP_TIMEOUT", "The shared wait service did not stop in time", {
+    serviceId,
+    pid,
+  });
+}
+
+export interface WaitServiceReapOptions extends WaitServiceAdminOptions {
+  tempMaxAgeMs?: number;
+  lockTimeoutMs?: number;
+}
+
+export interface WaitServiceReapResult {
+  running: boolean;
+  serviceId?: string;
+  removedRegistry: boolean;
+  removedEndpoint: boolean;
+  terminatedServicePids: number[];
+  pidReused: number[];
+  removedWaiters: string[];
+  terminatedWaiterPids: number[];
+  removedTempFiles: string[];
+  removedStaleLock: boolean;
+  skipped: string[];
+}
+
+/** Legacy per-task waiter records (pre-service versions) live in waiters/*.json.
+ * Reap clears the records and terminates only processes whose recorded start
+ * identity still matches the live process, never a PID reused by someone else. */
+async function reapLegacyWaiters(
+  paths: WaitServicePaths,
+  queryStart: ProcessStartTimeQuery,
+  result: WaitServiceReapResult,
+): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(paths.waitersDir);
+  } catch (error) {
+    if (isMissingError(error)) return;
+    throw error;
+  }
+  for (const name of entries.filter(entry => entry.endsWith(".json")).sort()) {
+    const file = join(paths.waitersDir, name);
+    let record: { pid?: unknown; processStartTime?: unknown } | undefined;
+    try {
+      record = JSON.parse(await readFile(file, "utf8")) as { pid?: unknown; processStartTime?: unknown };
+    } catch {
+      record = undefined;
+    }
+    const pid = typeof record?.pid === "number" && Number.isSafeInteger(record.pid) && record.pid > 0
+      ? record.pid
+      : undefined;
+    const recorded = typeof record?.processStartTime === "string" ? record.processStartTime : undefined;
+    if (pid !== undefined && recorded && recorded !== "unavailable" && isProcessAlive(pid)) {
+      const liveStart = await queryStart(pid).catch(() => undefined);
+      if (liveStart !== undefined && liveStart === recorded) {
+        try {
+          process.kill(pid);
+          result.terminatedWaiterPids.push(pid);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | undefined)?.code !== "ESRCH") {
+            result.skipped.push(`waiter-kill-failed:${pid}`);
+          }
+        }
+      } else if (liveStart !== undefined && liveStart !== recorded) {
+        result.pidReused.push(pid);
+      } else if (liveStart === undefined) {
+        result.skipped.push(`waiter-identity-unavailable:${pid}`);
+      }
+    }
+    await unlinkIfExists(file).catch(() => undefined);
+    result.removedWaiters.push(name);
+  }
+}
+
+async function cleanupTempFiles(paths: WaitServicePaths, maxAgeMs: number): Promise<string[]> {
+  const removed: string[] = [];
+  const now = Date.now();
+  const scan = async (directory: string, prefix: string) => {
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch (error) {
+      if (isMissingError(error)) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".tmp")) continue;
+      const file = join(directory, entry.name);
+      try {
+        const info = await stat(file);
+        if (now - info.mtimeMs <= maxAgeMs) continue;
+        await unlink(file);
+        removed.push(prefix + entry.name);
+      } catch (error) {
+        if (!isMissingError(error)) throw error;
+      }
+    }
+  };
+  await scan(paths.stateDir, "");
+  await scan(paths.inboxDir, "inbox/");
+  await scan(paths.eventsDir, "events/");
+  return removed;
+}
+
+export async function reapWaitService(options: WaitServiceReapOptions = {}): Promise<WaitServiceReapResult> {
+  const stateDir = resolveWaitServiceStateDir(options);
+  const paths = waitServicePaths(stateDir);
+  const queryStart = options.processStartTimeQuery ?? queryProcessStartTime;
+  const result: WaitServiceReapResult = {
+    running: false,
+    removedRegistry: false,
+    removedEndpoint: false,
+    terminatedServicePids: [],
+    pidReused: [],
+    removedWaiters: [],
+    terminatedWaiterPids: [],
+    removedTempFiles: [],
+    removedStaleLock: false,
+    skipped: [],
+  };
+
+  let live = false;
+  try {
+    const client = await connectWaitService({ ...clientOptions({ ...options, stateDir }, "cli"), connectTimeoutMs: 500 });
+    live = true;
+    result.running = true;
+    result.serviceId = client.hello.serviceId;
+    client.close();
+  } catch (error) {
+    if (error instanceof WaitServiceError) {
+      if (error.code === "SERVICE_UNAVAILABLE") {
+        live = await probeWaitServiceEndpoint(paths.endpoint, 400);
+      } else if (error.code === "SERVICE_VERSION_INCOMPATIBLE") {
+        // The endpoint is owned by a live (older or newer) service; leave it alone.
+        live = true;
+        result.running = true;
+      } else if (error.code === "SERVICE_INVALID_TOKEN" || error.code === "SERVICE_TOKEN_UNAVAILABLE"
+        || error.code === "SERVICE_DISCONNECTED" || error.code === "SERVICE_PROTOCOL_ERROR") {
+        live = await probeWaitServiceEndpoint(paths.endpoint, 400);
+        if (live) result.running = true;
+      } else {
+        throw error;
+      }
+    } else {
+      throw error;
+    }
+  }
+  if (!live && await probeWaitServiceEndpoint(paths.endpoint, 400)) {
+    live = true;
+    result.running = true;
+  }
+
+  let stateDirPresent = false;
+  try {
+    stateDirPresent = (await stat(paths.stateDir)).isDirectory();
+  } catch {
+    stateDirPresent = false;
+  }
+  if (!live && stateDirPresent) {
+    if (await cleanupStaleStartLock(paths.startLockPath).catch(() => false)) {
+      result.removedStaleLock = true;
+    }
+    let lock: (() => Promise<void>) | undefined;
+    try {
+      lock = await acquireWaitServiceStartLock(paths, { timeoutMs: options.lockTimeoutMs ?? 1500 });
+    } catch (error) {
+      result.skipped.push("start-lock-busy");
+    }
+    try {
+      if (lock) {
+        const read = await readWaitServiceRegistry(paths.registryPath);
+        if (read.status === "valid") {
+          const registry = read.registry;
+          const alive = isProcessAlive(registry.pid);
+          const liveStart = alive ? await queryStart(registry.pid).catch(() => undefined) : undefined;
+          const verified = alive && liveStart !== undefined
+            && registry.processStartTime !== "unavailable"
+            && liveStart === registry.processStartTime;
+          if (verified) {
+            try {
+              process.kill(registry.pid);
+              result.terminatedServicePids.push(registry.pid);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException | undefined)?.code !== "ESRCH") {
+                result.skipped.push(`service-kill-failed:${registry.pid}`);
+              }
+            }
+          } else if (alive && liveStart !== undefined && liveStart !== registry.processStartTime) {
+            result.pidReused.push(registry.pid);
+          } else if (alive && liveStart === undefined) {
+            result.skipped.push(`service-identity-unavailable:${registry.pid}`);
+          }
+          const removed = await unlinkIfExists(paths.registryPath).catch(() => false);
+          result.removedRegistry = removed;
+        } else if (read.status === "invalid") {
+          const removed = await unlinkIfExists(paths.registryPath).catch(() => false);
+          result.removedRegistry = removed;
+        }
+
+        if (process.platform !== "win32") {
+          try {
+            const info = await stat(paths.endpoint);
+            if (info.isSocket() && !(await probeWaitServiceEndpoint(paths.endpoint, 200))) {
+              if (await unlinkIfExists(paths.endpoint)) result.removedEndpoint = true;
+            }
+          } catch (error) {
+            if (!isMissingError(error)) result.skipped.push("endpoint-cleanup-failed");
+          }
+        }
+      }
+    } finally {
+      if (lock) await lock().catch(() => undefined);
+    }
+  }
+
+  await reapLegacyWaiters(paths, queryStart, result);
+  result.removedTempFiles = await cleanupTempFiles(paths, options.tempMaxAgeMs ?? WAIT_SERVICE_TEMP_MAX_AGE_MS);
+  return result;
+}

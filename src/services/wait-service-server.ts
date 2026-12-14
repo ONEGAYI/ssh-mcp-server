@@ -1,0 +1,803 @@
+import { chmod, stat } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { randomUUID } from "node:crypto";
+import { SERVER_CONFIG } from "../config/server.js";
+import {
+  acquireWaitServiceStartLock,
+  DEFAULT_WAIT_SERVICE_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_WAIT_SERVICE_IDLE_TIMEOUT_MS,
+  ensureWaitServiceDirectories,
+  ensureWaitServiceToken,
+  isMissingError,
+  probeWaitServiceEndpoint,
+  queryProcessStartTime,
+  removeWaitServiceRegistryIfOwned,
+  unlinkIfExists,
+  waitServicePaths,
+  writeWaitServiceRegistry,
+  WaitServiceError,
+  type ProcessStartTimeQuery,
+  type WaitServicePaths,
+  type WaitServiceRegistry,
+} from "./wait-service-common.js";
+import {
+  attachWaitServiceLineReader,
+  encodeWaitServiceLine,
+  validateWaitServiceHello,
+  validateWaitServiceParams,
+  validateWaitServiceRequest,
+  type WaitServiceHello,
+  type WaitServiceHelloError,
+  type WaitServiceHelloOk,
+  type WaitServiceListResult,
+  type WaitServiceScope,
+  type WaitServiceStatus,
+  type WaitServiceStopParams,
+} from "./wait-service-protocol.js";
+
+export interface WaitServiceWorkload {
+  observedTasks(): number;
+  activeTasks(): number;
+  pendingEvents(): number;
+}
+
+export interface WaitServiceClock {
+  now(): number;
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const realClock: WaitServiceClock = {
+  now: () => Date.now(),
+  setTimeout: (callback, ms) => {
+    const timer = setTimeout(callback, ms);
+    timer.unref?.();
+    return timer;
+  },
+  clearTimeout: handle => clearTimeout(handle as NodeJS.Timeout),
+};
+
+const zeroWorkload: WaitServiceWorkload = {
+  observedTasks: () => 0,
+  activeTasks: () => 0,
+  pendingEvents: () => 0,
+};
+
+export interface WaitServiceScopeAuthorizer {
+  (hello: WaitServiceHello, scope: WaitServiceScope, method: string): void | Promise<void>;
+}
+
+export interface WaitServiceOptions {
+  stateDir: string;
+  idleTimeoutMs?: number;
+  heartbeatIntervalMs?: number;
+  protocolVersion?: number;
+  buildVersion?: string;
+  processStartTime?: string;
+  processStartTimeQuery?: ProcessStartTimeQuery;
+  clock?: WaitServiceClock;
+  workload?: WaitServiceWorkload;
+  authorizeScope?: WaitServiceScopeAuthorizer;
+}
+
+type ServiceState = "idle" | "starting" | "running" | "stopping" | "stopped";
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value?: T | PromiseLike<T>) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value?: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = value => res(value as T | PromiseLike<T>);
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function listenServer(server: Server, endpoint: string): Promise<void> {
+  return new Promise((resolveListen, rejectListen) => {
+    const onError = (error: Error) => {
+      server.off("listening", onListening);
+      rejectListen(error);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      resolveListen();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(endpoint);
+  });
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise(resolveDelay => {
+    setTimeout(resolveDelay, ms);
+  });
+}
+
+interface ConnectionSession {
+  socket: Socket;
+  authenticated: boolean;
+  hello?: WaitServiceHello;
+  handshakeTimer?: NodeJS.Timeout;
+  closed: boolean;
+}
+
+export class WaitService {
+  readonly serviceId = randomUUID();
+  readonly paths: WaitServicePaths;
+  private readonly idleTimeoutMs: number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly protocolVersion: number;
+  private readonly buildVersion: string;
+  private readonly clock: WaitServiceClock;
+  private readonly workload: WaitServiceWorkload;
+  private readonly authorizeScope?: WaitServiceScopeAuthorizer;
+  private readonly processStartTimeOverride?: string;
+  private readonly processStartTimeQuery: ProcessStartTimeQuery;
+  private readonly server: Server;
+  private readonly sockets = new Set<Socket>();
+  private readonly closed = deferred<void>();
+  private readonly ready = deferred<void>();
+  private state: ServiceState = "idle";
+  private token = "";
+  private processStartTime = "";
+  private startedAt = "";
+  private lastHeartbeatAt = "";
+  private lastActivityAt = 0;
+  private idleSince?: number;
+  private idleTimer?: unknown;
+  private heartbeatTimer?: unknown;
+  private inFlight = 0;
+  private inFlightWaiters: Array<() => void> = [];
+  private shutdownPromise?: Promise<void>;
+  private serverClosePromise?: Promise<void>;
+  private writeQueue: Promise<void> = Promise.resolve();
+  private lastError?: string;
+  private bound = false;
+
+  constructor(options: WaitServiceOptions) {
+    this.paths = waitServicePaths(options.stateDir);
+    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_WAIT_SERVICE_IDLE_TIMEOUT_MS;
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_WAIT_SERVICE_HEARTBEAT_INTERVAL_MS;
+    this.protocolVersion = options.protocolVersion ?? 1;
+    this.buildVersion = options.buildVersion ?? SERVER_CONFIG.version;
+    this.clock = options.clock ?? realClock;
+    this.workload = options.workload ?? zeroWorkload;
+    this.authorizeScope = options.authorizeScope;
+    this.processStartTimeOverride = options.processStartTime;
+    this.processStartTimeQuery = options.processStartTimeQuery ?? queryProcessStartTime;
+    if (!Number.isSafeInteger(this.idleTimeoutMs) || this.idleTimeoutMs < 0) {
+      throw new WaitServiceError("SERVICE_INVALID_OPTION", "idleTimeoutMs must be a nonnegative integer");
+    }
+    if (!Number.isSafeInteger(this.heartbeatIntervalMs) || this.heartbeatIntervalMs <= 0) {
+      throw new WaitServiceError("SERVICE_INVALID_OPTION", "heartbeatIntervalMs must be a positive integer");
+    }
+    if (!Number.isSafeInteger(this.protocolVersion) || this.protocolVersion < 1) {
+      throw new WaitServiceError("SERVICE_INVALID_OPTION", "protocolVersion must be a positive integer");
+    }
+    if (!this.buildVersion) throw new WaitServiceError("SERVICE_INVALID_OPTION", "buildVersion is required");
+    this.server = createServer(socket => {
+      void this.handleConnection(socket);
+    });
+  }
+
+  get whenClosed(): Promise<void> {
+    return this.closed.promise;
+  }
+
+  get endpoint(): string {
+    return this.paths.endpoint;
+  }
+
+  get status(): WaitServiceStatus {
+    return this.getStatus();
+  }
+
+  async start(): Promise<WaitServiceStatus> {
+    if (this.state !== "idle") {
+      throw new WaitServiceError("SERVICE_INVALID_STATE", "The shared wait service has already been started");
+    }
+    this.state = "starting";
+    try {
+      await ensureWaitServiceDirectories(this.paths);
+      this.token = await ensureWaitServiceToken(this.paths);
+      this.startedAt = new Date(this.clock.now()).toISOString();
+      this.lastHeartbeatAt = this.startedAt;
+
+      const release = await acquireWaitServiceStartLock(this.paths, { timeoutMs: 5000 });
+      try {
+        await this.listenWithinLock();
+        // Query process identity only after winning the endpoint to keep loser startups fast.
+        this.processStartTime = this.processStartTimeOverride
+          ?? await this.processStartTimeQuery(process.pid)
+          ?? "unavailable";
+        const registry = this.registrySnapshot();
+        await this.writeRegistry(registry);
+      } catch (error) {
+        await this.closeServerQuietly();
+        throw error;
+      } finally {
+        await release().catch(() => undefined);
+      }
+
+      this.state = "running";
+      this.lastActivityAt = this.clock.now();
+      this.idleSince = this.hasActiveWork() ? undefined : this.lastActivityAt;
+      this.ready.resolve();
+      this.scheduleHeartbeat();
+      this.scheduleIdleTimer();
+      return this.getStatus();
+    } catch (error) {
+      this.state = "stopped";
+      this.ready.reject(error);
+      this.ready.promise.catch(() => undefined);
+      this.closed.resolve();
+      throw error;
+    }
+  }
+
+  private async listenWithinLock(): Promise<void> {
+    if (process.platform !== "win32") {
+      let exists = true;
+      try {
+        const info = await stat(this.paths.endpoint);
+        if (!info.isSocket()) {
+          throw new WaitServiceError("SERVICE_ENDPOINT_BLOCKED", `Endpoint path is not a socket: ${this.paths.endpoint}`);
+        }
+      } catch (error) {
+        if (isMissingError(error)) exists = false;
+        else throw error;
+      }
+      if (exists) {
+        if (await probeWaitServiceEndpoint(this.paths.endpoint, 300)) {
+          throw new WaitServiceError("SERVICE_ALREADY_RUNNING", "A shared wait service is already listening");
+        }
+        await unlinkIfExists(this.paths.endpoint).catch(() => undefined);
+      }
+    }
+    try {
+      await listenServer(this.server, this.paths.endpoint);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
+        throw new WaitServiceError("SERVICE_ALREADY_RUNNING", "A shared wait service is already listening");
+      }
+      throw error;
+    }
+    this.bound = true;
+    if (process.platform !== "win32") {
+      await chmod(this.paths.endpoint, 0o600).catch(() => undefined);
+    }
+    this.server.on("error", error => {
+      this.lastError = error.message;
+    });
+  }
+
+  private async closeServerQuietly(): Promise<void> {
+    try {
+      await new Promise<void>(resolveClose => {
+        try {
+          this.server.close(() => resolveClose());
+        } catch {
+          resolveClose();
+        }
+      });
+    } catch {
+      // Ignore cleanup failures while reporting the original startup error.
+    }
+    if (this.bound && process.platform !== "win32") {
+      await unlinkIfExists(this.paths.endpoint).catch(() => undefined);
+    }
+    this.bound = false;
+  }
+
+  private async writeRegistry(registry: WaitServiceRegistry): Promise<void> {
+    await writeWaitServiceRegistry(this.paths.registryPath, registry);
+  }
+
+  private registrySnapshot(): WaitServiceRegistry {
+    const counts = this.counts();
+    return {
+      schemaVersion: 1,
+      serviceId: this.serviceId,
+      pid: process.pid,
+      processStartTime: this.processStartTime,
+      protocolVersion: this.protocolVersion,
+      buildVersion: this.buildVersion,
+      endpoint: this.paths.endpoint,
+      tokenPath: this.paths.tokenPath,
+      startedAt: this.startedAt,
+      lastHeartbeatAt: this.lastHeartbeatAt,
+      observedTasks: counts.observedTasks,
+    };
+  }
+
+  private persistRegistry(): Promise<void> {
+    const snapshot = this.registrySnapshot();
+    const run = this.writeQueue.then(() => this.writeRegistry(snapshot));
+    this.writeQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private counts(): { observedTasks: number; activeTasks: number; pendingEvents: number } {
+    const safeCount = (read: () => number): number => {
+      try {
+        const value = read();
+        return Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+      } catch {
+        return 0;
+      }
+    };
+    return {
+      observedTasks: safeCount(() => this.workload.observedTasks()),
+      activeTasks: safeCount(() => this.workload.activeTasks()),
+      pendingEvents: safeCount(() => this.workload.pendingEvents()),
+    };
+  }
+
+  private hasActiveWork(): boolean {
+    const counts = this.counts();
+    return counts.observedTasks > 0 || counts.activeTasks > 0 || counts.pendingEvents > 0;
+  }
+
+  getStatus(): WaitServiceStatus {
+    const counts = this.counts();
+    return {
+      serviceId: this.serviceId,
+      pid: process.pid,
+      processStartTime: this.processStartTime,
+      protocolVersion: this.protocolVersion,
+      buildVersion: this.buildVersion,
+      endpoint: this.paths.endpoint,
+      tokenPath: this.paths.tokenPath,
+      stateDir: this.paths.stateDir,
+      startedAt: this.startedAt,
+      lastHeartbeatAt: this.lastHeartbeatAt,
+      idleTimeoutMs: this.idleTimeoutMs,
+      observedTasks: counts.observedTasks,
+      activeTasks: counts.activeTasks,
+      pendingEvents: counts.pendingEvents,
+    };
+  }
+
+  async list(_scope: WaitServiceScope = {}): Promise<WaitServiceListResult> {
+    return { tasks: [], events: [] };
+  }
+
+  notifyWorkChanged(): void {
+    if (this.state !== "running") return;
+    if (this.hasActiveWork()) {
+      this.clearIdleTimer();
+      this.idleSince = undefined;
+      return;
+    }
+    if (this.idleSince === undefined) this.idleSince = this.clock.now();
+    this.scheduleIdleTimer();
+  }
+
+  private touchActivity(): void {
+    this.lastActivityAt = this.clock.now();
+    if (!this.hasActiveWork()) {
+      this.idleSince = this.lastActivityAt;
+      this.scheduleIdleTimer();
+    }
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== undefined) {
+      this.clock.clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+
+  private scheduleIdleTimer(): void {
+    if (this.state !== "running") return;
+    this.clearIdleTimer();
+    if (this.hasActiveWork()) {
+      this.idleSince = undefined;
+      return;
+    }
+    if (this.idleSince === undefined) this.idleSince = this.clock.now();
+    const remaining = Math.max(0, this.idleSince + this.idleTimeoutMs - this.clock.now());
+    this.idleTimer = this.clock.setTimeout(() => {
+      this.idleTimer = undefined;
+      this.onIdleTimer();
+    }, remaining);
+  }
+
+  private onIdleTimer(): void {
+    if (this.state !== "running") return;
+    if (this.hasActiveWork()) {
+      this.idleSince = undefined;
+      return;
+    }
+    const now = this.clock.now();
+    if (this.idleSince === undefined) this.idleSince = now;
+    if (now >= this.idleSince + this.idleTimeoutMs) {
+      void this.beginShutdown({ force: false });
+      return;
+    }
+    this.scheduleIdleTimer();
+  }
+
+  private scheduleHeartbeat(): void {
+    if (this.state !== "running") return;
+    this.heartbeatTimer = this.clock.setTimeout(() => {
+      this.heartbeatTimer = undefined;
+      void this.onHeartbeat();
+    }, this.heartbeatIntervalMs);
+  }
+
+  private async onHeartbeat(): Promise<void> {
+    if (this.state !== "running") return;
+    this.lastHeartbeatAt = new Date(this.clock.now()).toISOString();
+    try {
+      await this.persistRegistry();
+    } catch (error) {
+      this.lastError = error instanceof Error ? error.message : String(error);
+    }
+    if (this.state === "running") this.scheduleHeartbeat();
+  }
+
+  private helloOkMessage(): WaitServiceHelloOk {
+    const status = this.getStatus();
+    return {
+      type: "hello-ok",
+      serviceId: status.serviceId,
+      pid: status.pid,
+      processStartTime: status.processStartTime,
+      protocolVersion: status.protocolVersion,
+      buildVersion: status.buildVersion,
+      startedAt: status.startedAt,
+      lastHeartbeatAt: status.lastHeartbeatAt,
+      idleTimeoutMs: status.idleTimeoutMs,
+      observedTasks: status.observedTasks,
+      activeTasks: status.activeTasks,
+      pendingEvents: status.pendingEvents,
+    };
+  }
+
+  private async handleConnection(socket: Socket): Promise<void> {
+    const session: ConnectionSession = { socket, authenticated: false, closed: false };
+    this.sockets.add(socket);
+    socket.on("close", () => {
+      session.closed = true;
+      this.sockets.delete(socket);
+      this.clearHandshakeTimer(session);
+    });
+    socket.on("error", () => {
+      socket.destroy();
+    });
+    try {
+      await this.ready.promise;
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (this.state !== "running" || socket.destroyed) {
+      socket.destroy();
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (!session.authenticated && !session.closed && !socket.destroyed) {
+        this.clearHandshakeTimer(session);
+        void this.writeAndEnd(socket, this.helloError({
+          code: "SERVICE_HANDSHAKE_TIMEOUT",
+          message: "Handshake timed out",
+          serviceProtocolVersion: this.protocolVersion,
+          serviceBuildVersion: this.buildVersion,
+        }));
+      }
+    }, 5000);
+    timer.unref?.();
+    session.handshakeTimer = timer;
+
+    let queue = Promise.resolve();
+    attachWaitServiceLineReader(socket, {
+      onMessage: value => {
+        queue = queue.then(async () => {
+          if (session.closed || socket.destroyed) return;
+          await this.handleIncomingMessage(session, value);
+        }).catch(() => {
+          socket.destroy();
+        });
+      },
+      onProtocolError: message => {
+        this.clearHandshakeTimer(session);
+        if (!session.authenticated) {
+          void this.writeAndEnd(socket, this.helloError({
+            code: "SERVICE_PROTOCOL_ERROR",
+            message,
+            serviceProtocolVersion: this.protocolVersion,
+            serviceBuildVersion: this.buildVersion,
+          }));
+        } else {
+          socket.destroy();
+        }
+      },
+    });
+  }
+
+  private clearHandshakeTimer(session: ConnectionSession): void {
+    if (session.handshakeTimer) {
+      clearTimeout(session.handshakeTimer);
+      session.handshakeTimer = undefined;
+    }
+  }
+
+  private helloError(error: Omit<WaitServiceHelloError, "type">): WaitServiceHelloError {
+    return { type: "hello-error", ...error };
+  }
+
+  private async handleIncomingMessage(session: ConnectionSession, value: unknown): Promise<void> {
+    if (!session.authenticated) {
+      const validation = validateWaitServiceHello(value, {
+        token: this.token,
+        protocolVersion: this.protocolVersion,
+        buildVersion: this.buildVersion,
+      });
+      if (!validation.ok) {
+        this.clearHandshakeTimer(session);
+        await this.writeAndEnd(session.socket, validation.error);
+        return;
+      }
+      this.clearHandshakeTimer(session);
+      session.authenticated = true;
+      session.hello = validation.hello;
+      if (this.state === "running") this.touchActivity();
+      await this.writeMessage(session.socket, this.helloOkMessage());
+      return;
+    }
+
+    const envelope = validateWaitServiceRequest(value);
+    if (!envelope.ok) {
+      if (envelope.id !== undefined) {
+        await this.writeErrorResponse(session.socket, envelope.id, envelope.error);
+      } else {
+        session.socket.destroy();
+      }
+      return;
+    }
+    if (this.state === "stopping" || this.state === "stopped") {
+      await this.writeErrorResponse(session.socket, envelope.request.id, {
+        code: "SERVICE_STOPPING",
+        message: "The shared wait service is stopping",
+      });
+      return;
+    }
+    const params = validateWaitServiceParams(envelope.request.method, envelope.request.params);
+    if (!params.ok) {
+      await this.writeErrorResponse(session.socket, envelope.request.id, params.error);
+      return;
+    }
+    if (envelope.request.method === "stop") {
+      await this.handleStopRequest(session, envelope.request.id, params.stop ?? {});
+      return;
+    }
+    this.touchActivity();
+    this.inFlight++;
+    try {
+      let result: unknown;
+      if (envelope.request.method === "status") {
+        result = this.getStatus();
+      } else {
+        const scope = params.scope ?? {};
+        try {
+          if (this.authorizeScope) await this.authorizeScope(session.hello!, scope, envelope.request.method);
+        } catch (error) {
+          await this.writeErrorResponse(session.socket, envelope.request.id, {
+            code: error instanceof WaitServiceError ? error.code : "SERVICE_FORBIDDEN",
+            message: error instanceof Error ? error.message : "Request scope is not authorized",
+          });
+          return;
+        }
+        result = await this.list(scope);
+      }
+      await this.writeMessage(session.socket, {
+        type: "response",
+        id: envelope.request.id,
+        ok: true,
+        result,
+      });
+    } catch (error) {
+      await this.writeErrorResponse(session.socket, envelope.request.id, {
+        code: error instanceof WaitServiceError ? error.code : "SERVICE_INTERNAL_ERROR",
+        message: error instanceof Error ? error.message : "Unexpected service error",
+      });
+    } finally {
+      this.inFlight--;
+      this.notifyInFlight();
+    }
+  }
+
+  private async handleStopRequest(session: ConnectionSession, id: string | number, params: WaitServiceStopParams): Promise<void> {
+    if (session.hello?.clientType !== "cli") {
+      await this.writeErrorResponse(session.socket, id, {
+        code: "SERVICE_FORBIDDEN",
+        message: "Only CLI clients may stop the shared wait service",
+      });
+      return;
+    }
+    if (this.state !== "running") {
+      await this.writeErrorResponse(session.socket, id, {
+        code: "SERVICE_STOPPING",
+        message: "The shared wait service is not running",
+      });
+      return;
+    }
+    this.state = "stopping";
+    const force = params.force === true;
+    const drain = params.drain === true;
+    await this.writeMessage(session.socket, {
+      type: "response",
+      id,
+      ok: true,
+      result: { stopped: true, force, drain },
+    });
+    setImmediate(() => {
+      void this.beginShutdown({ force, drain, timeoutMs: params.timeoutMs });
+    });
+  }
+
+  private notifyInFlight(): void {
+    if (this.inFlight > 0) return;
+    const waiters = this.inFlightWaiters.splice(0);
+    for (const waiter of waiters) waiter();
+  }
+
+  private waitForInFlight(): Promise<void> {
+    if (this.inFlight === 0) return Promise.resolve();
+    return new Promise(resolveWait => this.inFlightWaiters.push(resolveWait));
+  }
+
+  private async waitForWorkloadIdle(timeoutMs?: number): Promise<void> {
+    if (!this.hasActiveWork()) return;
+    const deadline = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
+    while (this.hasActiveWork()) {
+      if (Date.now() >= deadline) return;
+      await delay(25);
+    }
+  }
+
+  async stop(options: { force?: boolean; drain?: boolean; timeoutMs?: number } = {}): Promise<void> {
+    if (this.state === "idle") {
+      this.state = "stopped";
+      this.ready.reject(new WaitServiceError("SERVICE_INVALID_STATE", "The shared wait service was stopped before starting"));
+      this.ready.promise.catch(() => undefined);
+      this.closed.resolve();
+      return this.closed.promise;
+    }
+    if (this.state === "stopped") return this.closed.promise;
+    await this.beginShutdown({
+      force: options.force === true,
+      drain: options.drain === true,
+      timeoutMs: options.timeoutMs,
+    });
+    return this.closed.promise;
+  }
+
+  private beginShutdown(options: { force: boolean; drain?: boolean; timeoutMs?: number }): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.state = "stopping";
+    this.clearIdleTimer();
+    this.clearHeartbeatTimer();
+    this.shutdownPromise = this.runShutdown(options)
+      .catch(error => {
+        this.lastError = error instanceof Error ? error.message : String(error);
+      })
+      .finally(() => {
+        this.state = "stopped";
+        this.ready.promise.catch(() => undefined);
+        this.closed.resolve();
+      });
+    return this.shutdownPromise;
+  }
+
+  private clearHeartbeatTimer(): void {
+    if (this.heartbeatTimer !== undefined) {
+      this.clock.clearTimeout(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+  }
+
+  private async runShutdown(options: { force: boolean; drain?: boolean; timeoutMs?: number }): Promise<void> {
+    const force = options.force;
+    let releaseLock: (() => Promise<void>) | undefined;
+    try {
+      releaseLock = await acquireWaitServiceStartLock(this.paths, { timeoutMs: force ? 500 : 2000 }).catch(() => undefined);
+      this.serverClosePromise = new Promise<void>(resolveClose => {
+        try {
+          this.server.close(() => resolveClose());
+        } catch {
+          resolveClose();
+        }
+      });
+      if (this.bound && process.platform !== "win32") {
+        await unlinkIfExists(this.paths.endpoint).catch(() => undefined);
+      }
+      this.bound = false;
+      await this.writeQueue.catch(() => undefined);
+      await removeWaitServiceRegistryIfOwned(this.paths.registryPath, this.serviceId).catch(() => undefined);
+    } finally {
+      if (releaseLock) await releaseLock().catch(() => undefined);
+    }
+
+    if (!force) {
+      await this.waitForInFlight();
+      if (options.drain) await this.waitForWorkloadIdle(options.timeoutMs);
+      for (const socket of this.sockets) socket.end();
+      await this.awaitServerClosed(2000, true);
+    } else {
+      for (const socket of this.sockets) socket.destroy();
+      await this.awaitServerClosed(500, false);
+    }
+  }
+
+  private async awaitServerClosed(timeoutMs: number, destroyOnTimeout: boolean): Promise<void> {
+    const closePromise = this.serverClosePromise;
+    if (!closePromise) return;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>(resolveTimeout => {
+      timer = setTimeout(resolveTimeout, timeoutMs);
+    });
+    await Promise.race([closePromise, timeout]);
+    if (timer) clearTimeout(timer);
+    if (destroyOnTimeout && this.sockets.size > 0) {
+      for (const socket of this.sockets) socket.destroy();
+      await Promise.race([closePromise, delay(500)]);
+    }
+  }
+
+  private errorResponse(id: string | number, error: { code: string; message: string; details?: Record<string, unknown> }) {
+    return { type: "response" as const, id, ok: false as const, error };
+  }
+
+  private async writeErrorResponse(
+    socket: Socket,
+    id: string | number,
+    error: { code: string; message: string; details?: Record<string, unknown> },
+  ): Promise<void> {
+    await this.writeMessage(socket, this.errorResponse(id, error));
+  }
+
+  private writeMessage(socket: Socket, message: unknown): Promise<void> {
+    if (socket.destroyed || !socket.writable) return Promise.resolve();
+    return new Promise(resolveWrite => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        socket.off("close", done);
+        resolveWrite();
+      };
+      socket.once("close", done);
+      try {
+        socket.write(encodeWaitServiceLine(message), () => done());
+      } catch {
+        done();
+      }
+    });
+  }
+
+  private writeAndEnd(socket: Socket, message: unknown): Promise<void> {
+    if (socket.destroyed) return Promise.resolve();
+    return new Promise(resolveWrite => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolveWrite();
+      };
+      try {
+        socket.end(encodeWaitServiceLine(message), () => done());
+      } catch {
+        done();
+      }
+    });
+  }
+}

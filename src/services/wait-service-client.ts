@@ -1,0 +1,328 @@
+import { createConnection, type Socket } from "node:net";
+import { SERVER_CONFIG } from "../config/server.js";
+import {
+  WAIT_SERVICE_PROTOCOL_VERSION,
+  WaitServiceError,
+  readWaitServiceToken,
+  resolveWaitServiceStateDir,
+  waitServicePaths,
+  type WaitServiceClientType,
+} from "./wait-service-common.js";
+import {
+  attachWaitServiceLineReader,
+  encodeWaitServiceLine,
+  isPlainObject,
+  type WaitServiceHello,
+  type WaitServiceHelloOk,
+  type WaitServiceListResult,
+  type WaitServiceScope,
+  type WaitServiceStatus,
+  type WaitServiceStopParams,
+} from "./wait-service-protocol.js";
+
+export interface WaitServiceClientOptions {
+  stateDir?: string;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  clientType?: WaitServiceClientType;
+  protocolVersion?: number;
+  buildVersion?: string;
+  token?: string;
+  connectTimeoutMs?: number;
+  requestTimeoutMs?: number;
+}
+
+interface PendingRequest {
+  resolve: (value: unknown) => void;
+  reject: (error: unknown) => void;
+  timer: NodeJS.Timeout;
+}
+
+function connectEndpoint(endpoint: string, timeoutMs: number): Promise<Socket> {
+  return new Promise((resolveConnect, rejectConnect) => {
+    const socket = createConnection(endpoint);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      rejectConnect(new WaitServiceError("SERVICE_UNAVAILABLE", "Timed out connecting to the shared wait service"));
+    }, timeoutMs);
+    timer.unref?.();
+    const onError = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      rejectConnect(error);
+    };
+    socket.once("error", onError);
+    socket.once("connect", () => {
+      if (settled) {
+        socket.destroy();
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      socket.off("error", onError);
+      resolveConnect(socket);
+    });
+  });
+}
+
+function parseHelloOk(message: Record<string, unknown>): WaitServiceHelloOk | undefined {
+  for (const key of ["serviceId", "processStartTime", "buildVersion", "startedAt", "lastHeartbeatAt"]) {
+    if (typeof message[key] !== "string" || !message[key]) return undefined;
+  }
+  for (const key of ["pid", "protocolVersion", "idleTimeoutMs", "observedTasks", "activeTasks", "pendingEvents"]) {
+    if (typeof message[key] !== "number" || !Number.isFinite(message[key])) return undefined;
+  }
+  return message as unknown as WaitServiceHelloOk;
+}
+
+export class WaitServiceClient {
+  hello!: WaitServiceHelloOk;
+  readonly clientType: WaitServiceClientType;
+  private readonly socket: Socket;
+  private readonly requestTimeoutMs: number;
+  private readonly pending = new Map<string | number, PendingRequest>();
+  private nextId = 1;
+  private closed = false;
+  private closeMessage = "The shared wait service connection closed";
+  private awaitingHello = true;
+  private helloTimer?: NodeJS.Timeout;
+  private helloResolve?: (value: WaitServiceHelloOk) => void;
+  private helloReject?: (error: Error) => void;
+
+  private constructor(socket: Socket, requestTimeoutMs: number, clientType: WaitServiceClientType) {
+    this.socket = socket;
+    this.requestTimeoutMs = requestTimeoutMs;
+    this.clientType = clientType;
+    socket.on("error", error => {
+      this.failConnection(new WaitServiceError("SERVICE_DISCONNECTED", `Shared wait service connection error: ${error.message}`));
+    });
+    socket.on("close", () => {
+      this.failConnection(new WaitServiceError(
+        this.awaitingHello ? "SERVICE_UNAVAILABLE" : "SERVICE_DISCONNECTED",
+        this.closeMessage,
+      ));
+    });
+    attachWaitServiceLineReader(socket, {
+      onMessage: value => this.handleMessage(value),
+      onProtocolError: message => this.failConnection(new WaitServiceError("SERVICE_PROTOCOL_ERROR", message)),
+    });
+  }
+
+  static async connect(options: WaitServiceClientOptions = {}): Promise<WaitServiceClient> {
+    const stateDir = resolveWaitServiceStateDir({
+      stateDir: options.stateDir,
+      homeDir: options.homeDir,
+      env: options.env,
+    });
+    const paths = waitServicePaths(stateDir);
+    let socket: Socket;
+    try {
+      socket = await connectEndpoint(paths.endpoint, options.connectTimeoutMs ?? 2000);
+    } catch (error) {
+      if (error instanceof WaitServiceError) throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ECONNREFUSED" || code === "ECONNRESET" || code === "EPIPE" || code === "EACCES") {
+        throw new WaitServiceError("SERVICE_UNAVAILABLE", "The shared wait service is not running", code ? { cause: code } : undefined);
+      }
+      throw new WaitServiceError("SERVICE_UNAVAILABLE", `Could not connect to the shared wait service: ${(error as Error).message}`);
+    }
+    let token: string;
+    try {
+      token = options.token ?? await readWaitServiceToken(paths);
+    } catch (error) {
+      socket.destroy();
+      throw error;
+    }
+    if (!token) {
+      socket.destroy();
+      throw new WaitServiceError("SERVICE_TOKEN_UNAVAILABLE", "Shared wait service token is empty");
+    }
+    const clientType = options.clientType ?? "cli";
+    const client = new WaitServiceClient(socket, options.requestTimeoutMs ?? 5000, clientType);
+    const hello: WaitServiceHello = {
+      type: "hello",
+      token,
+      protocolVersion: options.protocolVersion ?? WAIT_SERVICE_PROTOCOL_VERSION,
+      buildVersion: options.buildVersion ?? SERVER_CONFIG.version,
+      clientType,
+    };
+    client.hello = await client.handshake(hello);
+    return client;
+  }
+
+  private handshake(hello: WaitServiceHello): Promise<WaitServiceHelloOk> {
+    return new Promise((resolveHello, rejectHello) => {
+      this.helloResolve = resolveHello;
+      this.helloReject = rejectHello;
+      this.helloTimer = setTimeout(() => {
+        this.failConnection(new WaitServiceError("SERVICE_UNAVAILABLE", "Timed out waiting for the shared wait service handshake"));
+      }, this.requestTimeoutMs);
+      this.helloTimer.unref?.();
+      this.writeRaw(hello).catch(error => {
+        this.failConnection(error instanceof WaitServiceError
+          ? error
+          : new WaitServiceError("SERVICE_UNAVAILABLE", (error as Error).message));
+      });
+    });
+  }
+
+  private rejectHello(error: WaitServiceError): void {
+    if (this.helloTimer) {
+      clearTimeout(this.helloTimer);
+      this.helloTimer = undefined;
+    }
+    this.awaitingHello = false;
+    const reject = this.helloReject;
+    this.helloResolve = undefined;
+    this.helloReject = undefined;
+    reject?.(error);
+  }
+
+  private failConnection(error: WaitServiceError): void {
+    this.closed = true;
+    if (this.awaitingHello) {
+      this.rejectHello(error);
+    }
+    for (const [id, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      this.pending.delete(id);
+      entry.reject(error);
+    }
+    this.socket.destroy();
+  }
+
+  private handleMessage(message: unknown): void {
+    if (this.awaitingHello) {
+      if (!isPlainObject(message)) {
+        this.failConnection(new WaitServiceError("SERVICE_PROTOCOL_ERROR", "Handshake response must be a JSON object"));
+        return;
+      }
+      if (message.type === "hello-error") {
+        const details: Record<string, unknown> = {};
+        if (typeof message.reason === "string") details.reason = message.reason;
+        if (typeof message.serviceProtocolVersion === "number") details.serviceProtocolVersion = message.serviceProtocolVersion;
+        if (typeof message.serviceBuildVersion === "string") details.serviceBuildVersion = message.serviceBuildVersion;
+        const code = typeof message.code === "string" ? message.code : "SERVICE_PROTOCOL_ERROR";
+        const text = typeof message.message === "string" ? message.message : "Shared wait service handshake failed";
+        this.rejectHello(new WaitServiceError(code, text, Object.keys(details).length ? details : undefined));
+        this.socket.destroy();
+        return;
+      }
+      if (message.type !== "hello-ok") {
+        this.failConnection(new WaitServiceError("SERVICE_PROTOCOL_ERROR", "Unexpected handshake response"));
+        return;
+      }
+      const helloOk = parseHelloOk(message);
+      if (!helloOk) {
+        this.failConnection(new WaitServiceError("SERVICE_PROTOCOL_ERROR", "Invalid hello-ok response"));
+        return;
+      }
+      if (this.helloTimer) {
+        clearTimeout(this.helloTimer);
+        this.helloTimer = undefined;
+      }
+      this.awaitingHello = false;
+      const resolve = this.helloResolve;
+      this.helloResolve = undefined;
+      this.helloReject = undefined;
+      resolve?.(helloOk);
+      return;
+    }
+    if (!isPlainObject(message) || message.type !== "response") {
+      this.failConnection(new WaitServiceError("SERVICE_PROTOCOL_ERROR", "Unexpected service response"));
+      return;
+    }
+    const id = message.id;
+    if (typeof id !== "string" && typeof id !== "number") {
+      this.failConnection(new WaitServiceError("SERVICE_PROTOCOL_ERROR", "Service response is missing its id"));
+      return;
+    }
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.pending.delete(id);
+    if (message.ok === true) {
+      entry.resolve(message.result);
+      return;
+    }
+    if (message.ok === false && isPlainObject(message.error) && typeof message.error.code === "string") {
+      const text = typeof message.error.message === "string" ? message.error.message : "Shared wait service request failed";
+      const details = isPlainObject(message.error.details) ? message.error.details : undefined;
+      entry.reject(new WaitServiceError(message.error.code, text, details));
+      return;
+    }
+    entry.reject(new WaitServiceError("SERVICE_PROTOCOL_ERROR", "Invalid service response"));
+  }
+
+  private writeRaw(message: unknown): Promise<void> {
+    if (this.socket.destroyed || !this.socket.writable) {
+      return Promise.reject(new WaitServiceError("SERVICE_DISCONNECTED", this.closeMessage));
+    }
+    return new Promise((resolveWrite, rejectWrite) => {
+      try {
+        this.socket.write(encodeWaitServiceLine(message), error => {
+          if (error) rejectWrite(new WaitServiceError("SERVICE_DISCONNECTED", error.message));
+          else resolveWrite();
+        });
+      } catch (error) {
+        rejectWrite(new WaitServiceError("SERVICE_DISCONNECTED", (error as Error).message));
+      }
+    });
+  }
+
+  request<T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = this.requestTimeoutMs): Promise<T> {
+    if (this.closed) {
+      return Promise.reject(new WaitServiceError("SERVICE_DISCONNECTED", this.closeMessage));
+    }
+    const id = this.nextId++;
+    return new Promise<T>((resolveRequest, rejectRequest) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        rejectRequest(new WaitServiceError("SERVICE_REQUEST_TIMEOUT", `Shared wait service request ${method} timed out`));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, {
+        resolve: value => resolveRequest(value as T),
+        reject: rejectRequest,
+        timer,
+      });
+      this.writeRaw({ type: "request", id, method, params }).catch(error => {
+        const entry = this.pending.get(id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        entry.reject(error);
+      });
+    });
+  }
+
+  status(): Promise<WaitServiceStatus> {
+    return this.request<WaitServiceStatus>("status", {});
+  }
+
+  list(scope: WaitServiceScope = {}): Promise<WaitServiceListResult> {
+    return this.request<WaitServiceListResult>("list", { ...scope });
+  }
+
+  stop(options: WaitServiceStopParams = {}): Promise<{ stopped: boolean; force: boolean; drain: boolean }> {
+    const params: Record<string, unknown> = {};
+    if (options.force !== undefined) params.force = options.force;
+    if (options.drain !== undefined) params.drain = options.drain;
+    if (options.timeoutMs !== undefined) params.timeoutMs = options.timeoutMs;
+    return this.request("stop", params);
+  }
+
+  close(): void {
+    this.socket.destroy();
+  }
+}
+
+/** Connect and complete the authenticated handshake with the shared wait service. */
+export function connectWaitService(options: WaitServiceClientOptions = {}): Promise<WaitServiceClient> {
+  return WaitServiceClient.connect(options);
+}

@@ -8,8 +8,15 @@ import { TransferService, TransferOutcome } from "../services/transfer-service.j
 import { MaintenanceService } from "../services/maintenance.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
 import { RemoteTask } from "../services/task-service.js";
+import {
+  ensureWaitService,
+  getWaitServiceStatus,
+  listWaitService,
+  reapWaitService,
+  stopWaitService,
+} from "../services/wait-service-admin.js";
 
-const HELP = `Usage: ssh-mcp-job <run|wait|status|cancel|pending|ack|cleanup|doctor|maintain> --workspace <profile.json> --session <session-id>
+const HELP = `Usage: ssh-mcp-job <run|wait|status|cancel|pending|ack|cleanup|doctor|maintain|service> --workspace <profile.json> --session <session-id>
   run --command <shell text> [--cwd <remote directory>] [--env KEY=value]
       [--execution-timeout <ms>] [--max-output-bytes <bytes>]
   wait|status|cancel|ack --job-id <id>
@@ -24,11 +31,14 @@ const HELP = `Usage: ssh-mcp-job <run|wait|status|cancel|pending|ack|cleanup|doc
   maintain                          Run one bounded expiry-reclamation round now (both ends);
                                     normally triggered automatically, at most hourly
   doctor                            Inspect remote capabilities and actual runtime libc
+  service <ensure|status|list|stop|reap> [--force|--drain] [--idle-timeout <ms>]
+                                    Manage the per-user shared wait service (no --workspace/--session)
 Run through your client's native command tool: ZCode background Shell, Codex command-session continuation, or AGY run_command async notification. Reattach remote jobs by their original jobId after a conversation restarts.
 Ending this local waiter does not cancel the remote task or transfer. Results remain pending until ack.`;
 
 const TASK_ACTIONS = ["run", "wait", "status", "cancel", "pending", "ack", "cleanup", "doctor", "maintain"];
 const TRANSFER_ACTIONS = ["start", "wait", "status", "resume", "cancel", "ack", "pending"];
+const SERVICE_ACTIONS = ["ensure", "status", "list", "stop", "reap"];
 /** Unknown publication also ends a waiter, but must never be acknowledged. */
 const WAIT_END_STATES = new Set(["completed", "failed", "cancelled", "unknown", "paused"]);
 
@@ -77,6 +87,43 @@ async function driveTransfer(transfers: TransferService, sessionId: string, tran
   }
 }
 
+async function runServiceCommand(
+  action: string,
+  values: { force?: boolean; drain?: boolean; "idle-timeout"?: string },
+): Promise<void> {
+  if (action !== "ensure" && action !== "stop" && (values.force || values.drain || values["idle-timeout"] !== undefined)) {
+    throw new RemoteAgentError("INVALID_OPTION", "Only service stop accepts --force/--drain and only service ensure accepts --idle-timeout");
+  }
+  if (action === "ensure") {
+    if (values.force || values.drain) throw new RemoteAgentError("INVALID_OPTION", "--force and --drain are only valid for service stop");
+    const idleTimeoutMs = values["idle-timeout"] === undefined ? undefined : numberOption(values["idle-timeout"]);
+    console.log(JSON.stringify({ kind: "service-ensure", ...(await ensureWaitService({ idleTimeoutMs })) }));
+    return;
+  }
+  if (action === "status") {
+    console.log(JSON.stringify({ kind: "service-status", ...(await getWaitServiceStatus()) }));
+    return;
+  }
+  if (action === "list") {
+    console.log(JSON.stringify({ kind: "service-list", ...(await listWaitService()) }));
+    return;
+  }
+  if (action === "stop") {
+    if (values["idle-timeout"] !== undefined) throw new RemoteAgentError("INVALID_OPTION", "--idle-timeout is only valid for service ensure");
+    if (values.force && values.drain) throw new RemoteAgentError("INVALID_OPTION", "--force and --drain cannot be combined");
+    console.log(JSON.stringify({
+      kind: "service-stop",
+      ...(await stopWaitService({ force: values.force === true, drain: values.drain === true })),
+    }));
+    return;
+  }
+  if (action === "reap") {
+    console.log(JSON.stringify({ kind: "service-reap", ...(await reapWaitService()) }));
+    return;
+  }
+  throw new RemoteAgentError("INVALID_OPTION", HELP);
+}
+
 async function main(): Promise<void> {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     help: { type: "boolean" }, workspace: { type: "string" }, session: { type: "string" },
@@ -87,11 +134,20 @@ async function main(): Promise<void> {
     "expected-version": { type: "string" }, "chunk-size": { type: "string" }, budget: { type: "string" },
     env: { type: "string", multiple: true }, "wait-timeout": { type: "string" },
     "execution-timeout": { type: "string" }, "max-output-bytes": { type: "string" },
-    "retention-days": { type: "string" },
+    "retention-days": { type: "string" }, force: { type: "boolean" }, drain: { type: "boolean" },
+    "idle-timeout": { type: "string" },
   } });
   if (values.help) { console.log(HELP); return; }
+  // `service <sub>` is cross-host and needs neither a binding profile nor a session.
+  if (positionals[0] === "service") {
+    if (positionals.length !== 2 || !SERVICE_ACTIONS.includes(positionals[1])) {
+      throw new RemoteAgentError("INVALID_OPTION", HELP);
+    }
+    await runServiceCommand(positionals[1], values);
+    return;
+  }
   if (!values.workspace || !values.session) throw new RemoteAgentError("INVALID_OPTION", "--workspace and --session are required");
-  // `transfer <sub>` is the only two-positional form; everything else is flat.
+  // `transfer <sub>` is the only other two-positional form; everything else is flat.
   const transferMode = positionals[0] === "transfer";
   const action = transferMode ? positionals[1] : positionals[0];
   const expectedPositionals = transferMode ? 2 : 1;
@@ -213,6 +269,6 @@ async function main(): Promise<void> {
 
 main().catch(error => {
   console.error(JSON.stringify({ kind: "error", code: error.code ?? "UNEXPECTED_ERROR", jobId: error.jobId,
-    transferId: error.transferId, message: error.message }));
+    transferId: error.transferId, ...(error.details ? { details: error.details } : {}), message: error.message }));
   process.exitCode = 1;
 });
