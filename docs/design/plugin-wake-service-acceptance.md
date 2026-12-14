@@ -1,6 +1,6 @@
 # ZCode 插件共享等待服务真实环境验收清单
 
-状态：2026-12-15 文档收尾与本地自动化回归完成。实现票据 #62–#69 已在集成分支 `feat/plugin-wake-service` 落地，票据 #70 完成文档、验收清单与全量回归留证；**真实 ZCode Desktop 4.2.1（Windows 本机）与 CentOS 7 远端尚未人工验收**，代码审查、合入与发布也尚未进行。GitHub issues #62–#70 保持 open，本清单不得被理解为已通过或已验收。
+状态：2026-12-15 文档收尾与本地自动化回归完成。实现票据 #62–#69 已在集成分支 `feat/plugin-wake-service` 落地，票据 #70 完成文档、验收清单与全量回归留证；**真实 ZCode Desktop 4.2.1（Windows 本机）与 CentOS 7 远端尚未人工验收**；两轴代码审查已完成，发现项已由 `bd5d093` 修复；合入与发布尚未进行。GitHub issues #62–#70 保持 open，本清单不得被理解为已通过或已验收。
 
 关联文档：[规格](plugin-wake-service.md)、[实施票据](plugin-wake-service-tickets.md)、[ADR-0014](../adr/0014-zcode-plugin-shared-wait-service.md)、[GLOSSARY](../../GLOSSARY.md)、[使用说明](usage.md)。
 
@@ -387,6 +387,6 @@
 |---|---|
 | 真实 ZCode Desktop 4.2.1（Windows） | 未验收 / 待填写 |
 | CentOS 7 远端 | 未验收 / 待填写 |
-| 代码审查 | 待进行 |
+| 代码审查 | 已完成两轴审查（Standards + Spec），发现项由 `bd5d093` 修复并新增 21 项契约测试；修复后全量 640 项 / 617 通过 / 2 既有 AGY 环境基线失败 / 21 跳过 |
 | 合入与发布 | 待进行（版本号保持 3.0.0，未发布） |
 | 阻塞项与备注 | 待填写 |

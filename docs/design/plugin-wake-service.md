@@ -1,6 +1,6 @@
 # ZCode 插件化共享等待服务规格
 
-状态：2026-12-15 已在集成分支 `feat/plugin-wake-service` 实现（#62–#69，提交 `ff35d5e`、`3c573a9`、`d72f50a`、`ba06243`、`14f5a26`、`fb0c848`、`c5708ad`、`b8cc8f4`），#70 完成文档收尾、验收清单与本地全量回归；待代码审查、真实 ZCode Desktop 4.2.1 / CentOS 7 人工验收以及合入发布。本规格取代 [ADR-0002](../adr/0002-zcode-background-shell.md) 在 ZCode 插件路径上的做法，决策记录见 [ADR-0014](../adr/0014-zcode-plugin-shared-wait-service.md)；领域术语见根目录 [GLOSSARY.md](../../GLOSSARY.md)；真实验收步骤见 [plugin-wake-service-acceptance.md](plugin-wake-service-acceptance.md)。
+状态：2026-12-15 已在集成分支 `feat/plugin-wake-service` 实现（#62–#69，提交 `ff35d5e`、`3c573a9`、`d72f50a`、`ba06243`、`14f5a26`、`fb0c848`、`c5708ad`、`b8cc8f4`），#70 完成文档收尾、验收清单与本地全量回归；两轴代码审查已完成，发现项由 `bd5d093` 修复；待真实 ZCode Desktop 4.2.1 / CentOS 7 人工验收以及合入发布。本规格取代 [ADR-0002](../adr/0002-zcode-background-shell.md) 在 ZCode 插件路径上的做法，决策记录见 [ADR-0014](../adr/0014-zcode-plugin-shared-wait-service.md)；领域术语见根目录 [GLOSSARY.md](../../GLOSSARY.md)；真实验收步骤见 [plugin-wake-service-acceptance.md](plugin-wake-service-acceptance.md)。
 
 ### 实现落地摘要（2026-12-15）
 
@@ -300,7 +300,7 @@ CLI ssh-mcp-job
 - 传输服务托管：MCP/CLI 启动经服务托管驱动、服务崩溃/停止后只续传未确认数据、paused/unknown 不自动驱动/确认、`service reap` 清理旧驱动且保留可恢复记录。
 - 非 ZCode 回归：Codex/AGY setup 与 hook 文件不因本次变更而改写；旧工作区工具定义保持 16 KiB 预算。
 
-**2026-12-15 本地回归**：`npm run build` 退出码 0；`npm test` 共 619 项（595 通过 / 3 失败 / 21 环境跳过），失败为 2 个已知 AGY `--strict` 环境基线条目与 1 项并行高负载时序抖动（`wait-service-drain.test.js` 单独重跑 6/6 通过）；`remote/` 相对 `5e868b5` 零变更，复用 v3.0.0 的 WSL Python 222 项有效记录。详细日志路径、失败原因、注入式红绿检查与已知基线见 [验收清单第 7 节](plugin-wake-service-acceptance.md#7-2026-12-15-本地自动化回归记录)。
+**2026-12-15 本地回归（审查修复后最终记录，提交 `bd5d093`）**：`npm run build` 退出码 0；`npm test` 共 640 项（617 通过 / 2 失败 / 21 环境跳过），2 项失败为已知 AGY `--strict` 环境基线父/子计数；此前一次并行高负载时序抖动（`wait-service-drain.test.js`）单独重跑 6/6 通过且最终全量未复现；`remote/` 相对 `5e868b5` 零变更，复用 v3.0.0 的 WSL Python 222 项有效记录。详细日志路径、失败原因、注入式红绿检查与已知基线见 [验收清单第 7 节](plugin-wake-service-acceptance.md#7-2026-12-15-本地自动化回归记录)。
 
 ### 11.2 真实 ZCode 验收（待用户环境，尚未验收）
 

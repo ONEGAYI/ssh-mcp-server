@@ -1,6 +1,6 @@
 # SSH 远端工作区使用与验收
 
-本文档面向 Windows 上的 ZCode（插件优先主流程）、Codex 与 Antigravity（AGY）提供 SSH 远端文件工具、持久命令任务与可续传传输的使用和验收口径。源码与文档维护于 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server)。ZCode 插件化共享等待服务、扩展唤醒、插件级 hook、传输服务托管与 `migrate_zcode` 迁移已在集成分支 `feat/plugin-wake-service` 实现（#62–#70），本地自动化回归完成；**代码审查、真实 ZCode Desktop 4.2.1（Windows 本机）与 CentOS 7 人工验收、合入 main 与发布仍待后续**（版本号保持 3.0.0）。真实验收步骤见 [plugin-wake-service-acceptance.md](plugin-wake-service-acceptance.md)。
+本文档面向 Windows 上的 ZCode（插件优先主流程）、Codex 与 Antigravity（AGY）提供 SSH 远端文件工具、持久命令任务与可续传传输的使用和验收口径。源码与文档维护于 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server)。ZCode 插件化共享等待服务、扩展唤醒、插件级 hook、传输服务托管与 `migrate_zcode` 迁移已在集成分支 `feat/plugin-wake-service` 实现（#62–#70），本地自动化回归完成，两轴代码审查已完成且发现项由 `bd5d093` 修复；**真实 ZCode Desktop 4.2.1（Windows 本机）与 CentOS 7 人工验收、合入 main 与发布仍待后续**（版本号保持 3.0.0）。真实验收步骤见 [plugin-wake-service-acceptance.md](plugin-wake-service-acceptance.md)。
 
 ## 运行条件
 

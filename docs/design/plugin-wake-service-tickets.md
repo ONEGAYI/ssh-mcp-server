@@ -1,6 +1,6 @@
 # ZCode 插件化共享等待服务实施票据
 
-状态：2026-12-15 拆票完成，#62–#70 共 9 张票据。#62–#69 已在集成分支 `feat/plugin-wake-service` 实现并合并到集成线（提交见下表）；#70 已完成文档收尾、验收清单、离线打包脚本与本地全量回归留证。**待代码审查、真实 ZCode Desktop 4.2.1 / CentOS 7 人工验收以及合入 main/发布**；GitHub issues #62–#70 保持 open，本文件不代表已关闭或用户已验收。功能票均含契约测试先行。
+状态：2026-12-15 拆票完成，#62–#70 共 9 张票据。#62–#69 已在集成分支 `feat/plugin-wake-service` 实现并合并到集成线（提交见下表）；#70 已完成文档收尾、验收清单、离线打包脚本与本地全量回归留证；两轴代码审查已完成，发现项由 `bd5d093` 修复。**待真实 ZCode Desktop 4.2.1 / CentOS 7 人工验收以及合入 main/发布**；GitHub issues #62–#70 保持 open，本文件不代表已关闭或用户已验收。功能票均含契约测试先行。
 
 规格：[plugin-wake-service.md](plugin-wake-service.md)。真实验收清单：[plugin-wake-service-acceptance.md](plugin-wake-service-acceptance.md)。决策：[ADR-0014](../adr/0014-zcode-plugin-shared-wait-service.md)。术语：[GLOSSARY.md](../../GLOSSARY.md)。
 
@@ -16,10 +16,11 @@
 | #67 | 已在集成分支实现 | `fb0c848`（合并 `ac05801`） | 新 ZCode setup 只生成绑定配置、`migrate_zcode` 预览/确认清理 |
 | #68 | 已在集成分支实现 | `c5708ad` | `ssh-mcp-job` 任务命令统一为共享服务客户端 |
 | #69 | 已在集成分支实现 | `b8cc8f4` | 传输等待与后台驱动迁入共享服务，CLI transfer 走服务 |
-| #70 | 文档/回归/验收清单完成（本地） | 本票提交（待合入） | README/usage/引导文案/AGENTS/CHANGELOG/验收清单、全量回归留证；真实 ZCode/CentOS 7 待人工验收 |
+| #70 | 文档/回归/验收清单完成（本地） | `6e79cc9` | README/usage/引导文案/AGENTS/CHANGELOG/验收清单、全量回归留证；真实 ZCode/CentOS 7 待人工验收 |
+| 审查修复 | 已完成（两轴审查发现项） | `bd5d093` | 空闲退出、SessionStart 隔离、归属校验、传输摘要、启动 reconcile、reap、只读探测、drain、维护回归等修复；新增 21 项契约测试通过 |
 
-- 本地自动化基线（2026-12-15）：`npm run build` 退出码 0；`npm test` 619 项中 595 通过 / 3 失败 / 21 环境跳过；失败为已知 AGY `--strict` 环境基线（父/子计数 2 项）与 `wait-service-drain.test.js` 并行负载时序抖动（单独重跑 6/6 通过）；`remote/` 零改动，复用 v3.0.0 WSL Python 222 项记录。详见 [验收清单第 7 节](plugin-wake-service-acceptance.md#7-2026-12-15-本地自动化回归记录)。
-- 尚未完成：代码审查、真实 ZCode Desktop 4.2.1（Windows 本机）与 CentOS 7 人工验收、合入 main 与版本发布（版本号保持 3.0.0）。
+- 本地自动化基线（2026-12-15，审查修复后最终记录）：`npm run build` 退出码 0；`npm test` 640 项中 617 通过 / 2 失败 / 21 环境跳过；2 项失败为已知 AGY `--strict` 环境基线（父/子计数）；此前一次 `wait-service-drain.test.js` 并行负载时序抖动单独重跑 6/6 通过且最终全量未复现；`remote/` 零改动，复用 v3.0.0 WSL Python 222 项记录。详见 [验收清单第 7 节](plugin-wake-service-acceptance.md#7-2026-12-15-本地自动化回归记录)。
+- 尚未完成：真实 ZCode Desktop 4.2.1（Windows 本机）与 CentOS 7 人工验收、合入 main 与版本发布（版本号保持 3.0.0）。
 
 ## 依赖顺序
 

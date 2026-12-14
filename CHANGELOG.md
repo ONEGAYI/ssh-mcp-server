@@ -4,7 +4,7 @@
 
 ## [Unreleased]
 
-交付 ZCode 插件化的共享等待服务、扩展唤醒、插件级 hook 与 setup 迁移（[#62](https://github.com/ONEGAYI/ssh-mcp-server/issues/62)–[#70](https://github.com/ONEGAYI/ssh-mcp-server/issues/70)）。ZCode 路径改为插件全局 MCP + 插件级 hook + 扩展唤醒 + 每用户单例共享等待服务，不再向项目 `.zcode/config.json` 写入工作区 hook/MCP，也不再依赖原生后台 Bash 挂等待器；Codex/AGY 现有接入保持不变。本版本尚未发布，版本号仍为 3.0.0，真实 ZCode Desktop 4.2.1 与 CentOS 7 人工验收、代码审查、合入与发布待后续完成。
+交付 ZCode 插件化的共享等待服务、扩展唤醒、插件级 hook 与 setup 迁移（[#62](https://github.com/ONEGAYI/ssh-mcp-server/issues/62)–[#70](https://github.com/ONEGAYI/ssh-mcp-server/issues/70)）。ZCode 路径改为插件全局 MCP + 插件级 hook + 扩展唤醒 + 每用户单例共享等待服务，不再向项目 `.zcode/config.json` 写入工作区 hook/MCP，也不再依赖原生后台 Bash 挂等待器；Codex/AGY 现有接入保持不变。本版本尚未发布，版本号仍为 3.0.0；两轴代码审查已完成且发现项已由 `bd5d093` 修复，真实 ZCode Desktop 4.2.1 与 CentOS 7 人工验收、合入与发布待后续完成。
 
 ### 新功能
 
@@ -53,9 +53,9 @@
 ### 验证状态
 
 - 本地构建：`npm run build` 退出码 0。
-- 本地全量：`npm test` 共 619 项（595 通过 / 3 失败 / 21 环境跳过，VM 门控套件因未设置 `SSH_MCP_TEST_WORKSPACE` 跳过）。失败为 2 个已知 AGY `--strict` 环境基线条目（`test/agy-integration.test.js` 的 `Lab_1` 父子计数）与 1 项并行高负载时序抖动（`test/wait-service-drain.test.js`，单独重跑 6/6 通过）；未修改断言、未跳过。既有离线包 AGY 安装/MANIFEST/握手冒烟测试通过；`node --check scripts/package-offline.mjs` 退出码 0。
+- 本地全量（审查修复后最终记录，提交 `bd5d093`）：`npm test` 共 640 项（617 通过 / 2 失败 / 21 环境跳过，VM 门控套件因未设置 `SSH_MCP_TEST_WORKSPACE` 跳过）。2 项失败为已知 AGY `--strict` 环境基线条目（`test/agy-integration.test.js` 的 `Lab_1` 父子计数）；此前一次并行高负载时序抖动（`test/wait-service-drain.test.js`）单独重跑 6/6 通过，最终全量未复现；未修改断言、未跳过。审查修复新增 21 项契约测试全部通过；既有离线包 AGY 安装/MANIFEST/握手冒烟测试通过；`node --check scripts/package-offline.mjs` 退出码 0。
 - 远端 Python：`remote/` 零变更，按仓库测试纪律复用 v3.0.0 的 WSL Python 222 项有效记录，本轮未伪造新运行记录。
-- 仍未验证：真实 ZCode Desktop 4.2.1 插件安装/构建/审批/会话元数据（含 `root_session_id` 是否补齐）、冷会话唤醒、扩展 `sessions.write` 授权与来源展示、Windows 脱离服务存活、插件升级热更新、真实 CentOS 7 端到端操作与真实 Windows ACL；代码审查、合入与发布待后续。证据日志路径与失败明细见 `docs/design/plugin-wake-service-acceptance.md` 第 7 节。
+- 仍未验证：真实 ZCode Desktop 4.2.1 插件安装/构建/审批/会话元数据（含 `root_session_id` 是否补齐）、冷会话唤醒、扩展 `sessions.write` 授权与来源展示、Windows 脱离服务存活、插件升级热更新、真实 CentOS 7 端到端操作与真实 Windows ACL；代码审查已完成（发现项由 `bd5d093` 修复），合入与发布待后续。证据日志路径与失败明细见 `docs/design/plugin-wake-service-acceptance.md` 第 7 节。
 
 ## [3.0.0] - 2026-12-04
 
