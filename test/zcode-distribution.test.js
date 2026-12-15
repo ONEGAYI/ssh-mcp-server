@@ -196,6 +196,9 @@ test('offline installs a local ZCode market and builds an identical ZIP candidat
   }
   assert.ok(!paths.has('.mcp.json'), 'outer root is a market, never a second plugin');
   assert.ok(![...paths].some(path => /^node_modules\/(?:esbuild|fflate|typescript|@esbuild|\.bin)\//.test(path)));
+  assert.ok(![...paths].some(path => path.startsWith('node_modules/ssh2/test/')),
+    'ssh2 test keys and fixtures must stay out of the Windows distribution');
+  assert.ok(paths.has('node_modules/ssh2/lib/client.js'));
   const candidate = await readJson(join(market, 'marketplace.json'));
   const entry = candidate.plugins[0];
   const zipName = name + '-' + pkg.version + '.zip';

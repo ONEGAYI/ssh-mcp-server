@@ -28,6 +28,8 @@ async function copyProduction(output) {
     try {
       await cp(from, join(output, key), { recursive: true, filter: path => {
         const local = relative(from, path);
+        // ssh2 ships disposable private keys in its test fixtures.
+        if (key.endsWith('/ssh2') && local === 'test') return false;
         return !local.split(sep).includes('node_modules') && packageFilter(local);
       } });
     } catch (error) {
