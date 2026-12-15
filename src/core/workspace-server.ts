@@ -10,7 +10,7 @@ import { createWorkspaceContext, registerWorkspaceToolset } from "./workspace-to
  * the single guidance source. */
 const WORKSPACE_GUIDE = `# SSH 远端工作区使用指引
 
-你正在通过 SSH 远端绑定操作 Linux 工程。存在多个绑定时，本指引对每个 \`ssh-workspace-*\`（AGY 中为 \`ssh-workspace-*_workspace\`）服务各适用一次：先选定目标绑定再工作，本机路径与远端路径不混用，各绑定的任务互不借用。
+你正在通过 SSH 远端绑定操作 Linux 工程。存在多个绑定时，本指引对每个 \`ssh-workspace-*\`（AGY 中为 \`ssh-<短标识>_workspace\` 或 \`ssh-workspace-*_workspace\`，以恢复提示为准）服务各适用一次：先选定目标绑定再工作，本机路径与远端路径不混用，各绑定的任务互不借用。
 
 - 开始工作先调用 remote_workspace 验证连接与运行时；SessionStart 已注入的根 AGENTS.md 可直接参考，未注入、超限、读取失败及子目录规则用 remote_read 核实。技能目录只提供名称、描述和路径，使用前读取对应 SKILL.md。
 - 文件读写优先使用 remote_* 工具。remote_edit 省略 readToken 时使用当前会话、当前文件的最新读取凭据，仍校验已读范围、版本与到期时间。显式传入 readToken 时必须从读取或编辑结果原样传回，不自行编造、截短或改写；错误凭据不会自动回退。凭据冲突时重新读取，不用 Shell 绕过工具报出的冲突。

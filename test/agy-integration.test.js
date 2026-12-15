@@ -151,27 +151,77 @@ it('updates and removes legacy Codex hooks with smart apostrophes without duplic
   assert.deepEqual((await readJson(hooksPath)).hooks, { UserPromptSubmit: [], SessionStart: [] });
 });
 
-it('Lab_1 uses a distinct kebab-case name for its plugin directory, manifest, hooks and recovery MCP', async t => {
+it('Lab_1 has a compact public name, stable storage and no AGY tool name overflows', async t => {
   const { root, setup } = await project(t);
-  const pluginName = 'ssh-workspace-lab-1-' + createHash('sha256').update('Lab_1').digest('hex').slice(0, 8);
+  const storage = 'ssh-workspace-lab-1-' + createHash('sha256').update('Lab_1').digest('hex').slice(0, 8);
   const { agyPluginNameForWorkspaceId: name } = await import('../build/services/agy-integration.js');
-  assert.equal(name('Lab_1'), pluginName);
-  assert.equal(name('lab-1'), 'ssh-workspace-lab-1');
-  assert.equal(name('lab--1'), 'ssh-workspace-lab--1', 'already valid names stay byte-for-byte');
-  assert.match(name('Lab__1--'), /^ssh-workspace-lab-1-[0-9a-f]{8}$/);
+  assert.equal(name('lab'), 'ssh-workspace-lab', 'names within the 17-character budget stay byte-identical');
+  const ids = ['Lab_1', 'lab-1', 'lab--1', 'Lab__1--', 'x'.repeat(128), 'x'.repeat(127) + 'y'];
+  assert.equal(new Set(ids.map(name)).size, ids.length);
+  for (const id of ids) {
+    assert.match(name(id), /^ssh-[a-f0-9]{13}$/);
+    assert.ok(('mcp_' + name(id) + '_workspace_').length <= 32);
+  }
   const a = await setup(['agy'], { workspaceId: 'Lab_1', bindingName: 'a' });
-  assert.ok(a.instructions.includes(pluginName + '_workspace'));
+  assert.ok(a.instructions.includes(name('Lab_1') + '_workspace'));
   const b = await setup(['agy'], { workspaceId: 'lab-1', bindingName: 'b' });
-  const dir = join(root, '.agents/plugins', pluginName);
-  assert.equal((await readJson(join(dir, 'plugin.json'))).name, pluginName);
-  const hooks = await readJson(join(dir, 'hooks.json'));
-  assert.deepEqual(Object.keys(hooks), [pluginName]);
-  assert.equal((await readJson(join(dir, 'mcp_config.json'))).mcpServers.workspace.args.at(-1), a.profilePath);
-  assert.equal((await readJson(join(root, '.agents/plugins', b.serverName, 'plugin.json'))).name, b.serverName);
+  const dir = join(root, '.agents/plugins', storage);
+  assert.equal((await readJson(join(dir, 'plugin.json'))).name, name('Lab_1'));
+  assert.deepEqual(Object.keys(await readJson(join(dir, 'hooks.json'))), [storage]);
+  const mcp = (await readJson(join(dir, 'mcp_config.json'))).mcpServers.workspace;
+  assert.equal(mcp.args.at(-1), a.profilePath);
+  assert.equal((await readJson(join(root, '.agents/plugins', b.serverName, 'plugin.json'))).name, name('lab-1'));
   const recovery = cliOutput('recovery', ['--client=agy', '--workspace', a.profilePath],
     { hookEventName: 'PreInvocation', cwd: root, conversationId: 'lab', invocationNum: 0 });
-  assert.ok(recovery.injectSteps[0].systemMessage.systemMessage.includes(pluginName + '_workspace'));
-  await t.test('AGY CLI strict validation of the generated Lab_1 workspace', st => validateWithAgy(st, dir, pluginName));
+  assert.ok(recovery.injectSteps[0].systemMessage.systemMessage.includes(name('Lab_1') + '_workspace'));
+  const client = new Client({ name: 'agy-budget', version: '1' });
+  try {
+    await client.connect(new StdioClientTransport({ ...mcp, stderr: 'pipe' }));
+    const tools = (await client.listTools()).tools;
+    assert.ok(tools.some(tool => tool.name === 'remote_transfer_pending'));
+    for (const tool of tools) assert.ok(('mcp_' + name('Lab_1') + '_workspace_' + tool.name).length <= 64, tool.name);
+  } finally { await client.close(); }
+  await t.test('AGY CLI strict validation of the generated Lab_1 workspace', st => validateWithAgy(st, dir, name('Lab_1')));
+});
+
+it('AGY upgrades a v3 registration in place and preserves existing hooks, paths and unrelated content', async t => {
+  const { root, setup, update } = await project(t);
+  const { profilePath, serverName } = await setup(['agy']);
+  const dir = join(root, '.agents/plugins', serverName), manifest = join(dir, 'plugin.json');
+  const previous = { ...await readJson(manifest), name: serverName, version: '3.0.0', custom: 'preserve' };
+  await writeFile(manifest, JSON.stringify(previous));
+  const profile = await readFile(profilePath, 'utf8');
+  const shown = conversationId => cliOutput('recovery', ['--client=agy', '--workspace', profilePath],
+    { hookEventName: 'PreInvocation', cwd: root, conversationId, invocationNum: 0 }).injectSteps[0].systemMessage.systemMessage;
+  assert.ok(shown('before').includes(serverName + '_workspace'));
+  const hooks = await readFile(join(dir, 'hooks.json'), 'utf8');
+  const mcp = await readFile(join(dir, 'mcp_config.json'), 'utf8');
+  const refreshed = await update(['agy']);
+  const next = await readJson(manifest);
+  assert.match(next.name, /^ssh-[a-f0-9]{13}$/);
+  assert.equal(next.custom, 'preserve');
+  assert.ok(refreshed.note.includes(next.name + '_workspace'));
+  assert.ok(shown('after').includes(next.name + '_workspace'));
+  assert.deepEqual(await readdir(dirname(dir)), [serverName]);
+  assert.equal(await readFile(profilePath, 'utf8'), profile);
+  assert.equal(await readFile(join(dir, 'hooks.json'), 'utf8'), hooks);
+  assert.equal(await readFile(join(dir, 'mcp_config.json'), 'utf8'), mcp);
+  await writeFile(manifest, JSON.stringify({ ...previous, custom: undefined }));
+  const plan = await removeWorkspaceBinding(profilePath);
+  assert.equal((await removeWorkspaceBinding(profilePath, plan.revision)).unhooked.agy.mcpServerEntry, true);
+  await missing(dir);
+});
+
+it('a different plugin claiming the public AGY alias blocks setup without touching the foreign plugin', async t => {
+  const { root, setup } = await project(t);
+  const { agyPluginNameForWorkspaceId: name } = await import('../build/services/agy-integration.js');
+  const foreign = join(root, '.agents/plugins/custom');
+  await mkdir(foreign, { recursive: true });
+  const manifest = JSON.stringify({ name: name('Lab_1'), version: '1.0.0' });
+  await writeFile(join(foreign, 'plugin.json'), manifest);
+  await assert.rejects(setup(['agy'], { workspaceId: 'Lab_1' }), { code: 'SETUP_CONFLICT' });
+  assert.equal(await readFile(join(foreign, 'plugin.json'), 'utf8'), manifest);
+  await missing(join(root, '.ssh-mcp-workspace.json'));
 });
 
 it('disable keeps user files but removes all three plugin files; nonempty manifestless directories cannot be claimed', async t => {
@@ -205,7 +255,7 @@ it('disable with custom MCP or hook entries retains a usable manifest and re-ena
   m.mcpServers.custom = custom; h.other = other;
   await writeFile(mcp, JSON.stringify(m)); await writeFile(hooks, JSON.stringify(h));
   await update(['zcode']);
-  assert.equal((await readJson(join(dir, 'plugin.json'))).name, serverName);
+  assert.match((await readJson(join(dir, 'plugin.json'))).name, /^ssh-[a-f0-9]{13}$/);
   assert.deepEqual(await readJson(mcp), { mcpServers: { custom } });
   assert.deepEqual(await readJson(hooks), { other });
   // Both the MCP slot and the hook namespace are reserved. Don't adopt a foreign occupant.
@@ -738,7 +788,8 @@ it('AGY-only integration creates isolated workspace plugin, ignores broken ZCode
     const pluginDir = join(root, '.agents/plugins', configured.serverName);
     const manifest = JSON.parse(await readFile(join(pluginDir, 'plugin.json'), 'utf8'));
     assert.deepEqual(Object.keys(manifest).sort(), ['description', 'displayName', 'name', 'version']);
-    assert.equal(manifest.name, configured.serverName);
+    assert.match(manifest.name, /^ssh-[a-f0-9]{13}$/);
+    assert.ok(configured.instructions.includes(manifest.name + '_workspace'));
     assert.equal(manifest.version, SERVER_CONFIG.version);
 
     const mcp = JSON.parse(await readFile(join(pluginDir, 'mcp_config.json'), 'utf8'));
@@ -1111,7 +1162,8 @@ it('AGY PreInvocation recovery hook runs via shell, deduplicates within turns, r
     assert.equal(t1s0.status, 0, t1s0.stderr);
     const out1 = JSON.parse(t1s0.stdout);
     const msg1 = out1.injectSteps[0].systemMessage.systemMessage;
-    assert.ok(msg1.includes(`${configured.serverName}_workspace`));
+    const manifestName = (await readJson(join(dirname(hooksPath), 'plugin.json'))).name;
+    assert.ok(msg1.includes(manifestName + '_workspace'));
     assert.ok(msg1.includes('conv-中文-1'));
     assert.ok(msg1.includes('run_command') && msg1.includes('manage_task'));
 
@@ -1436,6 +1488,7 @@ it('job CLI help, remote_help, and workspace instructions advertise AGY alongsid
     assert.match(client.getInstructions(), /Codex/);
     const guide = JSON.parse((await client.callTool({ name: 'remote_help', arguments: {} })).content[0].text).guide;
     assert.match(guide, /ssh-workspace-\*_workspace/);
+    assert.match(guide, /ssh-<.*>_workspace/);
     assert.match(guide, /run_command/);
     assert.match(guide, /manage_task/);
     assert.match(guide, /Codex/);

@@ -60,7 +60,7 @@ setup 服务还支持 `--config-file <本机 SSH JSON 路径>` 启动参数，�
 
 - 在指定本机项目创建 `.ssh-mcp-workspace.json`，你不必手写。
 - **ZCode 路径**只生成绑定与连接配置，不向项目 `.zcode/config.json` 写 hook 或 MCP 条目，全新项目不创建 `.zcode` 目录，也不需要 ZCode 工作区 hook 信任；ZCode 的工具、恢复提示与唤醒由插件全局 MCP 和插件级 hook 提供（若暂未安装插件则需手工 setup MCP + 旧工作区接入或先安装插件）。返回 `hooksInstalled=false`、`pluginManaged=true`、`zcode.configWritten=false`。
-- **Codex/AGY 路径**保持原接入：指定 `clients: ["zcode", "codex"]` 时合并 Codex `.codex/config.toml` 与 `.codex/hooks.json`；含 `"agy"` 时每绑定在 `.agents/plugins/<pluginName>/` 生成工作区插件并注册 hooks；Codex/AGY 仍按既有流程信任项目配置/钩子。
+- **Codex/AGY 路径**保持原接入：指定 `clients: ["zcode", "codex"]` 时合并 Codex `.codex/config.toml` 与 `.codex/hooks.json`；含 `"agy"` 时每绑定在 `.agents/plugins/ssh-workspace-*/` 生成工作区插件并注册 hooks；Codex/AGY 仍按既有流程信任项目配置/钩子。
 - 配置随包附带的 job CLI；旧项目恢复钩子会告诉 Agent 当前宿主的 CLI run/wait 入口（Codex 命令会话、AGY `run_command`/`manage_task`、旧 ZCode 原生后台 Shell）；CLI 自动接入共享等待服务。
 - 私钥或 SSH agent 模式可直接提供主机、用户名和端口；工具生成只含连接参数/私钥路径的 `.ssh-mcp-connection.json`，不复制私钥。
 - 密码或加密私钥口令留在本机已有原版 SSH MCP JSON 中，通过 `sshConfigFile` 引用，不在对话中询问或保存密码内容。
@@ -83,7 +83,7 @@ setup 服务还支持 `--config-file <本机 SSH JSON 路径>` 启动参数，�
 ### 多个绑定与目录边界
 
 - 再次调用 `remote_setup` 并提供 `bindingName`（小写字母/数字/连字符，1–64 字符）即可接入第二个远端目标；同服务器多目录或跨服务器均可。命名绑定使用独立 profile 文件 `.ssh-mcp-workspace.<名称>.json`，自动 workspaceId 按本机项目与绑定名联合派生，与首个无名绑定不会冲突。
-- 每个绑定各自选择连接、默认执行目录与状态目录（`localStateDir`），任务登记与恢复按绑定 identity 隔离。ZCode 插件全局 MCP 按工作区发现所有 `.ssh-mcp-workspace*.json`：只有一个有效绑定时自动选中，多个绑定时必须显式传 `binding`（绑定名或 workspaceId），先调用 `remote_bindings` 查看列表，不会静默择一；Codex/AGY 每个绑定合并为独立的 `ssh-workspace-*`（AGY 为 `<插件名>_workspace`）MCP 服务与恢复钩子。重复 setup 同一绑定幂等；同名改目标返回 SETUP_CONFLICT。
+- 每个绑定各自选择连接、默认执行目录与状态目录（`localStateDir`），任务登记与恢复按绑定 identity 隔离。ZCode 插件全局 MCP 按工作区发现所有 `.ssh-mcp-workspace*.json`：只有一个有效绑定时自动选中，多个绑定时必须显式传 `binding`（绑定名或 workspaceId），先调用 `remote_bindings` 查看列表，不会静默择一；Codex 使用 `ssh-workspace-*`，AGY 使用 `<插件名>_workspace`，各绑定独立。旧 AGY 项目可用 `inspect` 后 `update` 原 `clients`（带 revision）原位刷新注册；插件名过长时缩为 `ssh-` 加 13 位标识，原目录和 hook 命名空间不变。重复 setup 同一绑定幂等；同名改目标返回 SETUP_CONFLICT。
 - ZCode 插件恢复提示与旧工作区恢复上下文都会标明绑定名、连接名、远端工程根与目录边界模式，避免 Agent 混用目标；插件模式任务/事件/传输按会话与绑定作用域隔离。
 - 文件工具的目录边界默认 `restricted`：受保护读写/查找/搜索只能访问 remoteRoot 内路径。仅当用户明确表示不限制目录时，Agent 才以 `directoryScope: "unrestricted"` 记录；该选择只解除目录边界，readToken、已读区间、外部变更检查与截断保护不变，SSH 配置中显式的 `allowedRemotePaths` 继续作为交集限制生效。未填写一律视为 restricted，不隐式放开。
 - 无边界绑定仍需 remoteRoot 作为默认执行目录与相对路径基点，建议填远端 home（如 `/home/user`）；不使用 `~` 记号。

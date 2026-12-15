@@ -54,7 +54,7 @@
 - `src/core/setup-server.ts`：通用 setup MCP，缺项询问与项目接入入口。
 - `src/services/workspace-setup.ts`：MCP 与手工 CLI 共用的项目配置合并逻辑。
 - `src/services/codex-integration.ts`：Codex 项目 MCP 与钩子合并、归属核对和移除规划。
-- `src/services/agy-integration.ts`：AGY 项目工作区插件（`.agents/plugins/<pluginName>/`）规划、冲突/symlink 防护、原子删除与移除统计。
+- `src/services/agy-integration.ts`：AGY 项目工作区插件（`.agents/plugins/<storageName>/`）规划、对外短名兼容、冲突/symlink 防护、原子删除与移除统计。
 - `src/services/session-context.ts`：可选的远端根规则与技能目录读取、宿主筛选和注入预算。
 - `docs/design/session-start-context.md`：ZCode/Codex/AGY 会话注入、每绑定开关与验收边界。
 - `docs/design/agy-adapter.md`：AGY 宿主适配、工作区插件隔离、`PreInvocation` 防刷屏与全局插件安装器设计。

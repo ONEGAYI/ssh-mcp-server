@@ -4,7 +4,8 @@ import { access, mkdir, readFile, realpath, rename, unlink, writeFile } from "no
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { agyPluginNameForWorkspaceId, clientSchema, identityStateDirectory, loadWorkspaceConfig, serverNameForWorkspaceId, WorkspaceClient } from "../config/workspace.js";
+import { installedAgyPluginName } from "../services/agy-integration.js";
+import { clientSchema, identityStateDirectory, loadWorkspaceConfig, serverNameForWorkspaceId, WorkspaceClient } from "../config/workspace.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
 import { TaskService } from "../services/task-service.js";
 import { boundedCommandPreview } from "../services/wait-service-events.js";
@@ -98,7 +99,7 @@ async function main() {
   // #15): the durable ids, never a fresh transfer, are what recovery reattaches.
   const transfers = new TransferService(offline, config, offline);
   const pendingTransfers = await transfers.pending(sessionId);
-  const serverName = client === "agy" ? agyPluginNameForWorkspaceId(config.workspaceId) : serverNameForWorkspaceId(config.workspaceId);
+  const serverName = client === "agy" ? await installedAgyPluginName(config.localRoot, config.workspaceId) : serverNameForWorkspaceId(config.workspaceId);
   const buildRoot = fileURLToPath(new URL("../", import.meta.url));
   if (client === "agy") {
     const configDigest = createHash("sha256").update(JSON.stringify({

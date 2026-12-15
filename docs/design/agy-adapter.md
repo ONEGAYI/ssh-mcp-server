@@ -9,13 +9,17 @@
 
 ## 2. 项目级工作区插件接入（`src/services/agy-integration.ts`）
 
-每个启用 `agy` 的绑定使用独立目录 `<localRoot>/.agents/plugins/<pluginName>/`。`agyPluginNameForWorkspaceId` 从原 MCP 服务名派生插件名：若已匹配 `^[a-z0-9][a-z0-9-]*$`，逐字保留；否则转小写、把不合法字符换成连字符、合并连续连字符并去掉首尾连字符，再追加一个连字符与原始 `workspaceId` 的 SHA-256 前 8 个十六进制字符。例如，`lab-1` 仍为 `ssh-workspace-lab-1`，`Lab_1` 则另带短哈希。原始 ID、绑定身份和 ZCode/Codex 服务名不变。
+每个启用 `agy` 的绑定使用独立目录 `<localRoot>/.agents/plugins/<storageName>/`。目录名和钩子命名空间保持 v3 约定：`agyStorageNameForWorkspaceId` 逐字保留有效的原 MCP 服务名；含大写、下划线等时转为小写连字符形式，再追加原始 workspaceId 的 8 位短哈希。绑定身份、原始 ID 和 ZCode/Codex 服务名不变。
+
+AGY 把工具注册为 `mcp_<pluginName>_workspace_<tool>`。严格校验要求 64 字符中为工具名预留至少 32 个，所以对外插件名最多 17 字符。未超限沿用目录名；超限时 `agyPluginNameForWorkspaceId` 取 `ssh-` 加原始 workspaceId 的 SHA-256 前 13 位十六进制。安装前检查其他插件清单是否占用该名称。
+
+旧版项目首次刷新注册时原位更新清单，不搬目录，不重建任务身份。用 `inspect` 获取 revision 后 `update` 原 clients，或运行 setup-workspace 脚本。迁移前恢复钩子仍指向旧名，迁移后指向短名；自定义引用需相应更新。新旧清单均可停用和移除。
 
 | 文件 | 内容与约束 |
 |---|---|
 | `plugin.json` | 生成 `name: pluginName`、`displayName`、`version`、`description`。 |
 | `mcp_config.json` | 在 `mcpServers.workspace` 注册工作区 MCP（无 `type`/`enabled` 字段），AGY 暴露的服务名为 `<pluginName>_workspace`。 |
-| `hooks.json` | 顶层键为 `pluginName`，扁平数组定义 `SessionStart`（`timeout: 65` 秒）与 `PreInvocation`（`timeout: 15` 秒），不使用 `matcher`/`hooks` 分组。 |
+| `hooks.json` | 顶层键为 `storageName`，扁平数组定义 `SessionStart`（`timeout: 65` 秒）与 `PreInvocation`（`timeout: 15` 秒），不使用 `matcher`/`hooks` 分组。 |
 
 ### 安全与回滚边界
 
@@ -27,7 +31,7 @@
 ### 停用后，什么可以重新启用
 
 - 若摘除自有条目后没有自定义 MCP 或钩子配置，删除 `plugin.json`、`mcp_config.json`、`hooks.json`。用户文件和子目录留在原位，`update` 或 `remove` 的 `note` 会提示。空目录可以直接重新启用；非空且无清单的目录视为外来目录，即使是上次停用留下的，也报 `SETUP_CONFLICT`。先移出用户文件再重试。
-- 若还需承载自定义 MCP 或钩子配置，则保留 `plugin.json` 与非空配置。重新启用时，清单名匹配，且 `mcpServers.workspace` 和 `hooks[pluginName]` 两个保留位置未被外来条目占用，即可合并回写；其他键原样保留。若用户钩子占用了整个同名命名空间，不会静默接管。
+- 若还需承载自定义 MCP 或钩子配置，则保留 `plugin.json` 与非空配置。重新启用时，清单名匹配，且 `mcpServers.workspace` 和 `hooks[storageName]` 两个保留位置未被外来条目占用，即可合并回写；其他键原样保留。若用户钩子占用了整个同名命名空间，不会静默接管。
 
 ## 3. AGY Hooks 运行时与 Windows 编码
 

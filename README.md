@@ -175,7 +175,7 @@ Agent 会先调用工具获取缺项，再向你询问：
 
 - 生成本机工作区的 `.ssh-mcp-workspace.json`；提供 `bindingName` 时生成独立的 `.ssh-mcp-workspace.<名称>.json`。
 - ZCode 路径只生成绑定与连接配置，**不写项目 `.zcode/config.json` 的 hook 或 MCP 条目**（全新项目不创建 `.zcode` 目录），也不要求项目钩子信任；ZCode 的工具、恢复提示与唤醒由插件全局 MCP（`ssh-mcp-workspace`）和插件级 hook 提供。插件全局 MCP 从请求 `workspace_path`/`cwd` 自动发现这些绑定配置。
-- 指定 `clients: ["zcode", "codex"]` 时接入 Codex 的 `.codex/config.toml` 和 `.codex/hooks.json`；包含 `"agy"` 时，每个绑定在 `.agents/plugins/<插件名>/` 生成自己的工作区插件，MCP 服务名为 `<插件名>_workspace`。Codex/AGY 的每绑定 MCP 与恢复钩子保持原规则，自动生成的名称不变；若显式 ID 含大写字母或下划线（如 `Lab_1`），AGY 插件名转为小写连字符形式并带短哈希，以 setup 返回和恢复提示中的服务名为准。会话规则注入默认关闭。
+- 指定 `clients: ["zcode", "codex"]` 时接入 Codex 的 `.codex/config.toml` 和 `.codex/hooks.json`；包含 `"agy"` 时，每个绑定在 `.agents/plugins/ssh-workspace-*/` 生成自己的工作区插件。AGY 对外名称超过 17 位时，改用 `ssh-` 加 13 位短标识，MCP 仍以 `_workspace` 结尾。目录和钩子命名空间保留原名，工具以 setup 和恢复提示中的服务名为准。会话规则注入默认关闭。
 - 操作指引由工作区 MCP 的 `remote_help` 按需提供，不再生成本机 markdown。插件模式返回插件专用指引（`remote_bash`/共享等待服务/扩展唤醒/传输服务托管），旧工作区 MCP 指引保留 Codex/AGY 与未迁移旧项目流程。
 - 在直接提供私钥路径／SSH agent 的模式下，生成 `.ssh-mcp-connection.json`（命名绑定为 `.ssh-mcp-connection.<名称>.json`）；只记录连接参数，不复制私钥。建议把 `.ssh-mcp-*.json` 与 `.agents/plugins/ssh-workspace-*/` 加入本项目 `.gitignore`——它们含本机路径或认证参数，不宜入库（setup 不代改 .gitignore）。旧版本曾生成的 AGENTS.md / CLAUDE.md / SSH-WORKSPACE-GUIDE.md，若内容仍与已知生成文本一致，会在重新 configure 时自动回收并在返回中报告；用户改过的文件保留不动。
 - 如果检测到项目里仍有旧 setup 写入的 `ssh-workspace-*` MCP 或 `recovery.js`/`session-start.js` hook，返回会提示用 `remote_setup action="migrate_zcode"` 预览并确认清理；不会自动删除非归属条目。
@@ -320,9 +320,10 @@ node <安装目录>/build/cli/job.js transfer wait --transfer-id <传输编号> 
 **离线包 / Codex / AGY / 旧项目**：
 
 1. 先退出共用本机状态目录的所有相关 MCP 进程、job CLI、共享服务与传输任务，确认无活跃等待/驱动后再切换版本。
-2. 将新包中的程序文件更新到**原安装目录**（插件模式也可直接在插件缓存新版本目录构建）。
+2. 备份旧包，将新版完整解压到**原安装目录**，不要在插件缓存中构建。
 3. 保留本机工作区配置、SSH 配置，以及本机和远端任务状态目录。
-4. 重启客户端/MCP，在原对话中继续跟进任务；旧版项目钩子/项目 MCP 若仍在，按宿主流程确认或迁移。
+4. **升级已有 AGY 项目**：对每个绑定调用 `remote_setup` 的 `inspect`，再用 `update` 传回相同的完整 `clients` 和当前 `revision`。也可在新离线包根目录运行 `runtime/node.exe scripts/setup-workspace.mjs --workspace "<绑定配置绝对路径>"` 预览，加 `--apply` 刷新注册。无需改名或搬迁目录。原来过长的插件名会缩短，若有自定义工具引用请同步更新。
+5. 重启客户端/MCP，在原对话中继续跟进任务；旧版项目钩子/项目 MCP 若仍在，按宿主流程确认或迁移。
 
 安装目录不变时，现有入口路径可继续使用。若更换安装目录，需要同步更新 setup MCP、已生成的项目 MCP 和恢复钩子的程序路径；ZCode 插件模式由插件根 `.mcp.json`/扩展包装器解析路径，无需改项目配置。旧 ZIP 和已经解压的旧程序不会自动升级。
 

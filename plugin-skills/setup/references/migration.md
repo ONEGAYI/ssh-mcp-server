@@ -11,6 +11,10 @@
 
 没有 MCP 时的手工预览：`node "<插件根>/scripts/setup-workspace.mjs" --zcode-migration --local-root "<项目绝对路径>"`。确认后加 `--revision <本次值>` 即执行，`--apply` 可选，勿把带 revision 的命令当预览。
 
+## 刷新 AGY 工作区注册
+
+已有 AGY 绑定升级到 v4 时，先 `inspect`，再用 `update` 传回同一目标、当前 revision 和原有完整 clients。只刷新接入，不变更身份。重开项目，核对恢复提示的服务名。超过 17 字符的旧插件名会缩为 `ssh-` 加 13 位短标识，MCP 仍以 `_workspace` 结尾；提醒用户同步自定义工具引用。目录与钩子命名空间不改，不手动搬目录。
+
 ## 升级
 
 先检查共用状态的任务和传输，保留编号、绑定配置和本机/远端状态。不要强停忙碌服务。`SERVICE_VERSION_BUSY` 表示旧服务正在排空，等待其退出后再重试。退出宿主（含托盘）、旧 MCP 和 CLI 后再切换版本。
