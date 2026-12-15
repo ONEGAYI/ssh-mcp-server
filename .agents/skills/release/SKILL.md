@@ -37,14 +37,14 @@ description: 准备并发布 ssh-mcp-server 仓库的新版本：版本号同步
 ## 发布
 
 ```bash
-gh release create v<版本> --title "v<版本>：<主题>" --notes-file <notes 路径> <zip 路径>
+gh release create v<版本> --repo ONEGAYI/ssh-mcp-server --target <已核验的合入提交> --title "v<版本>：<主题>" --notes-file <notes 路径> <离线包路径> <原生插件 ZIP 路径>
 ```
 
-获准接入在线市场时，将同一构建的 `ssh-mcp-server-<版本>.zip` 一并作为 Release 资产上传。发布后核对资产名和版本。发布记录（Release 链接）按先例以 chore 提交通过 PR 合入（先例：PR #47）。
+离线包与 `ssh-mcp-server-<版本>.zip` 必须来自同一构建。发布后核对标签目标、资产名、大小和上传状态。发布记录（Release 链接）按先例以 chore 提交通过 PR 合入（先例：PR #47）。
 
 ## 插件渠道说明
 
-当前仓库市场是源码入口。首次切换前先验收离线成品并发布同版原生 ZIP；验证下载地址与 SHA-256 后，再通过 PR 使用候选 `marketplace.json` 更新在线入口。不可把尚未发布的 URL 写入生效市场，也不可把本地目录源提交为在线入口。
+自 v4.0.0 起，仓库 Git 市场直接引用预构建 ZIP。先验收离线成品并发布同版原生 ZIP；从候选清单的公开 URL 下载核对 SHA-256，用隔离的 ZCode CLI 用户目录验证安装后，再通过 PR 将生成的 `marketplace.json` 与发布记录一同合入。不要手写摘要、引用尚未发布的 URL 或将本地目录源提交为在线入口。
 
 预构建渠道更新后只需重启宿主并在新会话核对 setup，无需在安装缓存中构建。无系统 Node 的离线用户继续用固定路径的 `ZCode-Offline.cmd` 启动。
 

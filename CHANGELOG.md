@@ -60,7 +60,7 @@ ZCode 现在由插件全局提供工作区工具和恢复钩子。新项目不�
 
 ### 验证状态
 
-- AGY 工作区与全局插件均通过本机严格校验；离线市场、连接库、共享等待与任务恢复的测试结果见[验收清单](docs/design/plugin-wake-service-acceptance.md)。正式构建、回归统计和成品核验以本版 Release 记录为准。
+- AGY 工作区与全局插件均通过本机严格校验；离线市场、连接库、共享等待与任务恢复的测试结果见[验收清单](docs/design/plugin-wake-service-acceptance.md)。[v4.0.0 Release](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.0) 交付 Windows x64 离线包和市场原生插件 ZIP，两个渠道使用同一插件目录。
 - ZCode 桌面授权、冷会话唤醒和真实 CentOS 7 操作仍待人工验收。
 
 ## [3.0.0] - 2026-12-04
