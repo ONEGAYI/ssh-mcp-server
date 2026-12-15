@@ -133,7 +133,6 @@ async function withService(name, run, options = {}) {
     stateDir,
     idleTimeoutMs: 120000,
     heartbeatIntervalMs: 60000,
-    buildVersion: '3.0.0',
     processStartTime: `test:cli-${name}`,
     transferScanIntervalMs: 15,
     ...(options.service ?? {}),
@@ -570,7 +569,6 @@ it('maps service version busy and disconnect during a transfer wait to structure
     stateDir: stateDir2,
     idleTimeoutMs: 120000,
     heartbeatIntervalMs: 60000,
-    buildVersion: '3.0.0',
     processStartTime: 'test:cli-transfer-disconnect',
     transferScanIntervalMs: 15,
     transferRuntimeFactory: async (profile, helpers) => {

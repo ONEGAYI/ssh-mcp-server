@@ -155,7 +155,6 @@ it('MCP start returns a recoverable preparing identifier before contacting SSH',
     stateDir: f.stateDir,
     idleTimeoutMs: 60000,
     heartbeatIntervalMs: 60000,
-    buildVersion: '3.0.0',
     processStartTime: 'test:transfer-recovery',
     transferScanIntervalMs: 15,
     transferRuntimeFactory: async (profilePath, helpers) => {

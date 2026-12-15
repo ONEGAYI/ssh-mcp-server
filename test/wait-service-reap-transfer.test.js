@@ -234,7 +234,6 @@ it('reap keeps a live transfer driver endpoint and a live service-managed driver
       stateDir,
       idleTimeoutMs: 60000,
       heartbeatIntervalMs: 60000,
-      buildVersion: '3.0.0',
       processStartTime: 'test:live-service-reap',
       transferScanIntervalMs: 15,
       transferRuntimeFactory: async (profile, helpers) => {

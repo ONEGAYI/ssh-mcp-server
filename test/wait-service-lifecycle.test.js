@@ -50,7 +50,6 @@ async function withService(options, run) {
   const paths = waitServicePaths(join(root, 'state'));
   const service = new WaitService({
     stateDir: paths.stateDir,
-    buildVersion: '3.0.0',
     processStartTime: 'test:lifecycle',
     ...options,
   });
@@ -178,7 +177,6 @@ it('elects one service on concurrent starts and rejects the contender as already
   const paths = waitServicePaths(stateDir);
   const options = {
     stateDir,
-    buildVersion: '3.0.0',
     idleTimeoutMs: 60000,
     heartbeatIntervalMs: 60000,
   };

@@ -109,7 +109,6 @@ it('CLI transfer start preserves custom chunk size and driving budget for both d
       stateDir,
       idleTimeoutMs: 60000,
       heartbeatIntervalMs: 60000,
-      buildVersion: '3.0.0',
       processStartTime: 'test:cli-tuning',
       transferRuntimeFactory: async profilePath => {
         const runtimeConfig = await loadWorkspaceConfig(profilePath);

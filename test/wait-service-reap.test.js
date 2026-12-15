@@ -189,7 +189,6 @@ it('reap leaves a live service untouched while cleaning old temp files and honor
   const paths = waitServicePaths(join(root, 'service'));
   const service = new WaitService({
     stateDir: paths.stateDir,
-    buildVersion: '3.0.0',
     processStartTime: 'test:live',
     idleTimeoutMs: 60000,
     heartbeatIntervalMs: 60000,

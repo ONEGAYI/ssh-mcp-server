@@ -28,6 +28,7 @@ it('limits each IPC line independently when multiple response pages arrive toget
   socket.destroy();
 });
 
+const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 const windows = process.platform === 'win32';
 
 async function withService(options, run) {
@@ -35,7 +36,6 @@ async function withService(options, run) {
   const paths = waitServicePaths(join(root, 'state'));
   const service = new WaitService({
     stateDir: paths.stateDir,
-    buildVersion: '3.0.0',
     processStartTime: 'test:1',
     idleTimeoutMs: 60000,
     heartbeatIntervalMs: 60000,
@@ -97,7 +97,7 @@ function hello(overrides = {}) {
     type: 'hello',
     token: overrides.token,
     protocolVersion: WAIT_SERVICE_PROTOCOL_VERSION,
-    buildVersion: '3.0.0',
+    buildVersion: packageJson.version,
     clientType: 'cli',
   };
 }
@@ -110,7 +110,7 @@ it('starts a single local service with private state files and an authenticated 
     assert.equal(registry.pid, process.pid);
     assert.equal(registry.processStartTime, 'test:1');
     assert.equal(registry.protocolVersion, WAIT_SERVICE_PROTOCOL_VERSION);
-    assert.equal(registry.buildVersion, '3.0.0');
+    assert.equal(registry.buildVersion, packageJson.version);
     assert.equal(registry.endpoint, paths.endpoint);
     assert.equal(registry.tokenPath, paths.tokenPath);
     assert.equal(registry.observedTasks, 0);
@@ -139,7 +139,7 @@ it('starts a single local service with private state files and an authenticated 
       assert.equal(status.serviceId, service.serviceId);
       assert.equal(status.pid, process.pid);
       assert.equal(status.protocolVersion, WAIT_SERVICE_PROTOCOL_VERSION);
-      assert.equal(status.buildVersion, '3.0.0');
+      assert.equal(status.buildVersion, packageJson.version);
       assert.equal(status.observedTasks, 0);
       assert.equal(status.activeTasks, 0);
       assert.equal(status.pendingEvents, 0);
@@ -193,7 +193,7 @@ it('reports protocol and build incompatibility during the handshake, rejects the
     assert.equal(protocol[0].code, 'SERVICE_VERSION_INCOMPATIBLE');
     assert.equal(protocol[0].reason, 'protocol');
     assert.equal(protocol[0].serviceProtocolVersion, WAIT_SERVICE_PROTOCOL_VERSION);
-    assert.equal(protocol[0].serviceBuildVersion, '3.0.0');
+    assert.equal(protocol[0].serviceBuildVersion, packageJson.version);
     assert.equal(protocol[0].exiting, true);
     await service.whenClosed;
     await assert.rejects(stat(paths.registryPath), { code: 'ENOENT' });
@@ -207,7 +207,7 @@ it('reports protocol and build incompatibility during the handshake, rejects the
     assert.equal(build[0].type, 'hello-error');
     assert.equal(build[0].code, 'SERVICE_VERSION_INCOMPATIBLE');
     assert.equal(build[0].reason, 'build');
-    assert.equal(build[0].serviceBuildVersion, '3.0.0');
+    assert.equal(build[0].serviceBuildVersion, packageJson.version);
     assert.equal(build[0].exiting, true);
     await service.whenClosed;
   });
@@ -275,7 +275,6 @@ it('validates request envelopes, scopes and CLI-only stop authorization', async 
 
 it('ensure switches an idle incompatible live service to the current build without spawning a second instance', async () => {
   await withService({ buildVersion: '9.9.9' }, async ({ paths, service }) => {
-    const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
     const oldServiceId = service.serviceId;
     try {
       const ensured = await ensureWaitService({ stateDir: paths.stateDir });

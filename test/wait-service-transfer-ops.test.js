@@ -74,12 +74,13 @@ function rawExchange(endpoint, messages, { waitForResponses = 1, timeoutMs = 300
   });
 }
 
+const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 function hello(token, clientType = 'cli', extra = {}) {
   return {
     type: 'hello',
     token,
     protocolVersion: WAIT_SERVICE_PROTOCOL_VERSION,
-    buildVersion: '3.0.0',
+    buildVersion: packageJson.version,
     clientType,
     ...extra,
   };
@@ -108,7 +109,6 @@ async function createHarness(name, { remote: remoteOptions = {}, service: servic
     stateDir,
     idleTimeoutMs: 60000,
     heartbeatIntervalMs: 60000,
-    buildVersion: '3.0.0',
     processStartTime: `test:${name}`,
     transferScanIntervalMs: 15,
     ...serviceOptions,
@@ -372,7 +372,6 @@ it('recovers an interrupted transfer after service stop without retransmitting c
     stateDir: h.stateDir,
     idleTimeoutMs: 60000,
     heartbeatIntervalMs: 60000,
-    buildVersion: '3.0.0',
     processStartTime: 'test:recover-2',
     transferScanIntervalMs: 15,
     transferRuntimeFactory: async (profile, helpers) => {
@@ -548,7 +547,6 @@ it('active transfers block idle exit and service list reports scoped transfer su
     stateDir,
     idleTimeoutMs: 150,
     heartbeatIntervalMs: 60000,
-    buildVersion: '3.0.0',
     processStartTime: 'test:idle-transfer',
     transferScanIntervalMs: 15,
     transferRuntimeFactory: async (profile, helpers) => {

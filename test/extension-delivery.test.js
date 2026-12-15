@@ -109,7 +109,6 @@ async function withService(options, run) {
   const stateDir = join(root, 'service');
   const service = new WaitService({
     stateDir,
-    buildVersion: '3.0.0',
     processStartTime: 'test:1',
     idleTimeoutMs: 600000,
     heartbeatIntervalMs: 600000,
@@ -381,7 +380,6 @@ it('does not start or create the service state directory when unavailable, then 
   const stateDir = join(root, 'missing-service');
   const service = new WaitService({
     stateDir,
-    buildVersion: '3.0.0',
     processStartTime: 'test:1',
     idleTimeoutMs: 600000,
     heartbeatIntervalMs: 600000,

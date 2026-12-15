@@ -105,7 +105,6 @@ async function withService(options, run) {
   const clock = options.clock ?? new ManualClock();
   const service = new WaitService({
     stateDir,
-    buildVersion: '3.0.0',
     processStartTime: 'test:1',
     idleTimeoutMs: 600000,
     heartbeatIntervalMs: 600000,
@@ -273,7 +272,6 @@ it('lists deliverable events across sessions for extension clients only and vali
 
     const service = new WaitService({
       stateDir,
-      buildVersion: '3.0.0',
       processStartTime: 'test:1',
       idleTimeoutMs: 600000,
       heartbeatIntervalMs: 600000,
@@ -638,7 +636,6 @@ it('defers unknown outcomes and unreported attempts for recovery without automat
     });
     const service = new WaitService({
       stateDir,
-      buildVersion: '3.0.0',
       processStartTime: 'test:1',
       idleTimeoutMs: 600000,
       heartbeatIntervalMs: 600000,

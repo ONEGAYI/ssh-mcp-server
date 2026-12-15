@@ -55,7 +55,6 @@ async function createHarness(name, { remote: remoteOptions = { registerDelayMs: 
     stateDir,
     idleTimeoutMs: 120000,
     heartbeatIntervalMs: 60000,
-    buildVersion: '3.0.0',
     processStartTime: `test:hosted-${name}`,
     transferScanIntervalMs: 15,
     ...serviceOptions,
