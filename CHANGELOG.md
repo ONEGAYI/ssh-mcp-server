@@ -2,9 +2,9 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
-## [Unreleased]
+## [4.0.0] - 2026-12-15
 
-交付 ZCode 插件化的共享等待服务、扩展唤醒、插件级 hook 与 setup 迁移（[#62](https://github.com/ONEGAYI/ssh-mcp-server/issues/62)–[#70](https://github.com/ONEGAYI/ssh-mcp-server/issues/70)）。ZCode 路径改为插件全局 MCP + 插件级 hook + 扩展唤醒 + 每用户单例共享等待服务，不再向项目 `.zcode/config.json` 写入工作区 hook/MCP，也不再依赖原生后台 Bash 挂等待器；Codex/AGY 现有接入保持不变。本版本尚未发布，版本号仍为 3.0.0；两轴代码审查已完成且发现项已由 `bd5d093` 修复，真实 ZCode Desktop 4.2.1 与 CentOS 7 人工验收、合入与发布待后续完成。
+ZCode 现在由插件全局提供工作区工具和恢复钩子。新项目不再写入项目级 ZCode MCP 或 hook，**只导入 setup 服务不能获得日常工具**。Windows x64 离线包带便携 Node，预构建插件不含 Node，不需要用户安装依赖。详见 [PR #71](https://github.com/ONEGAYI/ssh-mcp-server/pull/71)。
 
 ### 新功能
 
@@ -36,16 +36,16 @@
 
 - 新 ZCode `remote_setup` 只生成绑定配置与连接配置，不写项目 `.zcode/config.json` hook/MCP，全新项目不创建 `.zcode` 目录，返回 `hooksInstalled=false`、`pluginManaged=true`、`zcode.configWritten=false`；无需 ZCode 工作区 hook 信任。
 - 新增 `remote_setup action="migrate_zcode"` 与手动入口 `scripts/setup-workspace.mjs --zcode-migration --local-root <dir> [--apply --revision <rev>]`：无 revision 只返回预览（`wouldRemove`/`conflicts`/`kept`/`revision`），确认后一次原子写入按 hooks→MCP 顺序清理归属旧条目，保留空节点、外来/Codex/AGY 条目、profile、任务/传输状态与 SSH 配置；过期 revision 与非法/越界配置安全失败。
-- Codex/AGY 的 `.codex/`、`.agents/plugins/` 接入、恢复钩子与信任流程保持不变；旧 profile 与状态继续被插件 MCP/hook/CLI 发现。
+- Codex 与 AGY 继续使用项目级接入和原有信任流程，保留已有绑定和任务状态。
 
 **文档、离线打包与验收清单**（[#70](https://github.com/ONEGAYI/ssh-mcp-server/issues/70)）
 
 - 更新 `README.md`、`docs/design/usage.md`、`plugin-skills/setup/SKILL.md`、`AGENTS.md`、规格与票据状态，新增 `docs/design/plugin-wake-service-acceptance.md`（真实 ZCode Desktop 4.2.1 / CentOS 7 验收步骤、证据栏、自动化覆盖与未验证项）。
 - ZCode `setup` 技能支持从零建库与多项目复用，按需引导多绑定、配额、会话规则、迁移和排障。新增本机连接库管理脚本，修改前预览、校验版本，密码与密钥口令仅由用户在交互终端输入。默认路径助手不回显配置解析错误中的原文，拒绝将连接库覆盖为默认路径记录。
 - Windows x64 离线包根目录提供本地市场与 `ZCode-Offline.cmd`。插件在构建机内联 JS 依赖，安装不运行 npm；便携 Node 仅留在外层，由启动器提供给新进程，不修改系统 PATH。安装器会检查市场来源、禁用状态、版本、注册结果和缓存内容。
-- `scripts/package-offline.mjs --market-output` 可将同一预构建目录封装为 ZCode 市场 ZIP，生成带 SHA-256 的候选清单。仓库市场仍指向源码，待成品验收和对应版本资产发布后再切换。
+- `scripts/package-offline.mjs --market-output` 可将同一预构建目录封装为 ZCode 市场 ZIP，生成带 SHA-256 的候选清单。在线市场只引用已发布并核对过的插件 ZIP。
 
-### 交接后复修
+### Bug 修复
 
 - 重新核对绑定配置和宿主归属；修复具名绑定的观察登记、启动回执丢失后的核对及离线完成事件恢复。敏感命令预览不再原样发送。
 - 修复旧版排空、强制停止、并发清理及大账本查询。下载停服后按原编号接续，确认前可补交远端完成状态；修复残缺的分块清单尾行。
@@ -53,17 +53,15 @@
 
 ### 兼容与升级注意
 
-- 本批不改变版本号（仍为 3.0.0），未发布、未合入 main；GitHub #62–#70 保持 open。真实 ZCode Desktop 4.2.1（Windows 本机）与 CentOS 7 尚未人工验收。
+- AGY 公开插件名最长 17 字符，超限时缩为 `ssh-` 加 13 位短标识，避免长工具无法加载。旧绑定通过 `remote_setup` 的 `inspect` 获取 revision，再 `update` 原有完整 `clients`，重开项目。目录、钩子、绑定身份和历史任务不改；自定义工具引用需使用新的 `<插件名>_workspace`。
 - 升级或切换版本前先退出共用本机状态目录的旧 MCP 进程、CLI 命令与传输任务；共享服务在空闲时切换到新版本，忙碌时旧服务排空并返回 `SERVICE_VERSION_BUSY`。Windows 上同样避免新旧进程同时写状态目录。
 - 存量 ZCode 项目如仍含旧 setup 写入的 `.zcode/config.json` hook/MCP，先用 `migrate_zcode` 预览再确认清理；不要覆盖非归属条目。旧 profile、任务/传输状态、SSH 配置与 Codex/AGY 文件保留。
 - 远端执行器 `remote/` 相对基线 `5e868b5` 零改动，旧远端协议与 CentOS 7/Python 3.6 约束不变；旧版每任务等待器与传输驱动记录可由 `service reap` 清理，旧传输驱动入口仅用于兼容。
 
 ### 验证状态
 
-- 本地构建：`npm run build` 退出码 0。
-- 前次本地全量（提交 `bd5d093`）：`npm test` 共 640 项（617 通过 / 2 失败 / 21 环境跳过，VM 门控套件因未设置 `SSH_MCP_TEST_WORKSPACE` 跳过）。2 项失败为已知 AGY `--strict` 环境基线条目（`test/agy-integration.test.js` 的 `Lab_1` 父子计数）；此前一次并行高负载时序抖动（`test/wait-service-drain.test.js`）单独重跑 6/6 通过，最终全量未复现；未修改断言、未跳过。审查修复新增 21 项契约测试全部通过；既有离线包 AGY 安装/MANIFEST/握手冒烟测试通过；`node --check scripts/package-offline.mjs` 退出码 0。
-- 远端 Python：`remote/` 零变更，按仓库测试纪律复用 v3.0.0 的 WSL Python 222 项有效记录，本轮未伪造新运行记录。
-- 仍未验证：真实 ZCode Desktop 4.2.1 插件安装/构建/审批/会话元数据（含 `root_session_id` 是否补齐）、冷会话唤醒、扩展 `sessions.write` 授权与来源展示、Windows 脱离服务存活、插件升级热更新、真实 CentOS 7 端到端操作与真实 Windows ACL；代码审查已完成（发现项由 `bd5d093` 修复），合入与发布待后续。证据日志路径与失败明细见 `docs/design/plugin-wake-service-acceptance.md` 第 7 节。
+- AGY 工作区与全局插件均通过本机严格校验；离线市场、连接库、共享等待与任务恢复的测试结果见[验收清单](docs/design/plugin-wake-service-acceptance.md)。正式构建、回归统计和成品核验以本版 Release 记录为准。
+- ZCode 桌面授权、冷会话唤醒和真实 CentOS 7 操作仍待人工验收。
 
 ## [3.0.0] - 2026-12-04
 
