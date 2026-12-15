@@ -8,6 +8,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { loadWorkspaceConfig, identityStateDirectory } from '../build/config/workspace.js';
 import { FileService } from '../build/services/file-service.js';
+import { TransferService } from '../build/services/transfer-service.js';
+import { WaitService } from '../build/services/wait-service-server.js';
 import { readFile } from 'node:fs/promises';
 
 async function fixture(terminal = false, retriable = true) {
@@ -36,10 +38,18 @@ RemoteAgentClient.prototype.exchange = async function (action) {
   if (${terminal}) return { state: 'completed', confirmedOffset: 1024, transferId: '${'a'.repeat(32)}', acknowledged: action === 'transfer_ack' };
   throw Object.assign(new Error('Injected transport break'), { code: 'PROBE_TRANSPORT_BREAK', retriable: ${retriable}, transferId: '${'a'.repeat(32)}' });
 };`);
+  const stateDir = join(root, 'service');
+  const env = {
+    ...process.env,
+    HOME: join(root, 'home'),
+    USERPROFILE: join(root, 'home'),
+    SSH_MCP_SERVICE_STATE_DIR: stateDir,
+  };
   const client = new Client({ name: 'transfer-recovery-test', version: '1' });
   await client.connect(new StdioClientTransport({ command: process.execPath,
-    args: ['--import', pathToFileURL(preload).href, fileURLToPath(new URL('../build/index.js', import.meta.url)), '--workspace', profile], stderr: 'pipe' }));
-  return { root, client, seed, async close() { await client.close(); await rm(root, { recursive: true }); } };
+    args: ['--import', pathToFileURL(preload).href, fileURLToPath(new URL('../build/index.js', import.meta.url)), '--workspace', profile],
+    stderr: 'pipe', env }));
+  return { root, profile, stateDir, client, seed, async close() { await client.close(); await rm(root, { recursive: true, force: true }); } };
 }
 
 it('MCP discovers only this session transfers offline and preserves error recovery identifiers', async () => {
@@ -134,12 +144,32 @@ it('local path refusals explain the allowed root without granting temporary-dire
 
 it('MCP start returns a recoverable preparing identifier before contacting SSH', async () => {
   const f = await fixture(false, false);
+  const failingRemote = {
+    async call() { throw new Error('Unexpected call'); },
+    async exchange() {
+      throw Object.assign(new Error('Injected transport break'), { code: 'PROBE_TRANSPORT_BREAK', retriable: false });
+    },
+    async exchangeBinary() { throw new Error('Unexpected binary exchange'); },
+  };
+  const service = new WaitService({
+    stateDir: f.stateDir,
+    idleTimeoutMs: 60000,
+    heartbeatIntervalMs: 60000,
+    processStartTime: 'test:transfer-recovery',
+    transferScanIntervalMs: 15,
+    transferRuntimeFactory: async (profilePath, helpers) => {
+      const runtimeConfig = await loadWorkspaceConfig(profilePath);
+      const files = new FileService(failingRemote, runtimeConfig);
+      const transfers = new TransferService(failingRemote, runtimeConfig, files, { driverRequest: helpers.driverRequest });
+      return { config: runtimeConfig, transfers, close() {} };
+    },
+  });
   try {
     const source = join(f.root, 'source.bin');
-    await writeFile(source, 'source for detached preparation');
+    await writeFile(source, 'source for durable preparation');
     const started = await f.client.callTool({ name: 'remote_upload', arguments: {
       sessionId: 'session-own', action: 'start', localPath: source, path: 'target.bin',
-    } }, undefined, { timeout: 1000 });
+    } }, undefined, { timeout: 2000 });
     assert.equal(started.isError, undefined, started.content[0].text);
     const body = JSON.parse(started.content[0].text);
     assert.equal(body.state, 'preparing');
@@ -148,14 +178,21 @@ it('MCP start returns a recoverable preparing identifier before contacting SSH',
     const directory = join(identityStateDirectory(config.localStateDir, config.identity), 'transfers', body.transferId);
     const stored = JSON.parse(await readFile(join(directory, 'record.json'), 'utf8'));
     assert.equal(stored.sessionId, 'session-own');
+    assert.equal(await readFile(join(directory, 'driver.json'), 'utf8').then(() => true, () => false), false,
+      'MCP start no longer spawns a detached transfer worker');
     await f.client.close();
-    // The independent worker must persist its failure even after the MCP exits.
-    const deadline = Date.now() + 3000;
+    await service.start();
+    // The service picks up the durable registration and records the driver
+    // failure even though MCP has exited.
+    const deadline = Date.now() + 5000;
     for (;;) {
       const observed = JSON.parse(await readFile(join(directory, 'record.json'), 'utf8'));
       if (observed.state === 'failed') { assert.equal(observed.error.code, 'PROBE_TRANSPORT_BREAK'); break; }
-      assert.ok(Date.now() < deadline, 'worker did not record its outcome');
+      assert.ok(Date.now() < deadline, 'service driver did not record its outcome');
       await new Promise(resolve => setTimeout(resolve, 30));
     }
-  } finally { await f.close(); }
+  } finally {
+    await service.stop({ force: true }).catch(() => {});
+    await f.close();
+  }
 });

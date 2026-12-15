@@ -817,19 +817,28 @@ it('download budget exhaustion right after the last block defers verify and comm
   } finally { await fake.cleanup(); }
 });
 
-it('a torn local manifest tail truncates to the last complete line on resume', async () => {
+it('a torn local manifest tail truncates to the last complete line on resume', async t => {
   const { fake, transfers } = await buildHarness();
   try {
     const data = Buffer.concat([Buffer.alloc(CHUNK, 3), Buffer.alloc(CHUNK, 4), Buffer.from('tail')]);
     const name = 'torn-' + randomUUID() + '.bin';
     await writeSource(fake.workspace, name, data);
-    fake.fetchDelayMs = 400;
+    // Model exactly 400 ms per completed block. Disk contention must not
+    // consume the budget before the third block and bypass the torn-tail test.
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const fetch = fake.fetchBlock.bind(fake);
+    t.mock.method(fake, 'fetchBlock', async input => {
+      const result = await fetch(input);
+      now += 400;
+      return result;
+    });
     const partial = await transfers.download('session-a', {
       path: name, localPath: 'torn.bin', chunkSize: CHUNK, budgetMs: 1000,
     });
     assert.equal(partial.state, 'transferring');
     assert.equal(partial.confirmedOffset, data.length); // every block persisted
-    fake.fetchDelayMs = 0;
+    assert.equal(partial.blocksFetched, 3);
     // A kill mid-manifest-append leaves a torn half line behind; the manifest
     // must resume from its last complete line, not crash the transfer forever.
     const manifest = join(fake.stateRoot, 'local-state',
@@ -839,6 +848,8 @@ it('a torn local manifest tail truncates to the last complete line on resume', a
     await writeFile(manifest, complete + '{"ind', 'utf8');
     const done = await transfers.resume('session-a', partial.transferId);
     assert.equal(done.state, 'completed');
+    assert.equal(done.blocksFetched, 0);
+    assert.equal(await readFile(manifest, 'utf8'), complete);
     assert.equal(done.sha256, createHash('sha256').update(data).digest('hex'));
   } finally { await fake.cleanup(); }
 });
@@ -1209,6 +1220,53 @@ it('cancel refuses an unknown local outcome and leaves the data for inspection',
     await assert.rejects(transfers.cancel('session-a', partial.transferId),
       error => error.code === 'TRANSFER_STATE_UNKNOWN');
     assert.ok(await stat(temp).then(() => true, () => false), 'unverified data must survive the refusal');
+  } finally { await fake.cleanup(); }
+});
+
+it('a verification interrupted by shutdown does not fail a resumable download', async () => {
+  const { fake, transfers } = await buildHarness();
+  try {
+    const { partial } = await downloadPartial(fake, transfers, 'verify-stop.bin');
+    const id = partial.transferId;
+    const controller = new AbortController();
+    const originalVerify = fake.verify.bind(fake);
+    fake.verify = async () => {
+      controller.abort();
+      throw Object.assign(new Error('stopped'), { code: 'SSH_DISCONNECTED' });
+    };
+    await assert.rejects(transfers.resume('session-a', id, undefined, true, { signal: controller.signal }));
+    fake.verify = originalVerify;
+    const saved = JSON.parse(await readFile(join(localTransfersDir(fake), id, 'record.json'), 'utf8'));
+    assert.equal(saved.state, 'transferring');
+    assert.equal(saved.confirmedOffset, saved.totalBytes);
+    assert.equal((await transfers.resume('session-a', id)).state, 'completed');
+  } finally { await fake.cleanup(); }
+});
+
+it('ack reconciles a published background download when the host stopped during verify', async () => {
+  const { fake, transfers } = await buildHarness();
+  try {
+    const { partial } = await downloadPartial(fake, transfers, 'tail-stop.bin');
+    const id = partial.transferId;
+    const path = join(localTransfersDir(fake), id, 'record.json');
+    const record = JSON.parse(await readFile(path, 'utf8'));
+    await writeFile(path, JSON.stringify({ ...record, background: true }));
+    const controller = new AbortController();
+    const verify = fake.verify.bind(fake);
+    fake.verify = async request => {
+      const result = await verify(request);
+      controller.abort();
+      return result;
+    };
+    await transfers.runBackground('session-a', id, 'tail-stop', { signal: controller.signal })
+      .catch(error => { if (error !== controller.signal.reason) throw error; });
+    assert.equal((await transfers.status('session-a', id)).state, 'completed');
+    assert.equal(fake.load(id).state, 'verifying');
+    const before = fake.exchanges.length;
+    assert.equal((await transfers.acknowledge('session-a', id)).acknowledged, true);
+    assert.equal(fake.load(id).state, 'completed');
+    assert.ok(!fake.exchanges.slice(before).some(e => e.action === 'transfer_fetch'));
+    assert.equal((await transfers.acknowledge('session-a', id)).acknowledged, true);
   } finally { await fake.cleanup(); }
 });
 

@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by ADR-0014
 ---
 
 # 优先通过 ZCode 原生后台 Shell 回传完成结果

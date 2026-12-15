@@ -2,28 +2,41 @@ import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadWorkspaceConfig } from '../build/config/workspace.js';
 
 const profile = process.env.SSH_MCP_TEST_WORKSPACE;
+const jobCli = fileURLToPath(new URL('../build/cli/job.js', import.meta.url));
 it('runs a real remote task and preserves its pending result until explicit acknowledgement', { skip: !profile }, () => {
   const session = 'test-' + randomUUID();
-  const invoke = (...args) => spawnSync(process.execPath, [fileURLToPath(new URL('../build/cli/job.js', import.meta.url)),
-    ...args, '--workspace', profile, '--session', session], { encoding: 'utf8', timeout: 45000 });
-  const run = invoke('run', '--command', "printf 'CLI_OK\\n'; exit 7");
-  assert.equal(run.status, 7, run.stdout + '\n' + run.stderr);
-  const packets = run.stdout.split(/\r?\n/).filter(line => line.startsWith('{')).map(line => JSON.parse(line));
-  const outcome = packets.find(packet => packet.kind === 'task-result');
-  assert.equal(outcome.task.exitCode, 7);
-  assert.match(run.stdout, /CLI_OK/);
-  const pending = invoke('pending');
-  assert.equal(pending.status, 0, pending.stderr);
-  assert.equal(JSON.parse(pending.stdout).tasks[0].jobId, outcome.task.jobId);
-  const ack = invoke('ack', '--job-id', outcome.task.jobId);
-  assert.equal(ack.status, 0, ack.stderr);
-  assert.deepEqual(JSON.parse(invoke('pending').stdout).tasks, []);
+  // The CLI now goes through the shared wait service; isolate its state and clean up the detached host.
+  const serviceDir = mkdtempSync(join(tmpdir(), 'ssh-mcp-job-remote-service-'));
+  const env = { ...process.env, SSH_MCP_SERVICE_STATE_DIR: serviceDir };
+  const invoke = (...args) => spawnSync(process.execPath, [jobCli,
+    ...args, '--workspace', profile, '--session', session], { encoding: 'utf8', timeout: 45000, env, windowsHide: true });
+  try {
+    const run = invoke('run', '--command', "printf 'CLI_OK\\n'; exit 7");
+    assert.equal(run.status, 7, run.stdout + '\n' + run.stderr);
+    const packets = run.stdout.split(/\r?\n/).filter(line => line.startsWith('{')).map(line => JSON.parse(line));
+    const outcome = packets.find(packet => packet.kind === 'task-result');
+    assert.equal(outcome.task.exitCode, 7);
+    assert.match(run.stdout, /CLI_OK/);
+    const pending = invoke('pending');
+    assert.equal(pending.status, 0, pending.stderr);
+    assert.equal(JSON.parse(pending.stdout).tasks[0].jobId, outcome.task.jobId);
+    const ack = invoke('ack', '--job-id', outcome.task.jobId);
+    assert.equal(ack.status, 0, ack.stderr);
+    assert.deepEqual(JSON.parse(invoke('pending').stdout).tasks, []);
+  } finally {
+    spawnSync(process.execPath, [jobCli, 'service', 'stop', '--force'], {
+      encoding: 'utf8', timeout: 15000, env, windowsHide: true,
+    });
+    rmSync(serviceDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });
 
 it('a real workspace executes a registered task once and rejects legacy direct starts', { skip: !profile, timeout: 90000 }, async () => {

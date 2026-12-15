@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Legacy detached worker entry retained for pre-#69 driver records/workers.
+// MCP and CLI no longer spawn this file; the shared wait service hosts drivers.
 import { parseArgs } from "node:util";
 import { createWorkspaceRuntime } from "../services/workspace-runtime.js";
 import { FileService } from "../services/file-service.js";

@@ -34,9 +34,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { FileHandle, link, mkdir, open, readFile, readdir, rename, stat, unlink } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
-import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { transferDriverEndpoint, transferDriverRunning } from "./transfer-driver.js";
 import { MaintenanceService } from "./maintenance.js";
@@ -47,6 +45,20 @@ import { RemoteAgentError } from "./remote-agent-client.js";
 import { FileService } from "./file-service.js";
 import { SpaceLedger, workspaceLedgerDirectory } from "./space-ledger.js";
 import { writeTransferState as atomicJson, TransferStateWriteError } from "./transfer-state.js";
+
+export class TransferDriverStopped extends Error {
+  readonly code = "TRANSFER_DRIVER_STOPPED";
+  constructor(message = "The hosted transfer driver stopped") {
+    super(message);
+    this.name = "TransferDriverStopped";
+  }
+}
+
+function throwIfStopped(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  if (signal.reason instanceof Error) throw signal.reason;
+  throw new TransferDriverStopped();
+}
 
 export const DEFAULT_CHUNK_SIZE = 1024 * 1024;
 export const MIN_CHUNK_SIZE = 64 * 1024;
@@ -176,6 +188,54 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
 
+export interface TransferDriverRequestInput {
+  profilePath: string;
+  workspaceId: string;
+  bindingName?: string;
+  sessionId: string;
+  transferId: string;
+  transferDirectory: string;
+  direction: "upload" | "download";
+  createdAt: string;
+  background: boolean;
+  cancel: boolean;
+}
+
+export type TransferDriverRequest = (input: TransferDriverRequestInput) => Promise<boolean>;
+
+export interface TransferServiceOptions {
+  /** Host hook replacing the legacy detached transfer worker. */
+  driverRequest?: TransferDriverRequest;
+}
+
+export interface TransferDriverPlan {
+  transferId: string;
+  direction: "upload" | "download";
+  state?: string;
+  background: boolean;
+  createdAt: string;
+  terminal: boolean;
+  unknown: boolean;
+  running: boolean;
+  cancelRequested: boolean;
+  paused: boolean;
+  retryAfter?: number;
+}
+
+export interface TransferRecordSummary {
+  transferId: string;
+  sessionId: string;
+  workspaceId: string;
+  direction: "upload" | "download";
+  background: boolean;
+  state?: string;
+  confirmedOffset: number;
+  totalBytes: number;
+  localPath: string;
+  path: string;
+  createdAt: string;
+}
+
 /** Durable local ownership of transfer identities; the remote record stays authoritative. */
 export class TransferService {
   private readonly directory: string;
@@ -183,7 +243,8 @@ export class TransferService {
   readonly transferRegistryIssues: Array<{ transferId: string; code: string }> = [];
 
   constructor(private readonly remote: TransferRemote, private readonly config: WorkspaceConfig,
-    private readonly files: Pick<FileService, "call" | "localPath">) {
+    private readonly files: Pick<FileService, "call" | "localPath">,
+    private readonly options: TransferServiceOptions = {}) {
     const identityDirectory = identityStateDirectory(config.localStateDir, config.identity);
     this.directory = join(identityDirectory, "transfers");
     // Download temps are local resources; the ledger is the same per-workspace
@@ -196,7 +257,9 @@ export class TransferService {
 
   /** Issue one transfer action over the raw exchange path with the shared
    * request fields the remote boundary checks rebuild from. */
-  private raw<T = Record<string, unknown>>(action: string, sessionId: string, request: Record<string, unknown>): Promise<T> {
+  private async raw<T = Record<string, unknown>>(action: string, sessionId: string, request: Record<string, unknown>,
+    signal?: AbortSignal): Promise<T> {
+    throwIfStopped(signal);
     return this.remote.exchange<T>(action, Buffer.from(JSON.stringify({
       ...request, workspaceRoot: this.config.remoteRoot, sessionId,
       directoryScope: this.config.directoryScope,
@@ -256,48 +319,111 @@ export class TransferService {
     await this.saveRecord(record);
     try { await this.ensureDriver(sessionId, transferId); }
     catch (error) {
-      const current = await this.localRecord(transferId, sessionId);
-      if (!TERMINAL_TRANSFER_STATES.has(current.state!) && current.state !== "unknown") await this.failLocal(current, "TRANSFER_DRIVER_START_FAILED", (error as Error).message);
-      Object.assign(error as Error, { transferId });
-      throw error;
+      // Only the initiating workspace knows which record it just created.
+      // Never overwrite another driver's progress on a late IPC rejection.
+      const invalid = (error as { code?: string }).code === "INVALID_CONFIG";
+      const execution = await this.claimDriver(transferId);
+      if (execution) {
+        try {
+          const current = await this.localRecord(transferId, sessionId);
+          if (current.state === "preparing" && current.initialRequest && !current.registrationPending) {
+            await this.failLocal(current, invalid ? "INVALID_CONFIG" : "TRANSFER_DRIVER_START_FAILED", (error as Error).message);
+          }
+        } finally { execution.close(); }
+      }
+      if (!invalid) throw Object.assign(error as Error, { transferId });
     }
+    let observedPlan: TransferDriverPlan | undefined;
+    try { observedPlan = await this.driverPlan(sessionId, transferId); } catch { observedPlan = undefined; }
+    const driverRunning = observedPlan?.running === true;
+    const resumeRequired = !driverRunning && (observedPlan
+      ? !observedPlan.terminal && !observedPlan.unknown
+      : true);
     return { transferId, direction, state: "preparing", path: record.remotePath, localPath,
       totalBytes: record.totalBytes, totalBytesKnown: record.totalBytesKnown, confirmedOffset: 0,
+      driverRunning, resumeRequired,
       message: "Durably registered locally; attach ssh-mcp-job transfer wait to this identifier for completion delivery" };
   }
 
+  private async claimDriver(transferId: string) {
+    const execution = createServer(socket => socket.destroy());
+    try {
+      execution.listen(transferDriverEndpoint(this.config.identity, transferId));
+      await once(execution, "listening");
+      return execution;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") return undefined;
+      throw error;
+    }
+  }
+
   private async driver(transferId: string): Promise<{ pid: number; token: string;
-    error?: ReturnType<TransferStateWriteError["toJSON"]>; retryAfter?: number } | null> {
+    error?: { code?: string; message?: string; retriable?: boolean; phase?: string };
+    retryAfter?: number; managedBy?: string; serviceId?: string; processStartTime?: string } | null> {
     try { return JSON.parse(await readFile(join(this.directory, transferId, "driver.json"), "utf8")); }
     catch (error) { if (isMissing(error)) return null; throw error; }
   }
 
-  private async ensureDriver(sessionId: string, transferId: string, cancel = false): Promise<boolean> {
+  /** Observed driver eligibility shared by local hosts and the shared service. */
+  async driverPlan(sessionId: string, transferId: string): Promise<TransferDriverPlan> {
     const record = await this.localRecord(transferId, sessionId);
-    if (TERMINAL_TRANSFER_STATES.has(record.state!) || record.state === "unknown") return false;
-    if (!cancel && (record.retryAfter ?? 0) > Date.now()) return false;
-    if (await transferDriverRunning(this.config.identity, transferId)) return false;
-    if (!cancel && ((await this.driver(transferId))?.retryAfter ?? 0) > Date.now()) return false;
-    const token = randomUUID();
-    const recordPath = join(this.directory, transferId, "record.json");
-    const log = await open(join(this.directory, transferId, "driver.log"), "a", 0o600);
-    const child = spawn(process.execPath,
-      [...process.execArgv, fileURLToPath(new URL("../cli/transfer-worker.js", import.meta.url)), "--workspace", this.config.profilePath, "--session", sessionId, "--transfer-id", transferId],
-      { detached: true, windowsHide: true, stdio: ["ignore", log.fd, log.fd, "ipc"] });
-    try {
-      await once(child, "spawn");
-      await Promise.race([
-        once(child, "message"),
-        once(child, "exit").then(() => { throw new RemoteAgentError("TRANSFER_DRIVER_START_FAILED", "Worker exited before its ownership handoff; inspect driver.log"); }),
-      ]);
-      await new Promise<void>((resolve, reject) => child.send({ token, recordPath }, error => error ? reject(error) : resolve()));
-      if (child.connected) child.disconnect();
-      child.unref();
-      return true;
-    } catch (error) {
-      child.kill();
-      throw error;
-    } finally { await log.close(); }
+    const running = await transferDriverRunning(this.config.identity, transferId);
+    const driver = running ? null : await this.driver(transferId);
+    const driverError = driver?.error;
+    const state = record.state;
+    const terminal = typeof state === "string" && TERMINAL_TRANSFER_STATES.has(state);
+    const unknown = state === "unknown";
+    const paused = !running && !terminal && !unknown && driverError?.phase === "transfer-state";
+    const retryAfter = Math.max(record.retryAfter ?? 0, driver?.retryAfter ?? 0);
+    return {
+      transferId,
+      direction: record.direction,
+      ...(state !== undefined ? { state } : {}),
+      background: record.background === true,
+      createdAt: record.createdAt,
+      terminal,
+      unknown,
+      running,
+      cancelRequested: await this.cancelRequested(transferId),
+      paused,
+      ...(retryAfter > 0 ? { retryAfter } : {}),
+    };
+  }
+
+  async recordSummary(sessionId: string, transferId: string): Promise<TransferRecordSummary> {
+    const record = await this.localRecord(transferId, sessionId);
+    return {
+      transferId: record.transferId,
+      sessionId: record.sessionId,
+      workspaceId: record.workspaceId,
+      direction: record.direction,
+      background: record.background === true,
+      ...(record.state !== undefined ? { state: record.state } : {}),
+      confirmedOffset: record.confirmedOffset ?? 0,
+      totalBytes: record.totalBytes,
+      localPath: record.localPath,
+      path: record.remotePath,
+      createdAt: record.createdAt,
+    };
+  }
+
+  private async ensureDriver(sessionId: string, transferId: string, cancel = false): Promise<boolean> {
+    const plan = await this.driverPlan(sessionId, transferId);
+    if (plan.terminal || plan.unknown || plan.running) return false;
+    if (!cancel && (plan.retryAfter ?? 0) > Date.now()) return false;
+    if (!this.options.driverRequest) return false;
+    return this.options.driverRequest({
+      profilePath: this.config.profilePath,
+      workspaceId: this.config.workspaceId,
+      ...(this.config.bindingName ? { bindingName: this.config.bindingName } : {}),
+      sessionId,
+      transferId,
+      transferDirectory: join(this.directory, transferId),
+      direction: plan.direction,
+      createdAt: plan.createdAt,
+      background: plan.background,
+      cancel,
+    });
   }
 
   private async cancelRequested(transferId: string): Promise<boolean> {
@@ -305,19 +431,36 @@ export class TransferService {
     catch (error) { if (isMissing(error)) return false; throw error; }
   }
 
-  /** Called only by the process that received the durable driver token. */
-  async runBackground(sessionId: string, transferId: string, token: string): Promise<void> {
-    const endpoint = transferDriverEndpoint(this.config.identity, transferId);
-    const execution = createServer(socket => socket.destroy());
-    try { execution.listen(endpoint); await once(execution, "listening"); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") return; // Another driver owns the OS endpoint.
+  /** Run the durable driver loop inside the hosting process (the shared wait
+   * service manages this loop; legacy direct callers/tests may still invoke it). */
+  async runBackground(sessionId: string, transferId: string, token: string, options: {
+    signal?: AbortSignal;
+    owner?: Record<string, unknown>;
+    onReady?: (started: boolean) => void;
+  } = {}): Promise<void> {
+    const { signal, owner = {}, onReady } = options;
+    let readyNotified = false;
+    const notifyReady = (started: boolean) => {
+      if (readyNotified) return;
+      readyNotified = true;
+      onReady?.(started);
+    };
+    const execution = await this.claimDriver(transferId).catch(error => {
+      notifyReady(false);
       throw error;
+    });
+    if (!execution) {
+      notifyReady(false);
+      return;
     }
+    const driverMeta = { pid: process.pid, token, ...owner };
     try {
-      await atomicJson(join(this.directory, transferId, "driver.json"), { pid: process.pid, token });
+      throwIfStopped(signal);
+      await atomicJson(join(this.directory, transferId, "driver.json"), driverMeta);
+      notifyReady(true);
       await new MaintenanceService(this.config, this.remote).maybeMaintain().catch(() => undefined);
       for (;;) {
+        throwIfStopped(signal);
         let record = await this.localRecord(transferId, sessionId);
         if (TERMINAL_TRANSFER_STATES.has(record.state!) || record.state === "unknown") return;
         if (Date.now() >= record.expiresAt!) {
@@ -325,34 +468,41 @@ export class TransferService {
           return;
         }
         try {
+          throwIfStopped(signal);
           if (await this.cancelRequested(transferId)) {
             const outcome = await this.cancel(sessionId, transferId, true);
             record = await this.localRecord(transferId, sessionId);
             record.state = outcome.state;
             record.confirmedOffset = outcome.confirmedOffset;
-            record.completedAt = Date.now();
+            record.completedAt ??= Date.now();
             await this.saveRecord(record);
             return;
           }
           const outcome = record.initialRequest
             ? record.direction === "upload"
-              ? await this.upload(sessionId, record.initialRequest, transferId)
-              : await this.download(sessionId, record.initialRequest, transferId)
-            : await this.resume(sessionId, transferId, undefined, true);
+              ? await this.upload(sessionId, record.initialRequest, transferId, { signal })
+              : await this.download(sessionId, record.initialRequest, transferId, { signal })
+            : await this.resume(sessionId, transferId, undefined, true, { signal });
           record = await this.localRecord(transferId, sessionId);
           record.state = outcome.state;
           record.confirmedOffset = outcome.confirmedOffset;
           record.error = null;
-          if (TERMINAL_TRANSFER_STATES.has(outcome.state)) record.completedAt = Date.now();
+          if (TERMINAL_TRANSFER_STATES.has(outcome.state)) record.completedAt ??= Date.now();
           await this.saveRecord(record);
         } catch (error) {
+          if (signal?.aborted || error instanceof TransferDriverStopped
+            || (error as { code?: string }).code === "TRANSFER_DRIVER_STOPPED") {
+            // Host shutdown: preserve the last durable state and bytes so a
+            // later ensure/resume continues from the confirmed offset.
+            return;
+          }
           record = await this.localRecord(transferId, sessionId);
           if (error instanceof TransferStateWriteError) {
             // The progress file itself may still be locked. Keep the cause in
             // driver metadata, leaving the last durable state and bytes intact.
             console.error(JSON.stringify(error));
             await atomicJson(join(this.directory, transferId, "driver.json"), {
-              pid: process.pid, token, error, retryAfter: Date.now() + 1000 });
+              ...driverMeta, error, retryAfter: Date.now() + 1000 });
             return;
           }
           const fault = error as Error & { code?: string; retriable?: boolean };
@@ -374,15 +524,17 @@ export class TransferService {
         const driver = await this.driver(transferId);
         if (driver?.token === token && !driver.error) await unlink(join(this.directory, transferId, "driver.json"));
       } finally {
+        notifyReady(false);
         await new Promise<void>((resolve, reject) => execution.close(error => error ? reject(error) : resolve()));
       }
     }
   }
 
-  private async digest(handle: FileHandle, size: number): Promise<string> {
+  private async digest(handle: FileHandle, size: number, signal?: AbortSignal): Promise<string> {
     const digest = createHash("sha256");
     const buffer = Buffer.alloc(DIGEST_BUFFER);
     for (let offset = 0; offset < size;) {
+      throwIfStopped(signal);
       // Never read past the declared size: the temp may legitimately be
       // longer (a crash window before a heal), and an unbounded single read
       // would fold trailing bytes into the digest.
@@ -418,9 +570,12 @@ export class TransferService {
 
   // --- upload direction (issue #13) -------------------------------------------
 
-  async upload(sessionId: string, request: UploadRequest, assignedId?: string): Promise<TransferOutcome> {
+  async upload(sessionId: string, request: UploadRequest, assignedId?: string,
+    options: { signal?: AbortSignal } = {}): Promise<TransferOutcome> {
+    const { signal } = options;
     const chunkSize = this.validateChunk(request.chunkSize ?? DEFAULT_CHUNK_SIZE);
     const budgetMs = this.validateBudget(request.budgetMs ?? DEFAULT_BUDGET_MS);
+    throwIfStopped(signal);
     const localPath = await this.files.localPath(request.localPath, false);
     const handle = await open(localPath, "r");
     try {
@@ -431,7 +586,7 @@ export class TransferService {
       if (queued && (queued.sourceIdentity!.size !== info.size || queued.sourceIdentity!.mtimeMs !== info.mtimeMs)) {
         throw new RemoteAgentError("FILE_CONFLICT", "Local source changed since the durable start registration");
       }
-      const totalSha256 = await this.digest(handle, info.size);
+      const totalSha256 = await this.digest(handle, info.size, signal);
       const after = await handle.stat();
       if (after.size !== info.size || after.mtimeMs !== info.mtimeMs) {
         throw new RemoteAgentError("FILE_CONFLICT", "Local upload source changed while digesting; register again after it settles");
@@ -449,7 +604,7 @@ export class TransferService {
         chunkSize, totalBytes: info.size, totalSha256, sourceIdentity,
         overwrite: request.overwrite ?? false, create: request.create ?? false,
         expectedVersion: request.expectedVersion,
-      });
+      }, signal);
       const record: LocalTransferRecord = { schemaVersion: 1, transferId: registration.transferId,
         workspaceId: this.config.workspaceId, sessionId, direction: "upload",
         background: !!assignedId, totalBytesKnown: true, state: assignedId ? "prepared" : undefined,
@@ -464,8 +619,8 @@ export class TransferService {
       await atomicJson(join(this.directory, record.transferId, "record.json"), record);
       try {
         const started = await this.raw<{ state: string; confirmedOffset: number }>("transfer_start", sessionId,
-          { protocol: 2, transferId: record.transferId, sourceIdentity });
-        return await this.driveUpload(handle, record, sessionId, started.confirmedOffset, Date.now() + budgetMs);
+          { protocol: 2, transferId: record.transferId, sourceIdentity }, signal);
+        return await this.driveUpload(handle, record, sessionId, started.confirmedOffset, Date.now() + budgetMs, signal);
       } catch (cause) {
         // The durable identifier is how the caller follows up on any break.
         if (cause instanceof Error) Object.assign(cause, { transferId: record.transferId });
@@ -476,11 +631,12 @@ export class TransferService {
 
   /** The upload block loop plus the verify/commit tail; resumable from any offset. */
   private async driveUpload(handle: FileHandle, record: LocalTransferRecord, sessionId: string,
-    offset: number, deadline: number): Promise<TransferOutcome> {
+    offset: number, deadline: number, signal?: AbortSignal): Promise<TransferOutcome> {
     const { chunkSize, totalBytes } = record;
     const buffer = Buffer.alloc(chunkSize);
     let blocksSent = 0;
     while (offset < totalBytes) {
+      throwIfStopped(signal);
       if (record.background && await this.cancelRequested(record.transferId)) throw new RemoteAgentError("TRANSFER_CANCEL_REQUESTED", "Cancellation requested before the next block");
       if (Date.now() >= deadline) {
         return { transferId: record.transferId, direction: "upload", state: "transferring",
@@ -508,6 +664,7 @@ export class TransferService {
         await this.saveRecord(record);
       }
     }
+    throwIfStopped(signal);
     // All blocks are confirmed now, but verify and commit each spend up to a
     // full exchange timeout (60 s apiece); running them past the deadline
     // would let one call overshoot budgetMs by up to two exchanges. With the
@@ -521,9 +678,9 @@ export class TransferService {
     }
     // Both ends now hold the same full content; verify streams the digest
     // remotely, commit publishes through the issue #10 skeleton.
-    await this.raw("transfer_verify", sessionId, { protocol: 2, transferId: record.transferId });
+    await this.raw("transfer_verify", sessionId, { protocol: 2, transferId: record.transferId }, signal);
     const committed = await this.raw<{ path: string; bytesWritten: number; sha256: string; committedAt: number }>(
-      "transfer_commit", sessionId, { protocol: 2, transferId: record.transferId });
+      "transfer_commit", sessionId, { protocol: 2, transferId: record.transferId }, signal);
     return { transferId: record.transferId, direction: "upload", state: "completed",
       path: committed.path, localPath: record.localPath, totalBytes, confirmedOffset: totalBytes,
       blocksSent, sha256: committed.sha256, bytesWritten: committed.bytesWritten, committedAt: committed.committedAt };
@@ -570,9 +727,12 @@ export class TransferService {
     return { overwrite: true, create: false, expectedVersion: observed, targetIdentity: { size: info.size, mtimeMs: info.mtimeMs } };
   }
 
-  async download(sessionId: string, request: DownloadRequest, assignedId?: string): Promise<TransferOutcome> {
+  async download(sessionId: string, request: DownloadRequest, assignedId?: string,
+    options: { signal?: AbortSignal } = {}): Promise<TransferOutcome> {
+    const { signal } = options;
     const chunkSize = this.validateChunk(request.chunkSize ?? DEFAULT_CHUNK_SIZE);
     const budgetMs = this.validateBudget(request.budgetMs ?? DEFAULT_BUDGET_MS);
+    throwIfStopped(signal);
     const localPath = await this.files.localPath(request.localPath, true);
     const target = await this.checkLocalTarget(request, localPath);
     const queued = assignedId ? await this.localRecord(assignedId, sessionId) : undefined;
@@ -584,7 +744,7 @@ export class TransferService {
       protocol: 2, direction: "download", sourcePath: request.path, targetPath: localPath,
       transferId: assignedId, registrationExpiresAt: queued ? queued.expiresAt! / 1000 : undefined,
       chunkSize, overwrite: target.overwrite, create: target.create, expectedVersion: target.expectedVersion,
-    });
+    }, signal);
     const record: LocalTransferRecord = { schemaVersion: 1, transferId: registration.transferId,
       workspaceId: this.config.workspaceId, sessionId, direction: "download",
       background: !!assignedId, totalBytesKnown: true,
@@ -598,9 +758,9 @@ export class TransferService {
       createdAt: new Date().toISOString() };
     await this.saveRecord(record);
     try {
-      await this.raw("transfer_start", sessionId, { protocol: 2, transferId: record.transferId, sourceVersion: record.sourceVersion });
+      await this.raw("transfer_start", sessionId, { protocol: 2, transferId: record.transferId, sourceVersion: record.sourceVersion }, signal);
       await this.materializeDownload(record);
-      return await this.driveDownload(record, sessionId, record.confirmedOffset!, Date.now() + budgetMs);
+      return await this.driveDownload(record, sessionId, record.confirmedOffset!, Date.now() + budgetMs, signal);
     } catch (cause) {
       if (cause instanceof Error) Object.assign(cause, { transferId: record.transferId });
       throw cause;
@@ -634,13 +794,15 @@ export class TransferService {
    * failures of the delivered bytes are detected here (the receiver verifies
    * what actually arrived, not what the sender declared). */
   private async fetchBlock(record: LocalTransferRecord, sessionId: string,
-    index: number, offset: number, length: number): Promise<Buffer> {
+    index: number, offset: number, length: number, signal?: AbortSignal): Promise<Buffer> {
     const control = Buffer.from(JSON.stringify({ transferId: record.transferId, index, offset, size: length, sessionId }) + "\n", "utf8");
     let lastError: unknown;
     for (let attempt = 0; attempt < FETCH_ATTEMPTS; attempt++) {
+      throwIfStopped(signal);
       let response;
       try {
-        response = await this.remote.exchangeBinary("transfer_fetch", control, { timeoutMs: EXCHANGE_TIMEOUT_MS });
+        response = await this.remote.exchangeBinary("transfer_fetch", control,
+          { timeoutMs: EXCHANGE_TIMEOUT_MS });
       } catch (error) {
         const code = (error as RemoteAgentError)?.code;
         // Transient channel trouble is retried in drive; semantic refusals
@@ -673,12 +835,13 @@ export class TransferService {
 
   /** The download fetch loop plus the verify/commit tail. */
   private async driveDownload(record: LocalTransferRecord, sessionId: string,
-    offset: number, deadline: number): Promise<TransferOutcome> {
+    offset: number, deadline: number, signal?: AbortSignal): Promise<TransferOutcome> {
     const { chunkSize, totalBytes } = record;
     const handle = await open(record.tempPath!, "r+");
     let blocksFetched = 0;
     try {
       while (offset < totalBytes) {
+        throwIfStopped(signal);
         if (record.background && await this.cancelRequested(record.transferId)) throw new RemoteAgentError("TRANSFER_CANCEL_REQUESTED", "Cancellation requested before the next fetch");
         if (Date.now() >= deadline) {
           return { transferId: record.transferId, direction: "download", state: "transferring",
@@ -688,7 +851,7 @@ export class TransferService {
         }
         const index = Math.floor(offset / chunkSize);
         const length = Math.min(chunkSize, totalBytes - offset);
-        const block = await this.fetchBlock(record, sessionId, index, offset, length);
+        const block = await this.fetchBlock(record, sessionId, index, offset, length, signal);
         // Persist first, then confirm: the manifest line and the record only
         // advance after the bytes are on disk.
         try {
@@ -715,6 +878,7 @@ export class TransferService {
         record.expiresAt = Date.now() + TRANSFER_TTL_MS;
         await this.saveRecord(record);
       }
+      throwIfStopped(signal);
       // All blocks are persisted now, but the receiver digest, verify and
       // commit each spend up to the extended exchange timeout; when the budget
       // ran out with the last block, defer them to a resume (which skips the
@@ -727,11 +891,11 @@ export class TransferService {
       }
       // Receiver-side whole-file digest; the remote compares the assertion to
       // the digest it streamed at registration (two-sided check, no re-read).
-      const receiverDigest = await this.digest(handle, totalBytes);
+      const receiverDigest = await this.digest(handle, totalBytes, signal);
       try {
-        await this.raw("transfer_verify", sessionId, { protocol: 2, transferId: record.transferId, sha256: receiverDigest });
+        await this.raw("transfer_verify", sessionId, { protocol: 2, transferId: record.transferId, sha256: receiverDigest }, signal);
       } catch (error) {
-        if ((error as { retriable?: boolean }).retriable === true) throw error;
+        if (signal?.aborted || (error as { retriable?: boolean }).retriable === true) throw error;
         const code = (error as RemoteAgentError)?.code;
         await this.failLocal(record, code ?? "VERIFY_MISMATCH",
           (error as Error).message || "The download failed its final verification");
@@ -740,7 +904,7 @@ export class TransferService {
       record.state = "verifying";
       await this.saveRecord(record);
       const receipt = await this.commitLocal(record, handle);
-      await this.reconcileRemoteCompletion(record, sessionId);
+      await this.reconcileRemoteCompletion(record, sessionId, signal);
       return { transferId: record.transferId, direction: "download", state: "completed",
         path: record.remotePath, localPath: record.localPath, totalBytes, confirmedOffset: totalBytes,
         blocksFetched, sha256: record.totalSha256, bytesWritten: receipt.bytes, committedAt: receipt.committedAt };
@@ -758,28 +922,37 @@ export class TransferService {
     } finally { await stream.close(); }
   }
 
-  private async readManifest(record: LocalTransferRecord): Promise<Array<{ index: number; offset: number; size: number; sha256: string }>> {
+  private async readManifest(record: LocalTransferRecord) {
     const path = join(this.directory, record.transferId, "chunks.jsonl");
-    const entries = [];
+    const entries: Array<{ index: number; offset: number; size: number; sha256: string }> = [];
+    const input = createReadStream(path, { encoding: "utf8" });
+    let completeBytes = 0;
     try {
-    const lines = createInterface({ input: createReadStream(path, { encoding: "utf8" }), crlfDelay: Infinity });
-    for await (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try { entries.push(JSON.parse(trimmed)); }
-      catch { break; } // torn append tail: the manifest ends at its last complete line
-    }
+      const lines = createInterface({ input, crlfDelay: Infinity });
+      for await (const line of lines) {
+        let entry;
+        try { entry = JSON.parse(line); }
+        catch { break; }
+        if (!entry || entry.index !== entries.length || !Number.isSafeInteger(entry.size)
+          || entry.size <= 0 || entry.size > record.chunkSize || typeof entry.sha256 !== "string") break;
+        entries.push(entry);
+        completeBytes += Buffer.byteLength(line) + 1; // include the writer's LF
+      }
     } catch (error) {
       if (!isMissing(error)) throw error;
+    } finally {
+      input.destroy();
     }
-    return entries;
+    // A partial next line (or missing final LF) does not change the number of
+    // verified entries but must be repaired before another append.
+    return { entries, torn: completeBytes !== input.bytesRead };
   }
 
   /** Re-verify persisted chunks and rewind to the last trusted boundary (the
    * local twin of the remote upload heal). A missing temp restarts at zero. */
   private async healDownload(record: LocalTransferRecord): Promise<LocalTransferRecord> {
     const temp = record.tempPath!;
-    const entries = await this.readManifest(record);
+    const { entries, torn } = await this.readManifest(record);
     let trusted = 0;
     let trustedOffset = 0;
     const handle = await open(temp, "r+").catch(async error => {
@@ -822,7 +995,7 @@ export class TransferService {
         if (info) await this.ledger.attachIdentity(record.resourceId, `${info.dev}:${info.ino}`).catch(() => undefined);
       }
     }
-    if (trusted !== record.chunkCount) {
+    if (torn || trusted !== entries.length || trusted !== record.chunkCount || trustedOffset !== record.confirmedOffset) {
       const kept = entries.slice(0, trusted);
       const manifest = join(this.directory, record.transferId, "chunks.jsonl");
       const temporary = `${manifest}.${randomUUID()}.tmp`;
@@ -936,9 +1109,10 @@ export class TransferService {
 
   /** After the receiver published, the sender records the asserted outcome so
    * the shared active slot frees; the local receipt stays authoritative. */
-  private async reconcileRemoteCompletion(record: LocalTransferRecord, sessionId: string): Promise<void> {
+  private async reconcileRemoteCompletion(record: LocalTransferRecord, sessionId: string,
+    signal?: AbortSignal): Promise<void> {
     await this.raw("transfer_commit", sessionId, { protocol: 2, transferId: record.transferId,
-      targetIdentity: null }).catch(() => undefined);
+      targetIdentity: null }, signal).catch(() => undefined);
   }
 
   /** Complete (or reconcile) a local publication across the verify/commit tail.
@@ -1024,8 +1198,11 @@ export class TransferService {
 
   // --- shared follow-up entry points ------------------------------------------
 
-  async resume(sessionId: string, transferId: string, budgetMs?: number, driving = false): Promise<TransferOutcome> {
+  async resume(sessionId: string, transferId: string, budgetMs?: number, driving = false,
+    options: { signal?: AbortSignal } = {}): Promise<TransferOutcome> {
+    const { signal } = options;
     const budget = this.validateBudget(budgetMs ?? DEFAULT_BUDGET_MS);
+    throwIfStopped(signal);
     const record = await this.localRecord(transferId, sessionId);
     if (record.background && !driving) {
       const resumeAttempted = await this.ensureDriver(sessionId, transferId);
@@ -1036,7 +1213,7 @@ export class TransferService {
         ...(resumeAttempted && snapshot.state === "paused" ? {
           message: "A new background driver was dispatched; this is its previous paused snapshot. Observe status or attach transfer wait for new progress." } : {}) };
     }
-    if (record.direction === "download") return this.resumeDownload(record, sessionId, budget);
+    if (record.direction === "download") return this.resumeDownload(record, sessionId, budget, signal);
     // The local source must still be the exact registered object before any
     // version of the transfer may continue.
     const info = await stat(record.localPath).catch(error => {
@@ -1049,11 +1226,11 @@ export class TransferService {
     let state;
     try {
       if (record.background && record.state === "prepared") {
-        const observed = await this.raw<{ state: string }>("transfer_status", sessionId, { transferId });
-        if (observed.state === "prepared") await this.raw("transfer_start", sessionId, { protocol: 2, transferId, sourceIdentity: record.sourceIdentity });
+        const observed = await this.raw<{ state: string }>("transfer_status", sessionId, { transferId }, signal);
+        if (observed.state === "prepared") await this.raw("transfer_start", sessionId, { protocol: 2, transferId, sourceIdentity: record.sourceIdentity }, signal);
       }
       state = await this.raw<{ state: string; confirmedOffset: number; totalBytes: number; sha256?: string; error?: { code: string; message: string } }>(
-        "transfer_resume", sessionId, { protocol: 2, transferId, sourceIdentity: record.sourceIdentity });
+        "transfer_resume", sessionId, { protocol: 2, transferId, sourceIdentity: record.sourceIdentity }, signal);
     } catch (error) {
       // The remote retention (#16) may have reclaimed the registration (3-day
       // TTL since the last real progress). Converge the local mirror to a
@@ -1088,27 +1265,29 @@ export class TransferService {
     }
     const handle = await open(record.localPath, "r");
     try {
-      return await this.driveUpload(handle, record, sessionId, state.confirmedOffset, Date.now() + budget);
+      return await this.driveUpload(handle, record, sessionId, state.confirmedOffset, Date.now() + budget, signal);
     } catch (cause) {
       if (cause instanceof Error) Object.assign(cause, { transferId });
       throw cause;
     } finally { await handle.close(); }
   }
 
-  private async resumeDownload(record: LocalTransferRecord, sessionId: string, budget: number): Promise<TransferOutcome> {
+  private async resumeDownload(record: LocalTransferRecord, sessionId: string, budget: number,
+    signal?: AbortSignal): Promise<TransferOutcome> {
+    throwIfStopped(signal);
     if (record.state === "failed" || record.state === "unknown" || record.state === "cancelled") {
       return this.stoppedOutcome(record);
     }
     if (record.state === "prepared") {
       if (!record.background) throw new RemoteAgentError("INVALID_STATE", "This transfer never started; call the download tool with action=start again with the same target");
-      await this.raw("transfer_start", sessionId, { protocol: 2, transferId: record.transferId, sourceVersion: record.sourceVersion });
+      await this.raw("transfer_start", sessionId, { protocol: 2, transferId: record.transferId, sourceVersion: record.sourceVersion }, signal);
       await this.materializeDownload(record);
     }
     if (record.state === "completed" || record.state === "committing" || record.state === "verifying") {
       return this.finishLocalCommit(record, sessionId);
     }
     const state = await this.raw<{ state: string; confirmedOffset: number; error?: { code: string; message: string } }>(
-      "transfer_resume", sessionId, { protocol: 2, transferId: record.transferId, sourceVersion: record.sourceVersion });
+      "transfer_resume", sessionId, { protocol: 2, transferId: record.transferId, sourceVersion: record.sourceVersion }, signal);
     if (state.state === "failed") {
       await this.failLocal(record, state.error?.code ?? "TRANSFER_FAILED",
         state.error?.message ?? "The sender failed the transfer");
@@ -1116,7 +1295,7 @@ export class TransferService {
     }
     await this.healDownload(record);
     await this.saveRecord(record);
-    return this.driveDownload(record, sessionId, record.confirmedOffset!, Date.now() + budget);
+    return this.driveDownload(record, sessionId, record.confirmedOffset!, Date.now() + budget, signal);
   }
 
   async status(sessionId: string, transferId: string): Promise<Record<string, unknown> & TransferOutcome> {
@@ -1341,9 +1520,22 @@ export class TransferService {
     }
     // A reclaimed remote registration has nothing left to consume remotely;
     // the local ack.json is then the whole record.
-    if (!localOnly) await this.raw("transfer_ack", sessionId, { transferId }).catch(error => {
-      if ((error as RemoteAgentError).code !== "REQUEST_EXPIRED_OR_UNKNOWN") throw error;
-    });
+    if (!localOnly) {
+      try {
+        await this.raw("transfer_ack", sessionId, { transferId }).catch(async error => {
+          if (error.code !== "TRANSFER_NOT_FINISHED" || record.direction !== "download" || state !== "completed") throw error;
+          // Shutdown can interrupt the sender commit after local publication.
+          // Only a matching durable receiver receipt authorizes this replay.
+          const receipt = JSON.parse(await readFile(join(this.directory, transferId, "receipt.json"), "utf8"));
+          if (receipt.schemaVersion !== 1 || receipt.bytes !== record.totalBytes ||
+              !Number.isFinite(receipt.committedAt) || receipt.committedAt !== record.completedAt) throw error;
+          await this.raw("transfer_commit", sessionId, { protocol: 2, transferId, targetIdentity: null });
+          await this.raw("transfer_ack", sessionId, { transferId });
+        });
+      } catch (error) {
+        if ((error as RemoteAgentError).code !== "REQUEST_EXPIRED_OR_UNKNOWN") throw error;
+      }
+    }
     await atomicJson(join(this.directory, transferId, "ack.json"),
       { schemaVersion: 1, transferId, state, acknowledgedAt: new Date().toISOString() });
     return { acknowledged: true, transferId, state };

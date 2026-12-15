@@ -15,12 +15,15 @@ test/
 ├── cli-info-flags.test.js         # CLI 信息类旗标
 ├── integration.test.js            # 上游集成测试
 ├── lazy-dependencies.test.js      # 惰性依赖加载纪律
+├── zcode-distribution.test.js     # 预构建插件、离线市场、ZIP 同源、MCP 与本机 SSH
+├── zcode-offline-installer.test.js # 离线安装、升级、冲突保护与缓存校验
 ├── lifecycle.test.js              # 工作区 MCP 生命周期
 ├── workspace-config.test.js       # profile 加载、identity 派生与校验
 ├── workspace-mcp.test.js          # 工作区 MCP 契约（含 remote_help）
 ├── workspace-mcp-remote.test.js   # 工作区 MCP 与远端交互契约
 ├── workspace-write-schema.test.js # 写工具入参 schema
 ├── directory-scope.test.js        # restricted/unrestricted 目录边界
+├── setup-connections.test.js      # 连接库预览、确认、兼容格式、凭据与默认路径保护
 ├── setup-mcp.test.js              # remote_setup configure/inspect/update/list_connections 契约与 #31 迁移
 ├── setup-workspace.test.js        # 手工 CLI setup 入口
 ├── remove-binding.test.js         # 绑定移除契约（#28/#32/#33）

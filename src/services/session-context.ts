@@ -2,16 +2,21 @@ import { realpath } from "node:fs/promises";
 import { isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { clientSchema, loadWorkspaceConfig, WorkspaceClient, WorkspaceConfig } from "../config/workspace.js";
-import { createWorkspaceRuntime } from "./workspace-runtime.js";
+import { createWorkspaceRuntime, type WorkspaceRuntimeOptions } from "./workspace-runtime.js";
 import { FileService } from "./file-service.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 
 interface ContextRuntime { files: Pick<FileService, "call">; close(): void }
 
+/** Multi-binding callers (plugin SessionStart) must isolate SSH managers per profile. */
+export interface SessionStartContextOptions {
+  isolated?: boolean;
+}
+
 const skillFrontmatter = /^\ufeff?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 
-async function openWorkspace(profilePath: string): Promise<ContextRuntime> {
-  const runtime = await createWorkspaceRuntime(profilePath);
+async function openWorkspace(profilePath: string, options: WorkspaceRuntimeOptions = {}): Promise<ContextRuntime> {
+  const runtime = await createWorkspaceRuntime(profilePath, options);
   return { files: new FileService(runtime.remote, runtime.config), close: runtime.close };
 }
 
@@ -111,7 +116,8 @@ export function formatSessionStartOutput(client: WorkspaceClient, text: string) 
 /** Public hook seam: disabled/unrelated invocations stay offline. Each event
  * reloads the profile; no cached context or session-wide dedup hides compact. */
 export async function sessionStartContext(profilePath: string, client: WorkspaceClient, input: any,
-  open: (profilePath: string) => Promise<ContextRuntime> = openWorkspace) {
+  open?: (profilePath: string) => Promise<ContextRuntime>,
+  options: SessionStartContextOptions = {}) {
   clientSchema.parse(client);
   const parsed = parseSessionStartInput(client, input);
   if (!parsed) return {};
@@ -119,7 +125,8 @@ export async function sessionStartContext(profilePath: string, client: Workspace
   if (!config.sessionStart.enabled || !config.clients.includes(client)) return {};
   const within = relative(await realpath(config.localRoot), await realpath(resolve(parsed.cwd)));
   if (isAbsolute(within) || within === ".." || within.startsWith(".." + sep)) return {};
-  const runtime = await open(profilePath);
+  const opener = open ?? (profile => openWorkspace(profile, options.isolated ? { isolated: true } : {}));
+  const runtime = await opener(profilePath);
   let timer: NodeJS.Timeout | undefined;
   let stopped = false;
   const deadline = Date.now() + config.sessionStart.timeoutMs;

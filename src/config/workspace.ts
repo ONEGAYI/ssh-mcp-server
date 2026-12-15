@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, posix, resolve } from "node:path";
+import { basename, dirname, join, posix, resolve } from "node:path";
 import { z } from "zod";
 import { CommandLineParser } from "../cli/command-line-parser.js";
 import { SshConnectionConfigMap } from "../models/types.js";
@@ -46,13 +46,20 @@ export function serverNameForWorkspaceId(workspaceId: string): string {
   return "ssh-workspace-" + workspaceId.replace(/[^a-zA-Z0-9_-]/g, "-");
 }
 
-/** AGY plugin names are lowercase kebab-case. Preserve existing valid names; hash the
- * original ID only when folding would otherwise alias a different binding. */
-export function agyPluginNameForWorkspaceId(workspaceId: string): string {
+/** Stable v3 storage directory and hook namespace, independent of the public tool prefix. */
+export function agyStorageNameForWorkspaceId(workspaceId: string): string {
   const name = serverNameForWorkspaceId(workspaceId);
   if (/^[a-z0-9][a-z0-9-]*$/.test(name)) return name;
   const slug = name.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
   return slug + "-" + createHash("sha256").update(workspaceId).digest("hex").slice(0, 8);
+}
+
+/** AGY prefixes tools with mcp_<plugin>_workspace_. Reserve 32 of the
+ * 64 characters for tool names, as required by agy plugin validate --strict. */
+export function agyPluginNameForWorkspaceId(workspaceId: string): string {
+  const storage = agyStorageNameForWorkspaceId(workspaceId);
+  if (storage.length <= 17) return storage;
+  return "ssh-" + createHash("sha256").update(workspaceId).digest("hex").slice(0, 13);
 }
 
 /** The per-binding local state directory both task and transfer registrations
@@ -80,9 +87,22 @@ export interface WorkspaceConfig {
   sessionStart: SessionStartConfig;
 }
 
-export async function loadWorkspaceConfig(profilePath: string): Promise<WorkspaceConfig> {
+/** Legacy tasks can be attributed to ZCode only on a single-host ZCode binding. */
+export function canWakeZcode(config: WorkspaceConfig, item: { wakeEligible?: boolean }): boolean {
+  return config.clients.includes("zcode") && (item.wakeEligible ?? config.clients.length === 1);
+}
+
+export async function loadWorkspaceConfig(profilePath: string): Promise<WorkspaceConfig>;
+export async function loadWorkspaceConfig(profilePath: string, client: WorkspaceClient): Promise<WorkspaceConfig | undefined>;
+export async function loadWorkspaceConfig(profilePath: string, client?: WorkspaceClient): Promise<WorkspaceConfig | undefined> {
   const absolute = resolve(profilePath);
   const profile = profileSchema.parse(JSON.parse(await readFile(absolute, "utf8")));
+  // Legacy named profiles may rely solely on the file name. IPC, hooks and
+  // background observers must resolve the same binding as plugin discovery.
+  const suffix = /^\.ssh-mcp-workspace\.(.+)\.json$/.exec(basename(absolute))?.[1];
+  if (suffix && bindingNamePattern.test(suffix) && !profile.bindingName) profile.bindingName = suffix;
+  const clients = profile.clients ?? ["zcode"];
+  if (client && !clients.includes(client)) return undefined;
   const sshConfigFile = resolve(dirname(absolute), profile.sshConfigFile);
   const { configs } = CommandLineParser.parseArgs(["--config-file", sshConfigFile]);
   const connection = configs[profile.connectionName];
@@ -98,7 +118,7 @@ export async function loadWorkspaceConfig(profilePath: string): Promise<Workspac
     localStateDir: profile.localStateDir ? resolve(dirname(absolute), profile.localStateDir) : join(homedir(), ".ssh-mcp-agent"),
     localRoot: profile.localRoot ? resolve(dirname(absolute), profile.localRoot) : dirname(absolute),
     policy: resolvePolicy(profile.policy),
-    clients: profile.clients ?? ["zcode"],
+    clients,
     sessionStart: { ...sessionStartDefaults, ...profile.sessionStart },
   };
 }

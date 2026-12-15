@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -22,16 +22,34 @@ async function fixture(lostRegister = false, lostVerify = false, initFailure = f
   await writeFile(profile, JSON.stringify({ workspaceId: 'background-test', connectionName: 'fake', sshConfigFile: './ssh.json', remoteRoot: '/work', remoteStateDir: '/state', localStateDir: './state' }));
   const config = await loadWorkspaceConfig(profile);
   const records = join(identityStateDirectory(config.localStateDir, config.identity), 'transfers');
-  const env = { ...process.env, SSH_MCP_BACKGROUND_FIXTURE: root, SSH_MCP_BACKGROUND_LOST_REGISTER: lostRegister ? '1' : '0', SSH_MCP_BACKGROUND_LOST_VERIFY: lostVerify ? '1' : '0', SSH_MCP_BACKGROUND_INIT_FAILURE: initFailure ? '1' : '0', SSH_MCP_BACKGROUND_LOST_START: lostStart ? '1' : '0', SSH_MCP_BACKGROUND_STATE_RENAME: stateFault };
+  const serviceState = join(root, 'service');
+  const env = {
+    ...process.env,
+    HOME: join(root, 'home'),
+    USERPROFILE: join(root, 'home'),
+    SSH_MCP_SERVICE_STATE_DIR: serviceState,
+    SSH_MCP_BACKGROUND_FIXTURE: root,
+    SSH_MCP_BACKGROUND_LOST_REGISTER: lostRegister ? '1' : '0',
+    SSH_MCP_BACKGROUND_LOST_VERIFY: lostVerify ? '1' : '0',
+    SSH_MCP_BACKGROUND_INIT_FAILURE: initFailure ? '1' : '0',
+    SSH_MCP_BACKGROUND_LOST_START: lostStart ? '1' : '0',
+    SSH_MCP_BACKGROUND_STATE_RENAME: stateFault,
+  };
   const client = new Client({ name: 'background-test', version: '1' });
   await client.connect(new StdioClientTransport({ command: process.execPath, args: ['--import', preload, entry, '--workspace', profile], env, stderr: 'pipe' }));
+  // The shared service is ensured after MCP startup (matching a plugin hook
+  // ensure); it inherits the preload via process.execArgv and hosts drivers.
+  const ensured = spawnSync(process.execPath, ['--import', preload, cli, 'service', 'ensure'], {
+    env, encoding: 'utf8', timeout: 20000, windowsHide: true,
+  });
+  assert.equal(ensured.status, 0, ensured.stdout + ensured.stderr);
   const call = async (name, args) => {
-    const reply = await client.callTool({ name, arguments: { sessionId, ...args } }, undefined, { timeout: 1000 });
+    const reply = await client.callTool({ name, arguments: { sessionId, ...args } }, undefined, { timeout: 2000 });
     assert.equal(reply.isError, undefined, reply.content[0].text);
     return JSON.parse(reply.content[0].text);
   };
   const wait = id => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--import', preload, cli, 'transfer', 'wait', '--workspace', profile, '--session', sessionId, '--transfer-id', id, '--wait-timeout', '10000'], { env, windowsHide: true });
+    const child = spawn(process.execPath, ['--import', preload, cli, 'transfer', 'wait', '--workspace', profile, '--session', sessionId, '--transfer-id', id, '--wait-timeout', '15000'], { env, windowsHide: true });
     let stdout = '', stderr = '';
     child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
     child.on('error', reject); child.on('exit', code => {
@@ -39,7 +57,16 @@ async function fixture(lostRegister = false, lostVerify = false, initFailure = f
       catch (e) { reject(e); }
     });
   });
-  return { root, profile, records, client, call, wait, env, async close() { await client.close(); await rm(root, { recursive: true }); } };
+  return {
+    root, profile, records, client, call, wait, env,
+    async close() {
+      await client.close().catch(() => {});
+      spawnSync(process.execPath, ['--import', preload, cli, 'service', 'stop', '--force'], {
+        env, encoding: 'utf8', timeout: 15000, windowsHide: true,
+      });
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    },
+  };
 }
 
 it('a transient Windows refusal to replace download progress is retried without failing the transfer', { skip: process.platform !== 'win32' }, async () => {
@@ -327,7 +354,7 @@ it('cancellation is confirmed by the upload driver and never reports the request
   } finally { await f.close(); }
 });
 
-it('a killed download driver is recovered by concurrent waiters with one receiver and the original id', async () => {
+it('a killed leading service driver is recovered by concurrent waiters with one receiver and the original id', async () => {
   const f = await fixture();
   try {
     const data = Buffer.alloc(MiB * 8 + 1, 0xc1);
@@ -335,16 +362,23 @@ it('a killed download driver is recovered by concurrent waiters with one receive
     const localPath = join(f.root, 'download.bin');
     const started = await f.call('remote_download', { action: 'start', path: 'source.bin', localPath });
     const directory = join(f.records, started.transferId);
-    const deadline = Date.now() + 3000;
+    const deadline = Date.now() + 5000;
     while (JSON.parse(await readFile(join(directory, 'record.json'), 'utf8')).confirmedOffset === 0) {
       assert.ok(Date.now() < deadline); await pause(20);
     }
     const holder = JSON.parse(await readFile(join(directory, 'driver.json'), 'utf8'));
+    assert.notEqual(holder.pid, process.pid, 'the service process hosts the driver');
     process.kill(holder.pid, 'SIGKILL');
-    await pause(50);
-    await writeFile(join(directory, 'reap-' + holder.token + '.json'), JSON.stringify(holder));
-    // A live unrelated PID must not be mistaken for the old transfer driver.
-    await writeFile(join(directory, 'driver.json'), JSON.stringify({ ...holder, pid: process.pid }));
+    const killedDeadline = Date.now() + 3000;
+    for (;;) {
+      let alive = true;
+      try { process.kill(holder.pid, 0); } catch (error) { if (error.code === 'ESRCH') alive = false; }
+      if (!alive) break;
+      assert.ok(Date.now() < killedDeadline, 'service host did not exit after SIGKILL');
+      await pause(25);
+    }
+    // Stale registry/metadata is left behind by the crash; two concurrent
+    // waiters re-ensure one new service which resumes from durable progress.
     const outcomes = await Promise.all([f.wait(started.transferId), f.wait(started.transferId)]);
     assert.deepEqual(outcomes.map(outcome => outcome.transferId), [started.transferId, started.transferId]);
     assert.deepEqual(await readFile(localPath), data);

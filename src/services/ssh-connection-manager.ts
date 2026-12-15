@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { loadSsh2, loadSocks } from "./ssh-libraries.cjs";
 import type { Client, ClientChannel, SFTPWrapper, Stats } from "ssh2";
 import {
   SSHConfig,
@@ -221,6 +222,16 @@ export class SSHConnectionManager {
       SSHConnectionManager.instance = new SSHConnectionManager();
     }
     return SSHConnectionManager.instance;
+  }
+
+  /**
+   * Create an isolated, non-singleton manager for plugin-global workspace
+   * runtimes. Multiple bindings share one process, and setConfig() on a shared
+   * singleton disconnects every connection; each cached binding runtime owns
+   * its own manager instead while the legacy singleton API stays unchanged.
+   */
+  public static createIsolated(): SSHConnectionManager {
+    return new SSHConnectionManager();
   }
 
   /**
@@ -1152,7 +1163,7 @@ export class SSHConnectionManager {
   }
 
   private createClient(): Client {
-    const { Client } = require("ssh2") as typeof import("ssh2");
+    const { Client } = loadSsh2();
     return new Client();
   }
 
@@ -1228,7 +1239,7 @@ export class SSHConnectionManager {
     proxyUrl: URL,
     config: SSHConfig,
   ): Promise<Duplex> {
-    const { SocksClient } = require("socks") as typeof import("socks");
+    const { SocksClient } = loadSocks();
     const proxyHost = normalizeUrlHostname(proxyUrl.hostname);
     const proxyPort = parseProxyPort(proxyUrl);
     if (!proxyHost) {

@@ -2,6 +2,67 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [4.0.0] - 2026-12-15
+
+ZCode 现在由插件全局提供工作区工具和恢复钩子。新项目不再写入项目级 ZCode MCP 或 hook，**只导入 setup 服务不能获得日常工具**。Windows x64 离线包带便携 Node，预构建插件不含 Node，不需要用户安装依赖。详见 [PR #71](https://github.com/ONEGAYI/ssh-mcp-server/pull/71)。
+
+### 新功能
+
+**插件全局工作区 MCP 与 `remote_bash`**（[#63](https://github.com/ONEGAYI/ssh-mcp-server/issues/63)）
+
+- `.mcp.json` 新增插件全局 `ssh-mcp-workspace`（`build/core/plugin-workspace-server.js`），按工作区发现 `.ssh-mcp-workspace.json` / `.ssh-mcp-workspace.<名称>.json`，多绑定通过 `remote_bindings` 与 `binding` 参数选择并拒绝歧义；旧 `--workspace` 服务保留给 Codex/AGY 与未迁移旧项目。
+- 新增主入口工具 `remote_bash`：第一参数 `intent`、第二参数 `command`，会话身份默认由请求 `_meta.session_id` 推断（包括子代理调用，不读取 `root_session_id`），`sessionId` 仅在宿主缺失时补充、与宿主冲突时拒绝；登记并启动持久任务后立即返回 `jobId` 与 `state=starting`，写入共享服务观察登记并返回登记/服务状态与失败 warning；保持命令白名单/黑名单、高风险注解（`readOnlyHint=false`、`destructiveHint=true`）与宿主审批。
+- 新增只读 `remote_service`（`status`/`list`），既有工具支持会话推断与可选 `binding`，插件工具定义保持 20 KiB 预算；更新 `remote_help`、CLI 帮助与旧工作区指引，明确插件优先路径与旧项目/Codex/AGY 边界。
+
+**插件级 hook**（[#66](https://github.com/ONEGAYI/ssh-mcp-server/issues/66)）
+
+- 新增 `Stop`、`UserPromptSubmit` 与可选 `SessionStart` 插件级 hook（`hooks/hooks.json` + 稳定包装器 `hooks/entry.mjs`），不需要工作区信任、不写项目配置。
+- `Stop` 为薄确保入口：仅当当前会话存在未确认任务、未完成观察登记、待恢复完成事件或待处理传输时写入待接管传输登记并脱离确保共享服务，立即返回且幂等；无工作时不创建状态。
+- `UserPromptSubmit` 离线注入真实会话标识、绑定、待确认任务/注册/完成事件/传输与服务状态，给出 `remote_bash`/`remote_wait`/`remote_output`/`remote_status`/`remote_ack` 等指引，不连 SSH；`SessionStart` 复用每绑定 `sessionStart` 开关，默认关闭并受总输出预算限制。
+
+**扩展进程唤醒**（[#65](https://github.com/ONEGAYI/ssh-mcp-server/issues/65)）
+
+- `.zcode-plugin/plugin.json` 声明扩展入口 `./extension/index.js`、`sessions.write` 授权与 `onAvailable` 激活；扩展仅作为共享服务客户端，每 1 秒轮询可投递事件，按同会话 2 秒合并窗合并为有界摘要（`jobId`、`intent`、命令预览、状态、退出码/错误、耗时、`eventId`、自动通知来源标识与 ack 指引，不内嵌日志/环境变量），经 `sessions.sendToSession` 队列投递到原会话。
+- 投递前持久化尝试，接受回执按 `inputId`/`commandId` 去重；可重试拒绝（`rejected`/`not-granted`/`forbidden`/`unavailable`）按 1s–30s 退避最多 5 次，超过 5 分钟窗口转 `deferred`；未知结果/未回报尝试不自动重发；扩展重连/重载可补投，未授权不视为服务故障。
+
+**每用户单例共享等待服务与 CLI 服务化**（[#62](https://github.com/ONEGAYI/ssh-mcp-server/issues/62)、[#64](https://github.com/ONEGAYI/ssh-mcp-server/issues/64)、[#68](https://github.com/ONEGAYI/ssh-mcp-server/issues/68)、[#69](https://github.com/ONEGAYI/ssh-mcp-server/issues/69)）
+
+- 新增共享等待服务（Windows 命名管道 / POSIX UDS，每用户令牌、JSON 行握手与客户端类型权限、无 TCP 监听），状态目录 `~/.ssh-mcp-agent/service/` 保存 `service.json`、`token`、`inbox/`、`events/`、`transfers/`、`waiters/` 与启动锁；默认 5 分钟空闲退出，活跃任务/等待客户端/托管传输/即时事件阻止退出，`deferred` 不阻止；POSIX 目录 0700、文件 0600。
+- 服务轮询观察任务（1 秒；连接失败 500ms–8s 退避）、写幂等完成事件账本，崩溃/重启从 inbox、任务记录与传输登记恢复且不重复执行远端命令/事件；协议/构建版本严格协商，空闲切换、忙时 `SERVICE_VERSION_BUSY` 排空，旧账本新版本可读。
+- CLI 新增 `ssh-mcp-job service ensure|status|list|stop|reap`：`list` 支持 `--workspace-id/--binding/--session` 过滤，`stop` 支持 `--drain/--force`，`reap` 核对进程启动时间/命令行清理陈旧注册、死端点、旧等待器与失效传输驱动并保护 PID 复用；`run`/`wait`/`start`/`status`/`cancel`/`ack` 与 `transfer start/wait/resume/status/cancel/ack` 统一改为服务客户端，服务未运行自动 ensure，`pending` 保持离线可读并保留既有阻塞语义、输出格式与退出码。
+- MCP `remote_upload`/`remote_download` 的 start 只持久登记传输并返回 `preparing`，后台驱动由共享服务托管（不再由 MCP 派生独立驱动）；Stop/UserPromptSubmit 发现待接管传输并 ensure，服务停止/崩溃后从已确认偏移续传、不重传已确认数据、不取消远端，`paused`/`unknown` 与 ack 守卫保持既有语义。传输不写入扩展唤醒完成事件账本。
+
+**ZCode setup 与旧项目迁移**（[#67](https://github.com/ONEGAYI/ssh-mcp-server/issues/67)）
+
+- 新 ZCode `remote_setup` 只生成绑定配置与连接配置，不写项目 `.zcode/config.json` hook/MCP，全新项目不创建 `.zcode` 目录，返回 `hooksInstalled=false`、`pluginManaged=true`、`zcode.configWritten=false`；无需 ZCode 工作区 hook 信任。
+- 新增 `remote_setup action="migrate_zcode"` 与手动入口 `scripts/setup-workspace.mjs --zcode-migration --local-root <dir> [--apply --revision <rev>]`：无 revision 只返回预览（`wouldRemove`/`conflicts`/`kept`/`revision`），确认后一次原子写入按 hooks→MCP 顺序清理归属旧条目，保留空节点、外来/Codex/AGY 条目、profile、任务/传输状态与 SSH 配置；过期 revision 与非法/越界配置安全失败。
+- Codex 与 AGY 继续使用项目级接入和原有信任流程，保留已有绑定和任务状态。
+
+**文档、离线打包与验收清单**（[#70](https://github.com/ONEGAYI/ssh-mcp-server/issues/70)）
+
+- 更新 `README.md`、`docs/design/usage.md`、`plugin-skills/setup/SKILL.md`、`AGENTS.md`、规格与票据状态，新增 `docs/design/plugin-wake-service-acceptance.md`（真实 ZCode Desktop 4.2.1 / CentOS 7 验收步骤、证据栏、自动化覆盖与未验证项）。
+- ZCode `setup` 技能支持从零建库与多项目复用，按需引导多绑定、配额、会话规则、迁移和排障。新增本机连接库管理脚本，修改前预览、校验版本，密码与密钥口令仅由用户在交互终端输入。默认路径助手不回显配置解析错误中的原文，拒绝将连接库覆盖为默认路径记录。
+- Windows x64 离线包根目录提供本地市场与 `ZCode-Offline.cmd`。插件在构建机内联 JS 依赖，安装不运行 npm；便携 Node 仅留在外层，由启动器提供给新进程，不修改系统 PATH。安装器会检查市场来源、禁用状态、版本、注册结果和缓存内容。
+- `scripts/package-offline.mjs --market-output` 可将同一预构建目录封装为 ZCode 市场 ZIP，生成带 SHA-256 的候选清单。在线市场只引用已发布并核对过的插件 ZIP。
+
+### Bug 修复
+
+- 重新核对绑定配置和宿主归属；修复具名绑定的观察登记、启动回执丢失后的核对及离线完成事件恢复。敏感命令预览不再原样发送。
+- 修复旧版排空、强制停止、并发清理及大账本查询。下载停服后按原编号接续，确认前可补交远端完成状态；修复残缺的分块清单尾行。
+- 4 轮双轴审查与后续回归结果见[验收记录第 7.3 节](docs/design/plugin-wake-service-acceptance.md#73-交接分支复修基于-64f61f9)。
+
+### 兼容与升级注意
+
+- AGY 公开插件名最长 17 字符，超限时缩为 `ssh-` 加 13 位短标识，避免长工具无法加载。旧绑定通过 `remote_setup` 的 `inspect` 获取 revision，再 `update` 原有完整 `clients`，重开项目。目录、钩子、绑定身份和历史任务不改；自定义工具引用需使用新的 `<插件名>_workspace`。
+- 升级或切换版本前先退出共用本机状态目录的旧 MCP 进程、CLI 命令与传输任务；共享服务在空闲时切换到新版本，忙碌时旧服务排空并返回 `SERVICE_VERSION_BUSY`。Windows 上同样避免新旧进程同时写状态目录。
+- 存量 ZCode 项目如仍含旧 setup 写入的 `.zcode/config.json` hook/MCP，先用 `migrate_zcode` 预览再确认清理；不要覆盖非归属条目。旧 profile、任务/传输状态、SSH 配置与 Codex/AGY 文件保留。
+- 远端执行器 `remote/` 相对基线 `5e868b5` 零改动，旧远端协议与 CentOS 7/Python 3.6 约束不变；旧版每任务等待器与传输驱动记录可由 `service reap` 清理，旧传输驱动入口仅用于兼容。
+
+### 验证状态
+
+- AGY 工作区与全局插件均通过本机严格校验；离线市场、连接库、共享等待与任务恢复的测试结果见[验收清单](docs/design/plugin-wake-service-acceptance.md)。正式构建、回归统计和成品核验以本版 Release 记录为准。
+- ZCode 桌面授权、冷会话唤醒和真实 CentOS 7 操作仍待人工验收。
+
 ## [3.0.0] - 2026-12-04
 
 正式扩展至 **Antigravity (AGY)** 生态，支持在 AGY 中通过项目级工作区插件与自包含全局 setup 插件使用受保护的 SSH 远端开发能力，同时为 SSH 连接库增加可选服务器描述展示。本次版本完全向后兼容存量 ZCode 与 Codex 绑定（默认 `clients` 仍为 `["zcode"]`）。变更见 PR [#58](https://github.com/ONEGAYI/ssh-mcp-server/pull/58)、[#59](https://github.com/ONEGAYI/ssh-mcp-server/pull/59)。

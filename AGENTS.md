@@ -20,10 +20,11 @@
 - [v2.6.0](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v2.6.0) 发布 `remote_ack` 同会话批量确认（功能 PR #53、发布准备 PR #54）：共用 45 秒预算，超时或取消后不启动后续确认，保留单条调用。发布提交 Node 回归 339 项通过、17 项跳过，WSL Python 214 项通过、1 项跳过；Windows x64 离线 ZIP 可解压，包内工作区与 setup MCP 握手均返回 2.6.0。真实客户端和 CentOS 7 批量确认待人工验收。
 - [v2.6.1](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v2.6.1) 修复本机与远端维护、Windows 状态锁及工作区搜索预算（PR #56，关联 #23–#26）。发布提交通过 Node 回归 347 项（20 项跳过）、WSL Python 回归 222 项；Windows x64 离线 ZIP 可解压，包内工作区与 setup 握手均返回 2.6.1。真实客户端和 CentOS 7 待人工验收。Windows 升级或回退前须停掉所有共用状态目录的 MCP、CLI 和传输驱动。
 - [v3.0.0](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v3.0.0) 发布 Antigravity (AGY) 多宿主适配、自包含全局插件安装器与连接库描述展示（功能 PR #58、#59，发布准备 PR #60）：新增 `"agy"` client（每绑定独立 `.agents/plugins/<pluginName>/` 工作区插件、`<pluginName>_workspace` MCP、`PreInvocation` 按 `invocationNum === 0` 防刷屏恢复与 `SessionStart` 远端扫描）、`scripts/install-agy-plugin.mjs`（含绿色安全令牌 `assets/logo.svg` 与离线包单文件 `runtime/` 自包含复制，零破坏 ZCode/Codex 与 `~/.gemini/config/config.json`）及连接库可选 `description`。经多轮 Codex 双轴 `/code-review` 零阻断收口；功能提交通过 Node 回归 441 项中 420 项（20 项环境跳过，1 项并发负载抖动 `windows-state-locks.test.js` 单套件 3/3 通过，含 67 项 AGY 契约全过）、WSL Python 222 项复用有效记录（`remote/` 零变更）；Windows x64 离线 ZIP（`ssh-mcp-3.0.0-offline.zip`）可完整解压，包内 setup / workspace / 原版三入口 MCP 握手均返回 3.0.0，`agy plugin validate --strict` 零错误零警告零提示。真实 AGY 桌面端、ZCode/Codex 展示与 CentOS 7 远端工程仍待人工验收。设计见 `docs/design/agy-adapter.md`。
+- v4.0.0 发布准备（[PR #71](https://github.com/ONEGAYI/ssh-mcp-server/pull/71)，#62–#70）：ZCode 全局工作区 MCP、插件级钩子、扩展唤醒与每用户共享等待服务；新项目不写 ZCode 项目级 MCP 和 hook，旧项目可预览迁移。Windows x64 支持预构建离线市场、便携 Node 与连接库引导。AGY 工作区公开名限 17 位，保留 v3 目录和钩子命名空间。AGY 69 项专项通过，含两项 CLI 严格校验。真实 ZCode 桌面授权、冷唤醒和 CentOS 7 待人工验收。详见 `docs/design/plugin-wake-service-acceptance.md` 和 `docs/design/agy-adapter.md`。
 - 保留边界：用户已人工验收通过（2026-09-14，覆盖 v2.0.0 全部功能）；审查记档项在 issues #23–#26 跟踪；远端 Windows 适配在 #4 跟踪；无 root 与旧 glibc 约束不变。
 - 需求、术语和调查记录统一放在 `docs/design/`；已确认且难以逆转的架构决策放在 `docs/adr/`，按需创建。
 - 未确认的建议必须标明待定；客户端支持、远端环境未经实测不得写成既成事实。
-- **分发纪律**：对外分发一律使用 `scripts/package-offline.mjs` 生成的离线目录包（含 Node 运行时与全部依赖）；不提供轻量分发包（package-dist 已于 2026-09-14 移除）。每次版本发布（`gh release create`）必须附带对应版本的离线包资产：先 `npm run build`，再打包输出到 `ssh-mcp-<版本>-offline` 目录并压缩为同名 zip 上传 Release（先例：v2.0.1、v2.1.0）；只发 CHANGELOG 不附包不算发布完成。版本号须在 `package.json`、`package-lock.json`、`.zcode-plugin/plugin.json`、`marketplace.json` 四处同步递增；完整发布流程与插件渠道说明见 `.agents/skills/release/SKILL.md`（维护者向）。
+- **分发纪律**：对外分发一律使用 `scripts/package-offline.mjs` 生成的离线目录包（外层含 Node 与生产依赖，ZCode 插件内联 JS 依赖、不带 Node）。在线插件市场只使用该脚本从同一成品生成的原生 ZIP，离线验收和对应资产发布前不切换市场；不提供轻量分发包（package-dist 已于 2026-09-14 移除）。每次版本发布（`gh release create`）必须附带对应版本的离线包资产：先 `npm run build`，再打包输出到 `ssh-mcp-<版本>-offline` 目录并压缩为同名 zip 上传 Release（先例：v2.0.1、v2.1.0）；只发 CHANGELOG 不附包不算发布完成。版本号须在 `package.json`、`package-lock.json`、`.zcode-plugin/plugin.json`、`marketplace.json` 四处同步递增；完整发布流程与插件渠道说明见 `.agents/skills/release/SKILL.md`（维护者向）。
 - 功能实施遵守测试先行。用户已授权创建个人 fork 并推送，变更通过 fork 内的 PR 审阅；未授权直接合并或向上游提交 PR。
 - `AGENTS.md` 为通用规则入口；`CLAUDE.md` 仅导入并附加专属规则。
 
@@ -44,18 +45,24 @@
 - `docs/design/scoped-edit-spec.md`：已读范围全部替换、同会话不重叠并行编辑、10 分钟变更追踪与资源预算。
 - `docs/design/short-read-token-spec.md`：14 字符读取凭据、原子防碰撞、旧 32 位凭据兼容及验收边界。
 - `docs/design/setup-advanced-params.md`：setup 高级参数按需提供的独立设计方案，待评审，尚未实施。
-- `docs/adr/`：已确认的远端兼容约束、ZCode 后台 Shell 回传、文件写保护范围，以及非交互任务断线恢复要求。
+- `docs/design/plugin-wake-service.md` / `plugin-wake-service-tickets.md` / `plugin-wake-service-acceptance.md`：ZCode 插件化共享等待服务规格（#62–#70 已在集成分支实现，待审查/真实环境验收/合入发布）、票据与集成状态快照、真实 ZCode Desktop 4.2.1 / CentOS 7 验收清单与本地回归记录。
+- `GLOSSARY.md`：工作区、绑定、任务、完成事件、共享等待服务、唤醒账本与插件 hook 等领域术语。
+- `docs/adr/`：已确认的远端兼容约束、ZCode 后台 Shell 回传（已被 ADR-0014 取代）、文件写保护范围，以及非交互任务断线恢复要求；`0014` 记录 ZCode 插件优先与共享等待服务决策（已实现，待验收）。
 - `README.md`：本 fork 的中文入门、setup、日常使用与升级说明；每次离线打包放入包根目录。
 - `README_EN.md`：保留的上游英文旧模式说明。
 - `src/`：MCP 服务、工具、SSH 连接与配置实现。
 - `src/core/setup-server.ts`：通用 setup MCP，缺项询问与项目接入入口。
 - `src/services/workspace-setup.ts`：MCP 与手工 CLI 共用的项目配置合并逻辑。
 - `src/services/codex-integration.ts`：Codex 项目 MCP 与钩子合并、归属核对和移除规划。
-- `src/services/agy-integration.ts`：AGY 项目工作区插件（`.agents/plugins/<pluginName>/`）规划、冲突/symlink 防护、原子删除与移除统计。
+- `src/services/agy-integration.ts`：AGY 项目工作区插件（`.agents/plugins/<storageName>/`）规划、对外短名兼容、冲突/symlink 防护、原子删除与移除统计。
 - `src/services/session-context.ts`：可选的远端根规则与技能目录读取、宿主筛选和注入预算。
 - `docs/design/session-start-context.md`：ZCode/Codex/AGY 会话注入、每绑定开关与验收边界。
 - `docs/design/agy-adapter.md`：AGY 宿主适配、工作区插件隔离、`PreInvocation` 防刷屏与全局插件安装器设计。
-- `src/cli/transfer-worker.ts`：独立本机传输驱动入口，由持久编号与驱动执行权启动，不是人工 CLI 入口。
+- `src/cli/plugin-hook.ts` / `hooks/` / `extension/`：ZCode 插件级 Stop/UserPromptSubmit/SessionStart hook 实现与稳定包装器、扩展入口与唤醒引擎；`extension/index.js` 是跟踪包装入口，`build/extension/main.js` 由 setup 技能构建。
+- `src/core/plugin-workspace-server.ts`：插件全局工作区 MCP（按工作区发现 `.ssh-mcp-workspace*.json`，工具按请求 `_meta` 推断会话）；旧 `--workspace` 服务保留给 Codex/AGY 与未迁移旧项目。
+- `src/services/wait-service-*.ts`：共享等待服务协议/服务端/客户端/管理、任务观察、完成事件账本与投递状态机、传输托管；状态目录默认 `~/.ssh-mcp-agent/service/`。`src/cli/service-host.ts` 是服务宿主入口。
+- `src/services/plugin-bindings.ts` / `src/services/workspace-setup.ts`：插件绑定发现与会话归属解析、ZCode/Codex/AGY 项目接入及 `migrate_zcode` 迁移预览/应用。
+- `src/cli/transfer-worker.ts`：旧版独立本机传输驱动入口，仅兼容既有旧记录；当前任务与传输驱动由共享等待服务托管，不再由 MCP/CLI 派生，不是人工 CLI 入口。
 - `src/services/transfer-driver.ts`：驱动、状态与维护共用的 IPC 执行权端点与存活判断。
 - `src/services/windows-state-lock.ts`：按 Windows 目录身份划分的本机维护与账本进程锁。
 - `src/services/transfer-state.ts`：传输 JSON 状态原子写入、Windows 有限重试及可恢复错误；规格见 `docs/design/windows-transfer-state.md`。
@@ -63,9 +70,11 @@
 - `remote/`：Python 3.6 标准库执行器、持久任务、受保护文件操作与有界搜索。
 - `test/` / `scripts/`：上游测试和构建脚本。
 - `scripts/probes/`：ZCode 后台/恢复与 Linux 存活探针；可接正式工作区验证真实任务恢复，不是产品执行器。
-- `scripts/setup-workspace.mjs`：合并生成项目级 ZCode/Codex/AGY MCP 与恢复钩子接入配置。
+- `scripts/setup-workspace.mjs`：合并生成项目级接入配置（ZCode 只生成绑定/连接配置，Codex/AGY 保持原接入）及 `--zcode-migration` 旧 ZCode 条目预览/按 revision 清理。
 - `scripts/install-agy-plugin.mjs`：将自包含 AGY 全局插件（含生产依赖与 `build/`）安装到 `~/.gemini/config/plugins/ssh-mcp-server/`。
-- `scripts/package-offline.mjs`：生成含本机 Node、依赖和 SHA-256 清单的离线目录包。
+- `scripts/package-offline.mjs`：生成本地市场、便携 Node、独立入口、生产依赖及 SHA-256 清单；可另存同一插件的市场 ZIP 与候选清单。
+- `scripts/build-zcode-plugin.mjs`：构建时内联 ZCode 插件 JS 依赖，保留多入口与辅助文件；`src/services/ssh-libraries.cts` 保留 SSH 惰性加载。
+- `offline/`、`scripts/zcode-offline.mjs`：外层离线包安装说明、Windows 双击入口与 ZCode CLI 本地安装/启动逻辑。
 - `.agents/skills/release/`：维护者向的版本发布流程技能（版本同步、CHANGELOG、离线包与 Release 核对、插件渠道）。
-- `plugin-skills/`：ZCode 插件对外技能目录（当前仅 setup：npm 依赖安装与构建引导），由 `.zcode-plugin/plugin.json` 引用。
+- `plugin-skills/setup/`：ZCode 配置技能，`references/` 按需指导连接、工作区、策略、会话上下文、迁移及排障。`scripts/manage-connections.mjs` 管理本机连接库，`scripts/set-default-config.mjs` 只保存默认路径；`development.md` 只随源码提供。
 - `images/`：上游说明文档图片。

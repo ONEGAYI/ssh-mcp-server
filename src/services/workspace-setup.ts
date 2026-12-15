@@ -1,13 +1,13 @@
-import { link, lstat, mkdir, open, readFile, realpath, rename, rm, rmdir, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, rmdir, stat, unlink } from "node:fs/promises";
 import { randomUUID, createHash } from "node:crypto";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep, toNamespacedPath } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, toNamespacedPath, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { agyPluginNameForWorkspaceId, identityStateDirectory, loadWorkspaceConfig, profileSchema, serverNameForWorkspaceId, WorkspaceConfig } from "../config/workspace.js";
+import { agyPluginNameForWorkspaceId, bindingNamePattern, identityStateDirectory, loadWorkspaceConfig, profileSchema, serverNameForWorkspaceId, WorkspaceConfig } from "../config/workspace.js";
 import { TaskService } from "./task-service.js";
 import { TransferService } from "./transfer-service.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 import { WorkspaceClient } from "../config/workspace.js";
-import { ownsProfile, type IntegrationWrite } from "./client-hooks.js";
+import { ownsProfile, workspaceProfileArg, type IntegrationWrite } from "./client-hooks.js";
 import { planCodexIntegration, readCodexConfig } from "./codex-integration.js";
 import { inspectAgyPluginRegistrations, planAgyIntegration } from "./agy-integration.js";
 
@@ -199,11 +199,412 @@ async function readProjectConfig(configPath: string) {
 
 const registered = (servers: unknown) => Object.keys(servers ?? {}).some(name => name.startsWith("ssh-workspace-"));
 
+// ---------------------------------------------------------------------------
+// Issue #67: ZCode setup only prepares binding configuration now that the
+// plugin provides global MCP tools and hooks. Legacy project `.zcode/config.json`
+// entries are inspected read-only for hints and migrated only by an explicit,
+// revision-guarded action.
+
+const ZCODE_HOOK_EVENTS = ["UserPromptSubmit", "SessionStart"] as const;
+type ZcodeHookEvent = typeof ZCODE_HOOK_EVENTS[number];
+
+function isWorkspaceProfileFileName(name: string): boolean {
+  if (name === ".ssh-mcp-workspace.json") return true;
+  const match = /^\.ssh-mcp-workspace\.(.+)\.json$/.exec(name);
+  return match !== null && bindingNamePattern.test(match[1]);
+}
+
+function foldPath(value: string): string {
+  const resolved = resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function pathInside(root: string, candidate: string): boolean {
+  const rel = relative(foldPath(root), foldPath(candidate));
+  return rel !== "" && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
+}
+
+async function workspaceProfileFiles(localRoot: string): Promise<string[]> {
+  let entries;
+  try { entries = await readdir(resolve(localRoot), { withFileTypes: true }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+  return entries
+    .filter(entry => (entry.isFile() || entry.isSymbolicLink()) && isWorkspaceProfileFileName(entry.name))
+    .map(entry => join(resolve(localRoot), entry.name));
+}
+
+async function profileBelongsToZcode(file: string): Promise<boolean> {
+  try {
+    const raw = JSON.parse(await readFile(file, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return true;
+    const clients = (raw as Record<string, unknown>).clients;
+    if (clients === undefined) return true;
+    return Array.isArray(clients) && clients.includes("zcode");
+  } catch {
+    // An unreadable profile cannot rule out a remaining ZCode binding.
+    return true;
+  }
+}
+
+async function hasOtherWorkspaceProfile(localRoot: string, excludeProfilePath?: string): Promise<boolean> {
+  const files = await workspaceProfileFiles(localRoot);
+  const excluded = excludeProfilePath ? foldPath(excludeProfilePath) : undefined;
+  for (const file of files) {
+    if (excluded !== undefined && foldPath(file) === excluded) continue;
+    if (await profileBelongsToZcode(file)) return true;
+  }
+  return false;
+}
+
+async function findWorkspaceIdProfileConflict(localRoot: string, workspaceId: string, profilePath: string): Promise<string | undefined> {
+  const files = await workspaceProfileFiles(localRoot);
+  const own = foldPath(profilePath);
+  for (const file of files) {
+    if (foldPath(file) === own) continue;
+    try {
+      const raw = JSON.parse(await readFile(file, "utf8"));
+      if (raw && typeof raw === "object" && !Array.isArray(raw) && (raw as Record<string, unknown>).workspaceId === workspaceId) return file;
+    } catch { /* An unreadable sibling profile is handled by its own planner. */ }
+  }
+  return undefined;
+}
+
+interface ProfileTargetResult { ok: boolean; profilePath?: string; reason?: string; }
+
+/** Confirm that a legacy entry's profile operand names an existing binding
+ * profile file inside this project, resolving symlinks so traversal cannot
+ * escape localRoot. */
+async function projectProfileTarget(target: unknown, localRoot: string): Promise<ProfileTargetResult> {
+  if (typeof target !== "string" || !target || target.includes("\0")) return { ok: false, reason: "profile path is missing or invalid" };
+  if (!isAbsolute(target)) return { ok: false, reason: "profile path is not absolute" };
+  const lexicalRoot = resolve(localRoot);
+  const lexicalTarget = resolve(target);
+  if (!pathInside(lexicalRoot, lexicalTarget)) return { ok: false, reason: "profile path is outside the project" };
+  if (!isWorkspaceProfileFileName(basename(lexicalTarget))) {
+    return { ok: false, reason: "profile filename does not match .ssh-mcp-workspace*.json" };
+  }
+  let rootReal: string;
+  let targetReal: string;
+  try {
+    [rootReal, targetReal] = await Promise.all([realpath(lexicalRoot), realpath(lexicalTarget)]);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return { ok: false, reason: "target profile file does not exist" };
+    return { ok: false, reason: `target profile could not be resolved (${code ?? "unknown"})` };
+  }
+  if (!pathInside(rootReal, targetReal)) return { ok: false, reason: "profile path resolves outside the project (symlink escape)" };
+  if (!isWorkspaceProfileFileName(basename(targetReal))) {
+    return { ok: false, reason: "resolved profile filename does not match .ssh-mcp-workspace*.json" };
+  }
+  try {
+    if (!(await stat(targetReal)).isFile()) return { ok: false, reason: "target profile is not a regular file" };
+  } catch (error) {
+    return { ok: false, reason: `target profile could not be read (${(error as NodeJS.ErrnoException).code ?? "unknown"})` };
+  }
+  return { ok: true, profilePath: targetReal };
+}
+
+function baseNames(value: string): string[] {
+  return [...new Set([basename(value), win32.basename(value)].map(name => name.toLowerCase()))];
+}
+
+function isNodeExecutable(command: unknown): boolean {
+  if (typeof command !== "string" || !command) return false;
+  if (command === process.execPath) return true;
+  return baseNames(command).some(name => name === "node" || name === "node.exe");
+}
+
+interface LegacyEntryCheck { owned: boolean; candidate: boolean; profilePath?: string; reason?: string; }
+
+async function legacyMcpOwnership(entry: unknown, localRoot: string): Promise<LegacyEntryCheck> {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return { owned: false, candidate: true, reason: "MCP server entry is not a JSON object; left untouched" };
+  }
+  const record = entry as Record<string, unknown>;
+  if (!isNodeExecutable(record.command)) {
+    return { owned: false, candidate: true, reason: "MCP server command is not the generated Node executable; left untouched" };
+  }
+  const workspace = workspaceProfileArg(record.args, ["index.js"]);
+  if (workspace === undefined) {
+    return { owned: false, candidate: true, reason: "MCP server args do not resolve to a single index.js --workspace profile; left untouched" };
+  }
+  const target = await projectProfileTarget(workspace, localRoot);
+  if (!target.ok) return { owned: false, candidate: true, profilePath: workspace, reason: target.reason };
+  return { owned: true, candidate: true, profilePath: target.profilePath };
+}
+
+function looksLikeLegacySshHook(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  const args = (entry as Record<string, unknown>).args;
+  if (!Array.isArray(args)) return false;
+  return args.some(arg => typeof arg === "string" && baseNames(arg).some(name => name === "recovery.js" || name === "session-start.js"));
+}
+
+function legacyHookProfileArg(entry: Record<string, unknown>): { profile?: string; reason?: string } {
+  if (entry.type !== "process") return { reason: "hook is not a type:process entry; left untouched" };
+  if (!isNodeExecutable(entry.command)) return { reason: "hook command is not the generated Node executable; left untouched" };
+  const args = entry.args;
+  if (!Array.isArray(args) || args.length === 0 || args.some(arg => typeof arg !== "string")) {
+    return { reason: "hook args are not a valid string array; left untouched" };
+  }
+  const scriptNames = baseNames(args[0] as string);
+  if (!scriptNames.some(name => name === "recovery.js" || name === "session-start.js")) {
+    return { reason: "hook script is not an ssh-mcp workspace hook script; left untouched" };
+  }
+  let profile: string | undefined;
+  let client: string | undefined;
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === "--workspace") {
+      if (profile !== undefined || i + 1 >= args.length || (args[i + 1] as string).startsWith("-")) {
+        return { reason: "hook args do not contain a single --workspace profile; left untouched" };
+      }
+      profile = args[++i] as string;
+    } else if (arg === "--client") {
+      if (client !== undefined || i + 1 >= args.length) {
+        return { reason: "hook args contain an invalid --client value; left untouched" };
+      }
+      client = args[++i] as string;
+    } else {
+      return { reason: "hook args contain unrecognized flags; left untouched" };
+    }
+  }
+  if (profile === undefined) return { reason: "hook args do not contain --workspace profile; left untouched" };
+  if (client !== undefined && client !== "zcode") return { reason: `hook --client is '${client}', not zcode; left untouched` };
+  return { profile };
+}
+
+async function legacyHookOwnership(entry: unknown, localRoot: string): Promise<LegacyEntryCheck> {
+  const candidate = looksLikeLegacySshHook(entry);
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return { owned: false, candidate: false, reason: "malformed hook entry; left untouched" };
+  }
+  const parsed = legacyHookProfileArg(entry as Record<string, unknown>);
+  if (parsed.profile === undefined) return { owned: false, candidate, reason: parsed.reason };
+  const target = await projectProfileTarget(parsed.profile, localRoot);
+  if (!target.ok) return { owned: false, candidate: true, profilePath: parsed.profile, reason: target.reason };
+  return { owned: true, candidate: true, profilePath: target.profilePath };
+}
+
+export interface ZcodeMigrationRemoved {
+  hooks: { UserPromptSubmit: number; SessionStart: number };
+  mcpServers: Array<{ name: string; profilePath: string }>;
+}
+
+export interface ZcodeMigrationEntry {
+  kind: "hook" | "mcp";
+  event?: ZcodeHookEvent;
+  groupIndex?: number;
+  hookIndex?: number;
+  serverName?: string;
+  profilePath?: string;
+  reason: string;
+}
+
+export interface ZcodeMigrationPlan {
+  configPath: string;
+  original: string | undefined;
+  revision: string;
+  changed: boolean;
+  nextConfig: Record<string, any>;
+  removed: ZcodeMigrationRemoved;
+  conflicts: ZcodeMigrationEntry[];
+  kept: ZcodeMigrationEntry[];
+}
+
+export interface ZcodeMigrationPreview {
+  status: "migration_preview";
+  configPath: string;
+  revision: string;
+  exists: boolean;
+  wouldRemove: ZcodeMigrationRemoved;
+  conflicts: ZcodeMigrationEntry[];
+  kept: ZcodeMigrationEntry[];
+  instructions: string;
+}
+
+function emptyZcodeMigrationRemoved(): ZcodeMigrationRemoved {
+  return { hooks: { UserPromptSubmit: 0, SessionStart: 0 }, mcpServers: [] };
+}
+
+function zcodeMigrationRemovedTotal(removed: ZcodeMigrationRemoved): number {
+  return removed.hooks.UserPromptSubmit + removed.hooks.SessionStart + removed.mcpServers.length;
+}
+
+/** Plan the removal of legacy setup-generated project ZCode entries. Hooks are
+ * inspected and planned before MCP entries so the single atomic write applies
+ * the hooks-then-MCP order. Only confirmed project-local profiles count as owned. */
+async function buildZcodeMigrationPlan(localRoot: string, configPath: string, original: string | undefined, config: Record<string, any>): Promise<ZcodeMigrationPlan> {
+  const removed = emptyZcodeMigrationRemoved();
+  const conflicts: ZcodeMigrationEntry[] = [];
+  const kept: ZcodeMigrationEntry[] = [];
+  let changed = false;
+  const nextConfig: Record<string, any> = { ...config };
+
+  if (config.hooks && typeof config.hooks === "object" && !Array.isArray(config.hooks) &&
+      config.hooks.events && typeof config.hooks.events === "object" && !Array.isArray(config.hooks.events)) {
+    const events = config.hooks.events as Record<string, any>;
+    const nextEvents: Record<string, any> = { ...events };
+    let eventsChanged = false;
+    for (const event of ZCODE_HOOK_EVENTS) {
+      const groups = events[event];
+      if (!Array.isArray(groups)) continue;
+      const nextGroups: any[] = [];
+      let eventChanged = false;
+      for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
+        const group = groups[groupIndex] as Record<string, any>;
+        const hooks = group.hooks as any[];
+        const keptHooks: any[] = [];
+        let groupChanged = false;
+        for (let hookIndex = 0; hookIndex < hooks.length; hookIndex++) {
+          const check = await legacyHookOwnership(hooks[hookIndex], localRoot);
+          if (check.owned) {
+            removed.hooks[event]++;
+            groupChanged = true;
+          } else {
+            keptHooks.push(hooks[hookIndex]);
+            const summary: ZcodeMigrationEntry = { kind: "hook", event, groupIndex, hookIndex,
+              reason: check.reason ?? "not confirmed as legacy setup output; left untouched",
+              ...(check.profilePath ? { profilePath: check.profilePath } : {}) };
+            if (check.candidate) conflicts.push(summary); else kept.push(summary);
+          }
+        }
+        if (groupChanged) {
+          eventChanged = true;
+          // Existing planUnhook convention: a matcher group emptied by removing
+          // our hooks is dropped; groups keeping foreign hooks stay with their extra fields.
+          if (keptHooks.length) nextGroups.push(keptHooks.length === hooks.length ? group : { ...group, hooks: keptHooks });
+        } else nextGroups.push(group);
+      }
+      if (eventChanged) {
+        nextEvents[event] = nextGroups;
+        eventsChanged = true;
+      }
+    }
+    if (eventsChanged) {
+      nextConfig.hooks = { ...config.hooks, events: nextEvents };
+      changed = true;
+    }
+  }
+
+  if (config.mcp && typeof config.mcp === "object" && !Array.isArray(config.mcp) &&
+      config.mcp.servers && typeof config.mcp.servers === "object" && !Array.isArray(config.mcp.servers)) {
+    const servers = config.mcp.servers as Record<string, any>;
+    const nextServers: Record<string, any> = { ...servers };
+    let serversChanged = false;
+    for (const [name, entry] of Object.entries(servers)) {
+      if (!name.startsWith("ssh-workspace-")) {
+        kept.push({ kind: "mcp", serverName: name, reason: "not an ssh-workspace server; left untouched" });
+        continue;
+      }
+      const check = await legacyMcpOwnership(entry, localRoot);
+      if (check.owned) {
+        delete nextServers[name];
+        removed.mcpServers.push({ name, profilePath: check.profilePath! });
+        serversChanged = true;
+      } else {
+        conflicts.push({ kind: "mcp", serverName: name,
+          reason: check.reason ?? "not confirmed as legacy setup output; left untouched",
+          ...(check.profilePath ? { profilePath: check.profilePath } : {}) });
+      }
+    }
+    if (serversChanged) {
+      nextConfig.mcp = { ...config.mcp, servers: nextServers };
+      changed = true;
+    }
+  }
+
+  return { configPath, original, revision: revisionOf(original ?? ""), changed, nextConfig, removed, conflicts, kept };
+}
+
+function legacyMigrationInstructions(total: number): string {
+  return total === 0
+    ? "No legacy setup-generated ZCode hook or MCP entries were found; nothing would be removed. This preview wrote no files and made no SSH connection. Pass this revision back only if you want an explicit no-op check."
+    : "Review wouldRemove, conflicts and kept entries. Nothing was written and no SSH connection was made. Confirm by calling remote_setup again with action='migrate_zcode', the same localRoot and this revision (the manual script uses --revision <rev> with --apply optional). Only owned legacy entries are removed, hooks first then MCP entries via one atomic write, with empty containers kept; conflicts, foreign entries, profiles, task/transfer state, SSH configuration and Codex/AGY files are left untouched.";
+}
+
+function buildZcodeMigrationPreview(plan: ZcodeMigrationPlan): ZcodeMigrationPreview {
+  const total = zcodeMigrationRemovedTotal(plan.removed);
+  return {
+    status: "migration_preview",
+    configPath: plan.configPath,
+    revision: plan.revision,
+    exists: plan.original !== undefined,
+    wouldRemove: plan.removed,
+    conflicts: plan.conflicts,
+    kept: plan.kept,
+    instructions: legacyMigrationInstructions(total),
+  };
+}
+
+export interface ZcodeMigrationResult {
+  status: "migrated" | "nothing_to_migrate";
+  configPath: string;
+  revision: string;
+  removed: ZcodeMigrationRemoved;
+  conflicts: ZcodeMigrationEntry[];
+  kept: ZcodeMigrationEntry[];
+  order?: ["hooks", "mcp"];
+  instructions: string;
+}
+
+/** Preview or apply the explicit project-level migration of old setup-written
+ * ZCode hooks/MCP entries. No revision only reads; a matching revision applies
+ * hooks-then-MCP removals through one atomic write; stale revisions reject
+ * without touching the file. No SSH connection is ever made here. */
+export async function migrateZcodeProject(localRoot: string, revision?: string): Promise<ZcodeMigrationPreview | ZcodeMigrationResult> {
+  if (!isAbsolute(localRoot)) throw new RemoteAgentError("SETUP_INVALID_PATH", "localRoot must be an absolute existing directory");
+  let rootReal: string;
+  try {
+    if (!(await stat(localRoot)).isDirectory()) throw new RemoteAgentError("SETUP_INVALID_PATH", "localRoot must be an existing directory");
+    rootReal = await realpath(localRoot);
+  } catch (error) {
+    if (error instanceof RemoteAgentError) throw error;
+    throw new RemoteAgentError("SETUP_INVALID_PATH", "localRoot must be an absolute existing directory");
+  }
+  const configPath = join(rootReal, ".zcode", "config.json");
+  const { original, config } = await readProjectConfig(configPath);
+  const plan = await buildZcodeMigrationPlan(rootReal, configPath, original, config);
+  if (revision === undefined) return buildZcodeMigrationPreview(plan);
+  if (revision !== plan.revision) {
+    throw new RemoteAgentError("SETUP_CONFLICT", "The project ZCode config changed since it was inspected (stale revision); preview again for the current revision and retry");
+  }
+  if (!plan.changed) {
+    return {
+      status: "nothing_to_migrate",
+      configPath,
+      revision: plan.revision,
+      removed: emptyZcodeMigrationRemoved(),
+      conflicts: plan.conflicts,
+      kept: plan.kept,
+      instructions: "No owned legacy setup-generated ZCode hook or MCP entries were found; nothing was removed, no file was written and no SSH connection was made.",
+    };
+  }
+  // One atomic write applies the planned hook removals first and MCP removals
+  // second (see buildZcodeMigrationPlan order), so a failure cannot leave a
+  // half-migrated or non-JSON file behind.
+  const nextContent = JSON.stringify(plan.nextConfig, null, 2) + "\n";
+  await writeAtomic(configPath, nextContent, original, rootReal);
+  return {
+    status: "migrated",
+    configPath,
+    revision: revisionOf(nextContent),
+    removed: plan.removed,
+    conflicts: plan.conflicts,
+    kept: plan.kept,
+    order: ["hooks", "mcp"],
+    instructions: "Removed only owned legacy ZCode hook/MCP entries in hooks-then-MCP order with one atomic write; empty containers, conflicts, foreign entries, profiles, task/transfer state, SSH configuration and Codex/AGY files were left untouched. No SSH connection was made.",
+  };
+}
+
 /** Managed hosts supply their post-removal plans; inventory the other hosts read-only.
  * An unreadable inventory cannot authorize deletion of project-wide legacy docs. */
 async function lastProjectBinding(root: string, projected: Partial<Record<WorkspaceClient, boolean>> = {}) {
   const free = await Promise.all([
-    projected.zcode ?? readZcodeConfig(join(root, ".zcode", "config.json")).then(({ config }) => !registered(config.mcp?.servers)).catch(() => false),
+    projected.zcode ?? (async () => {
+      if (await hasOtherWorkspaceProfile(root)) return false;
+      return readZcodeConfig(join(root, ".zcode", "config.json")).then(({ config }) => !registered(config.mcp?.servers)).catch(() => false);
+    })(),
     projected.codex ?? readCodexConfig(join(root, ".codex", "config.toml")).then(({ parsed }) => !registered(parsed.mcp_servers)).catch(() => false),
     projected.agy ?? inspectAgyPluginRegistrations(root).then(found => !found),
   ]);
@@ -211,19 +612,24 @@ async function lastProjectBinding(root: string, projected: Partial<Record<Worksp
 }
 
 export async function setupWorkspaceIntegration(profile: IntegrationProfile, apply: boolean, profileWrite?: IntegrationWrite) {
-  const buildRoot = fileURLToPath(new URL("../", import.meta.url));
   const configPath = join(profile.localRoot, ".zcode", "config.json");
   const clients = profile.clients ?? ["zcode"];
-  const manageZcode = clients.includes("zcode") || profile.previousClients?.includes("zcode");
-  const { original, config } = manageZcode ? await readProjectConfig(configPath) : { original: undefined, config: {} };
+  const selectZcode = clients.includes("zcode");
+  const cleanupZcode = !selectZcode && Boolean(profile.previousClients?.includes("zcode"));
   const codex = clients.includes("codex") || profile.previousClients?.includes("codex")
     ? await planCodexIntegration(profile, clients.includes("codex")) : undefined;
   const installAgy = clients.includes("agy");
   const serverName = serverNameForWorkspaceId(profile.workspaceId);
+
+  const conflictingProfile = await findWorkspaceIdProfileConflict(profile.localRoot, profile.workspaceId, profile.profilePath);
+  if (conflictingProfile) {
+    throw new RemoteAgentError("SETUP_CONFLICT", `Another binding profile in this project (${conflictingProfile}) already uses workspaceId '${profile.workspaceId}'; choose another workspaceId or binding`);
+  }
+
   // Check AGY read-only before a host switch can try to edit damaged files.
   // When installing AGY, its planner checks the same inventory after validating the target.
   const [zcodeSlot, codexSlot, foreignAgy] = await Promise.all([
-    manageZcode ? undefined : readZcodeConfig(configPath).then(({ config }) => config.mcp?.servers?.[serverName]).catch(() => undefined),
+    selectZcode || cleanupZcode ? undefined : readZcodeConfig(configPath).then(({ config }) => config.mcp?.servers?.[serverName]).catch(() => undefined),
     codex ? undefined : readCodexConfig(join(profile.localRoot, ".codex", "config.toml"))
       .then(({ parsed }) => (parsed.mcp_servers as Record<string, unknown> | undefined)?.[serverName]).catch(() => undefined),
     installAgy ? false : inspectAgyPluginRegistrations(profile.localRoot, { sameId: profile }),
@@ -235,44 +641,41 @@ export async function setupWorkspaceIntegration(profile: IntegrationProfile, app
   }
   const agy = installAgy || profile.previousClients?.includes("agy")
     ? await planAgyIntegration(profile, installAgy) : undefined;
-  const events = config.hooks?.events ?? {};
-  for (const event of ["UserPromptSubmit", "SessionStart"]) {
-    const hook = { type: "process", command: process.execPath,
-      args: [join(buildRoot, "cli", event === "SessionStart" ? "session-start.js" : "recovery.js"), "--workspace", profile.profilePath, "--client", "zcode"],
-      ...(event === "SessionStart" ? { timeoutMs: 65000 } : {}) };
-    const groups = [];
-    let placed = false;
-    for (const group of events[event] ?? []) {
-      const kept = [];
-      for (const candidate of group.hooks) {
-        if (await ownsProfile(candidate, profile.profilePath, "hook")) {
-          if (clients.includes("zcode") && !placed) { kept.push(hook); placed = true; }
-        } else kept.push(candidate);
+
+  let zcodeConfig: Record<string, any> = {};
+  let zcodeConfigWrite: IntegrationWrite | undefined;
+  let zcodeLegacyDetected = false;
+  let zcodePreview: ZcodeMigrationPreview | undefined;
+  let zcodeCleanupRemoved: ZcodeMigrationRemoved | undefined;
+  let zcodeCleanupNote: string | undefined;
+  if (selectZcode || cleanupZcode) {
+    const { original, config } = await readProjectConfig(configPath);
+    zcodeConfig = config;
+    if (selectZcode) {
+      // Issue #67: new ZCode setup writes no project hook/MCP entries; it only
+      // prepares binding configuration and reports legacy entries read-only.
+      const plan = await buildZcodeMigrationPlan(profile.localRoot, configPath, original, config);
+      zcodeLegacyDetected = zcodeMigrationRemovedTotal(plan.removed) > 0 || plan.conflicts.length > 0;
+      if (zcodeLegacyDetected) zcodePreview = buildZcodeMigrationPreview(plan);
+    } else {
+      // Switching away from zcode still removes this binding's legacy entries
+      // written by older setup releases, following the same ownership rules.
+      const unhook = await planUnhook(config, profile, profile.profilePath);
+      zcodeCleanupRemoved = {
+        hooks: { UserPromptSubmit: unhook.recoveryHooks, SessionStart: unhook.sessionStartHooks },
+        mcpServers: unhook.mcpServerEntry ? [{ name: unhook.serverName, profilePath: profile.profilePath }] : [],
+      };
+      if ((unhook.mcpServerEntry || unhook.recoveryHooks || unhook.sessionStartHooks) && original !== undefined) {
+        zcodeConfigWrite = { path: configPath, original, content: JSON.stringify(config, null, 2) + "\n" };
       }
-      if (kept.length) groups.push({ ...group, hooks: kept });
+      zcodeCleanupNote = unhook.note;
     }
-    if (clients.includes("zcode") && !placed) groups.push({ hooks: [hook] });
-    if (manageZcode) events[event] = groups;
   }
-  const mcpServer = { command: process.execPath, args: [join(buildRoot, "index.js"), "--workspace", profile.profilePath] };
-  const previous = config.mcp?.servers?.[serverName];
-  if (previous !== undefined && !await ownsProfile(previous, profile.profilePath, "mcp")) {
-    throw new RemoteAgentError("SETUP_CONFLICT", "A different MCP server already uses the generated name; choose another workspaceId");
-  }
-  const servers = { ...config.mcp?.servers };
-  if (clients.includes("zcode")) servers[serverName] = { ...mcpServer, enable: true };
-  else delete servers[serverName];
-  const updated = { ...config,
-    mcp: { ...config.mcp, servers },
-    hooks: { ...config.hooks, ...(clients.includes("zcode") ? { enabled: true } : {}), events },
-  };
-  // Issue #31: configure no longer writes project markdown — remote_help is
-  // the single guidance source. The one-time migration below reclaims files
-  // whose content still matches a known generated generation.
+
   let legacyDocs: LegacyDocCleanup | undefined;
   if (apply) {
     const writes: IntegrationWrite[] = [
-      ...(manageZcode ? [{ path: configPath, content: JSON.stringify(updated, null, 2) + "\n", original }] : []),
+      ...(zcodeConfigWrite ? [zcodeConfigWrite] : []),
       ...(codex?.writes ?? []),
       ...(agy?.writes ?? []),
       ...(profileWrite ? [profileWrite] : []),
@@ -281,14 +684,39 @@ export async function setupWorkspaceIntegration(profile: IntegrationProfile, app
     await cleanupEmptyDirectories(profile.localRoot, agy?.cleanupDirs ?? []);
     if (!profileWrite) legacyDocs = await cleanupLegacyGeneratedDocs(profile.localRoot);
   }
-  return { applied: apply, configPath, config: updated, serverName, mcpServer,
-    clients, ...(codex ? { codex: { configPath: codex.configPath, hooksPath: codex.hooksPath } } : {}),
+
+  const legacyHint = zcodeLegacyDetected
+    ? " Legacy project ZCode hook/MCP entries were detected in .zcode/config.json; call remote_setup with action='migrate_zcode' and localRoot to preview their safe removal, then retry with the preview revision."
+    : "";
+  const otherHosts = Boolean(codex || agy);
+  const note = "Project binding integration is prepared. ZCode tooling and session recovery are provided by the ssh-mcp-server plugin's global MCP and hooks; setup wrote no project .zcode/config.json hook or MCP entries and ZCode needs no project hook trust." +
+    (otherHosts ? " Reopen or reload the project for selected Codex/AGY integrations and review/trust their project hooks (Codex: /hooks and project trust)." : "") +
+    legacyHint +
+    (clients.includes("agy") ? ` AGY workspace MCP: ${agyPluginNameForWorkspaceId(profile.workspaceId)}_workspace.` : "") +
+    " No global config was changed. Suggest adding .ssh-mcp-*.json and .agents/plugins/ssh-workspace-*/ to .gitignore; setup does not edit .gitignore.";
+
+  return {
+    applied: apply,
+    configPath,
+    config: zcodeConfig,
+    serverName,
+    clients,
+    hooksInstalled: false,
+    pluginManaged: selectZcode,
+    zcode: {
+      pluginManaged: selectZcode,
+      configPath,
+      configWritten: Boolean(zcodeConfigWrite) && apply,
+      legacyEntriesDetected: zcodeLegacyDetected,
+      ...(zcodePreview ? { legacyPreview: zcodePreview } : {}),
+      ...(cleanupZcode ? { cleanup: { removed: zcodeCleanupRemoved ?? emptyZcodeMigrationRemoved(), ...(zcodeCleanupNote ? { note: zcodeCleanupNote } : {}) } } : {}),
+    },
+    ...(codex ? { codex: { configPath: codex.configPath, hooksPath: codex.hooksPath } } : {}),
     ...(agy ? { agy: { pluginDir: agy.pluginDir, pluginManifestPath: agy.pluginManifestPath, mcpConfigPath: agy.mcpConfigPath, hooksPath: agy.hooksPath,
       ...(agy.note ? { note: agy.note } : {}) } } : {}),
     ...(legacyDocs ? { legacyDocs } : {}),
-    note: "Project integration is prepared. Reopen or reload the project to load new MCP and hooks. Review and trust hooks in each selected client (Codex: /hooks and project trust). ZCode integration targets the user's verified 3.14.x project-hook support; versions ignoring project hooks need another supported registration source." +
-      (clients.includes("agy") ? ` AGY workspace MCP: ${agyPluginNameForWorkspaceId(profile.workspaceId)}_workspace.` : "") +
-      " No global config was changed. Suggest adding .ssh-mcp-*.json and .agents/plugins/ssh-workspace-*/ to .gitignore; setup does not edit .gitignore." };
+    note,
+  };
 }
 
 /** Frozen history of every markdown generation configure ever wrote. Never extend
@@ -414,7 +842,7 @@ async function removalPending(config: WorkspaceConfig): Promise<RemovalPending> 
 /** Locates this binding's entries in the project config and returns the config
  * with them removed. Foreign entries and emptied nodes are left in place; the
  * caller decides whether to persist the result. */
-async function planUnhook(projectConfig: Record<string, any>, config: WorkspaceConfig, profilePath: string) {
+async function planUnhook(projectConfig: Record<string, any>, config: { workspaceId: string }, profilePath: string) {
   const serverName = serverNameForWorkspaceId(config.workspaceId);
   let mcpServerEntry = false;
   let note: string | undefined;
@@ -535,7 +963,12 @@ export async function removeWorkspaceBinding(profilePath: string, revision?: str
   const manageZcode = config.clients.includes("zcode");
   const { original, config: projectConfig } = manageZcode ? await readProjectConfig(configPath) : { original: undefined, config: {} };
   const plan = await planUnhook(projectConfig, config, absolute);
-  const projected = { zcode: manageZcode ? plan.lastBinding : undefined, codex: codex?.lastBinding, agy: agy?.lastBinding };
+  const noOtherProfiles = !(await hasOtherWorkspaceProfile(config.localRoot, absolute));
+  const zcodeLast = manageZcode
+    ? plan.lastBinding && noOtherProfiles
+    : !noOtherProfiles ? false
+      : await readZcodeConfig(configPath).then(({ config: project }) => !registered(project.mcp?.servers)).catch(() => false);
+  const projected = { zcode: zcodeLast, codex: codex?.lastBinding, agy: agy?.lastBinding };
   const notes = [plan.note, agy?.note].filter(Boolean);
   const combinedNote = notes.length ? notes.join("; ") : undefined;
   if (revision === undefined) {

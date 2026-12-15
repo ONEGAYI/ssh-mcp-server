@@ -1,11 +1,25 @@
-import { loadWorkspaceConfig } from "../config/workspace.js";
+import { loadWorkspaceConfig, WorkspaceConfig } from "../config/workspace.js";
 import { SSHConnectionManager } from "./ssh-connection-manager.js";
 import { RemoteAgentClient } from "./remote-agent-client.js";
-import { TaskRequest, TaskService } from "./task-service.js";
+import { TaskRecord, TaskRequest, TaskService } from "./task-service.js";
 
-export async function createWorkspaceRuntime(profilePath: string) {
-  const config = await loadWorkspaceConfig(profilePath);
-  const ssh = SSHConnectionManager.getInstance();
+export interface WorkspaceRuntimeOptions {
+  /** Use a non-singleton SSH manager (plugin-global MCP with multiple bindings). */
+  isolated?: boolean;
+}
+
+export interface WorkspaceRuntime {
+  config: WorkspaceConfig;
+  ssh: SSHConnectionManager;
+  remote: RemoteAgentClient;
+  tasks: TaskService;
+  start(request: TaskRequest): Promise<TaskRecord>;
+  close(): void;
+}
+
+export async function createWorkspaceRuntime(profile: string | WorkspaceConfig, options: WorkspaceRuntimeOptions = {}): Promise<WorkspaceRuntime> {
+  const config = typeof profile === "string" ? await loadWorkspaceConfig(profile) : profile;
+  const ssh = options.isolated ? SSHConnectionManager.createIsolated() : SSHConnectionManager.getInstance();
   ssh.setConfig(config.sshConfigs, config.connectionName);
   const remote = new RemoteAgentClient(ssh, config);
   const tasks = new TaskService({ call<T>(action: string, request: Record<string, unknown>) {

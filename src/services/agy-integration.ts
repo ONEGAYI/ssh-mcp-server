@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { SERVER_CONFIG } from "../config/server.js";
-import { agyPluginNameForWorkspaceId } from "../config/workspace.js";
+import { agyPluginNameForWorkspaceId, agyStorageNameForWorkspaceId } from "../config/workspace.js";
 import { agyCommandHook, agyHookArgv, ownsProfile, ownsProfileArgv, sameWorkspaceProfile, workspaceProfileArg, type IntegrationWrite } from "./client-hooks.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 
@@ -67,6 +67,20 @@ async function checkedPluginsDirectory(localRoot: string) {
   await assertNotLinkedDirectory(agentsDir, "The project's .agents directory must not be a symlink or junction");
   return await assertNotLinkedDirectory(pluginsDir, "The project's .agents/plugins directory must not be a symlink or junction")
     ? pluginsDir : undefined;
+}
+
+/** Before a v3 project has refreshed its registration, its manifest still
+ * advertises the long name. Never interpolate arbitrary manifest data into a prompt. */
+export async function installedAgyPluginName(localRoot: string, workspaceId: string): Promise<string> {
+  const storage = agyStorageNameForWorkspaceId(workspaceId);
+  const current = agyPluginNameForWorkspaceId(workspaceId);
+  if (current === storage) return current;
+  const plugins = await checkedPluginsDirectory(localRoot);
+  if (!plugins) return current;
+  const dir = join(plugins, storage);
+  if (!await assertNotLinkedDirectory(dir, "AGY plugin directories must not be links")) return current;
+  const manifest = parseOptionalJsonObject(await readPluginFile(join(dir, "plugin.json")), "plugin.json");
+  return manifest.name === storage ? storage : current;
 }
 
 function mcpServers(config: Record<string, any>): Record<string, any> {
@@ -179,19 +193,33 @@ function workspaceHookTarget(entry: unknown): string | null | undefined {
  * plugin only. With afterWrites, inspect the exact post-removal file contents. */
 export async function inspectAgyPluginRegistrations(localRoot: string, options: {
   sameId?: { workspaceId: string; profilePath: string };
+  installingName?: string;
   afterWrites?: readonly IntegrationWrite[];
 } = {}): Promise<boolean> {
   const { sameId, afterWrites } = options;
   const pathKey = (path: string) => process.platform === "win32" ? path.toLowerCase() : path;
   const projected = new Map(afterWrites?.map(write => [pathKey(write.path), write.content]));
-  const targetName = sameId && agyPluginNameForWorkspaceId(sameId.workspaceId);
+  const targetName = sameId && agyStorageNameForWorkspaceId(sameId.workspaceId);
   try {
     const pluginsDir = await checkedPluginsDirectory(localRoot);
     if (!pluginsDir) return false;
     for (const entry of await readdir(pluginsDir, { withFileTypes: true })) {
       const name = pathKey(entry.name);
-      if (entry.isFile() || (targetName ? name !== targetName : !name.startsWith("ssh-workspace-"))) continue;
+      if (entry.isFile()) continue;
       const dir = join(pluginsDir, entry.name);
+      if (targetName && name !== targetName) {
+        // The directory need not match the public name. Reject aliases already
+        // declared by another project plugin, without following directory links.
+        if (options.installingName && entry.isDirectory() && !entry.isSymbolicLink()) {
+          const raw = await readPluginFile(join(dir, "plugin.json")).catch(() => undefined);
+          if (raw) {
+            try { if (JSON.parse(raw)?.name === options.installingName) return true; }
+            catch { /* An invalid unrelated manifest cannot declare a plugin. */ }
+          }
+        }
+        continue;
+      }
+      if (!targetName && !name.startsWith("ssh-workspace-")) continue;
       if (!await assertNotLinkedDirectory(dir, "AGY plugin directories must not be links")) continue;
       const read = async (file: string) => {
         const path = join(dir, file), key = pathKey(path);
@@ -252,7 +280,8 @@ export async function planAgyIntegration(
   profile: { localRoot: string; workspaceId: string; bindingName?: string; profilePath: string },
   install: boolean,
 ): Promise<AgyIntegrationPlan> {
-  const pluginName = agyPluginNameForWorkspaceId(profile.workspaceId);
+  const pluginName = agyStorageNameForWorkspaceId(profile.workspaceId);
+  const publicName = agyPluginNameForWorkspaceId(profile.workspaceId);
   const pluginDir = join(profile.localRoot, ".agents", "plugins", pluginName);
   // A denied unlink may strand a temporary file, but not inside the plugin that
   // must be empty to retry installation without a manifest.
@@ -324,7 +353,7 @@ export async function planAgyIntegration(
   }
 
   const label = profile.bindingName ?? profile.workspaceId;
-  const manifestFields = { name: pluginName, displayName: `SSH Workspace (${label})`, version: SERVER_CONFIG.version,
+  const manifestFields = { name: publicName, displayName: `SSH Workspace (${label})`, version: SERVER_CONFIG.version,
     description: `Guarded SSH workspace binding (${label})` };
   // A generated manifest is still ours if both registration maps were emptied by hand.
   // A bare third-party manifest with nothing but a matching name isn't evidence of ownership.
@@ -332,8 +361,9 @@ export async function planAgyIntegration(
   const hasAnyOwn = ownMcp || recoveryHooks > 0 || sessionStartHooks > 0;
   const hasCustomConfig = Object.keys(existingMcpServers).length > 0 || Object.keys(mcpConfig).some(k => k !== "mcpServers")
     || Object.keys(hooksConfig).length > 0;
+  const legacyName = pluginConfig.name === pluginName && publicName !== pluginName;
   const foreignPluginManifest = originalPlugin !== undefined &&
-    (pluginConfig.name !== pluginName || (!hasAnyOwn && !hasCustomConfig && !knownManifest));
+    ((pluginConfig.name !== publicName && !legacyName) || (!hasAnyOwn && !knownManifest && (!hasCustomConfig || legacyName)));
   if (install) {
     if (foreignPluginManifest) {
       throw new RemoteAgentError("SETUP_CONFLICT", `A different AGY plugin already occupies ${pluginDir}`);
@@ -341,7 +371,7 @@ export async function planAgyIntegration(
     if (foreignMcpSlot) {
       throw new RemoteAgentError("SETUP_CONFLICT", `A different AGY MCP server already uses 'workspace' inside ${pluginName}`);
     }
-    if (await inspectAgyPluginRegistrations(profile.localRoot, { sameId: profile })) {
+    if (await inspectAgyPluginRegistrations(profile.localRoot, { sameId: profile, installingName: publicName })) {
       throw new RemoteAgentError("SETUP_CONFLICT", "A different AGY registration already uses " + pluginName);
     }
     if (Object.values(hookNamespace).some(list => !Array.isArray(list) || list.length > 0) && !recoveryHooks && !sessionStartHooks) {
@@ -371,6 +401,7 @@ export async function planAgyIntegration(
     return {
       writes, cleanupDirs: [], pluginDir, pluginManifestPath, mcpConfigPath, hooksPath,
       mcpServerEntry: ownMcp, recoveryHooks, sessionStartHooks, lastBinding: false,
+      ...(legacyName ? { note: "AGY workspace MCP renamed to " + publicName + "_workspace; reload the project and update any custom tool references." } : {}),
     };
   }
 
