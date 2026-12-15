@@ -13,7 +13,9 @@
 
 ### ZCode 插件（推荐主流程）
 
-Windows x64 优先完整解压离线包到固定目录，退出 ZCode（含托盘）后双击 `ZCode-Offline.cmd`，确认安装并在新会话中调用 `remote_setup`。本地市场指向 `plugins/ssh-mcp-server/`，插件内联 JS 依赖，外层提供便携 Node。启动器只修改新进程的 PATH；若系统没有 Node，每次均从启动器打开桌面。只有开发者源码安装需要按 `plugin-skills/setup/development.md` 构建，不适合离线主机。
+联网时，在 ZCode 添加 Git 市场 `https://github.com/ONEGAYI/ssh-mcp-server.git`，从中安装或更新 `ssh-mcp-server`。市场引用已发布的同版 ZIP，安装后无需构建，宿主需要可用的 `node`。已使用该市场则刷新即可，不要同时添加同名本地市场。
+
+Windows x64 内网电脑请完整解压离线包到固定目录，退出 ZCode（含托盘）后双击 `ZCode-Offline.cmd`，确认安装并在新会话中调用 `remote_setup`。本地市场指向 `plugins/ssh-mcp-server/`，插件内联 JS 依赖，外层提供便携 Node。启动器只修改新进程的 PATH；若系统没有 Node，每次均从启动器打开桌面。只有开发者源码安装需要按 `plugin-skills/setup/development.md` 构建，不适合离线主机。
 
 首次使用可说：“用 setup 帮我接入 Linux，没有连接库就引导我创建。”技能在 `plugin-skills/setup/`，按需读取 `references/` 下的连接、绑定、策略、会话上下文、迁移与排障指引。连接库与项目绑定是两件事：`scripts/manage-connections.mjs` 在本机创建、追加、列出、改用途或移除库条目；`remote_setup` 负责项目引用和工作区设置。更改库条目需先预览，再带本次 revision 确认。多硬链接文件仅可列出，不自动改写。使用密码时由用户在独立终端输入，口令明文保存在本机 JSON，建议优先使用 agent。
 

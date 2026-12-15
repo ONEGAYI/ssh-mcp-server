@@ -414,6 +414,12 @@
 
 本机 `agy plugin validate --strict` 实测：保留 `workspace` 服务名时对外插件名 17 字符通过，18 字符告警。修复后 AGY 专项 69 项通过（`recheck-v4-agy-green.log`），含 Lab_1 严格校验、工具列表长度、v3 原地升级、同名冲突和旧版移除。此结果取代前面历史回归中该问题的失败状态。
 
+### 7.7 v4.0.0 发布验证
+
+- [PR #71](https://github.com/ONEGAYI/ssh-mcp-server/pull/71)：`d66a6d2` 的 Node 全量共 682 项，661 通过、21 环境跳过、0 失败；WSL Python 8 套共 222 项通过（`recheck-rel4-node.log`、`recheck-rel4-python.log`）。`f7277a7` 仅排除 ssh2 的测试目录并新增资产清单断言，离线打包与 AGY 安装相关 3 项通过（`recheck-rel4-fixtures-green.log`）。合并提交 `4a6eb39` 与该候选的受控文件一致。
+- 最终 Windows x64 离线 ZIP 完整解压，在隔离用户目录用便携 Node 和 ZCode 4.2.1 CLI 安装与复查。两个 MCP、三个可运行钩子和一个 setup 技能注册成功，缓存双 MCP 及外层三种入口均报告 4.0.0。模拟上下文验证扩展激活与停用。
+- [发布资产](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.0) 的大小与摘要核对通过。公开下载的原生 ZIP 与市场 SHA-256 一致。用候选清单在独立用户目录完成安装，原生 ZIP、离线源和缓存 61 个文件内容一致。两个渠道均完成建库、双绑定、策略修改、三个钩子与服务启停。
+
 ## 8. 验收结论（待填写）
 
 | 项目 | 结论 |
@@ -421,5 +427,5 @@
 | 真实 ZCode Desktop 4.2.1（Windows） | 未验收 / 待填写 |
 | CentOS 7 远端 | 未验收 / 待填写 |
 | 代码审查 | 交接后的 4 轮双轴审查修复与回归结果见第 7.3 节；AGY 严格校验修复见第 7.6 节 |
-| 合入与发布 | 见 仓库 CHANGELOG 与 GitHub Release，实机验收单独记录 |
+| 合入与发布 | v4.0.0 已发布，自动化证据见第 7.7 节，实机验收单独记录 |
 | 阻塞项与备注 | 待填写 |

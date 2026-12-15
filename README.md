@@ -6,9 +6,12 @@
 
 ## ZCode 插件（推荐主流程）
 
-Windows x64 内网电脑请用**预构建离线包**。只需已装 ZCode 和可用的模型服务；插件安装与启动不需要 npm、Git 或访问公网。从 Git 市场安装时请核对来源：预构建 ZIP 可直接使用，源码目录仅供开发者构建。
+两种安装方式使用同一份预构建插件，选一种即可。都需要已安装 ZCode 并配置可用的模型服务，无需安装 npm 依赖或编译。
 
-1. **安装并启动**：将离线包完整解压到固定目录（例如 `D:/Tools/ssh-mcp`），保存工作并完全退出 ZCode（含托盘），双击 `ZCode-Offline.cmd`。核对目录和版本后输入 `y`，它会安装到当前用户并打开 ZCode。没有系统 Node 时，以后也从这里启动。
+- **联网安装**：在 ZCode 添加 Git 市场 `https://github.com/ONEGAYI/ssh-mcp-server.git`，安装 `ssh-mcp-server`。已添加过该市场的用户直接刷新并更新。插件从 GitHub Release 下载，不含 Node，宿主需能执行 `node`。
+- **Windows x64 离线安装**：下载 [v4.0.0 完整离线包](https://github.com/ONEGAYI/ssh-mcp-server/releases/download/v4.0.0/ssh-mcp-4.0.0-offline.zip)，内含便携 Node，无需系统 Node、Git 或访问公网。
+
+1. **启动**：在线安装后重开 ZCode。离线用户将离线包完整解压到固定目录（例如 `D:/Tools/ssh-mcp`），保存工作并完全退出 ZCode（含托盘），双击 `ZCode-Offline.cmd`。核对目录和版本后输入 `y`，它会安装到当前用户并打开 ZCode。没有系统 Node 时，以后也从这里启动。
 2. **接入项目**：插件全局提供 `ssh-mcp-setup` 与 `ssh-mcp-workspace`。在项目对话中调用 `remote_setup`（或先让 setup 技能引导）；它只在项目根生成 `.ssh-mcp-workspace.json` / `.ssh-mcp-workspace.<名称>.json` 与连接配置，**不向项目 `.zcode/config.json` 写 hook/MCP 条目**，不需要 ZCode 工作区 hook 信任；全新项目不会创建 `.zcode` 目录。
 3. **日常命令**：用 `remote_bash`（第一参数 `intent`，第二参数 `command`）发起远端命令，它登记并启动持久任务后立即返回 `jobId`，不占用主回合，也不需要原生后台 Bash 挂等待器。共享等待服务持续观察任务，完成后插件扩展按 2 秒合并窗经 `sessions.sendToSession` 唤醒原会话；读取 `remote_output`/`remote_status` 并处理结果后用 `remote_ack` 确认（多项用 `jobIds` 批量）。`remote_wait` 只做最多 10 秒的短观察。
 4. **授权与服务**：插件清单声明 `sessions.write` 扩展授权；首次使用按 ZCode 提示授权，拒绝时完成事件仍保留在账本，由恢复提示与 `remote_pending` 接管。共享等待服务按需由插件 `Stop`/`UserPromptSubmit` hook 或 CLI 脱离启动，状态目录为 `~/.ssh-mcp-agent/service/`，空闲 5 分钟自动退出；用 `ssh-mcp-job service status|list|stop|reap` 排查或管理，MCP 的 `remote_service` 只读。
@@ -313,7 +316,7 @@ node <安装目录>/build/cli/job.js transfer wait --transfer-id <传输编号> 
 **ZCode 插件模式**：
 
 1. 先停掉共用本机状态目录与绑定状态的旧 MCP 进程、CLI 命令和传输任务；共享等待服务空闲时会自动切换版本，忙碌时会排空并返回 `SERVICE_VERSION_BUSY`，排空后由新客户端拉起。关闭 ZCode 不保证结束脱离服务，升级前用 `ssh-mcp-job service status`/`service stop` 核实。
-2. 退出 ZCode（含托盘）。将旧解压目录改名备份，把新版完整解压到原路径，双击 `ZCode-Offline.cmd` 确认升级。遇到同名市场来自其他位置、已禁用、高版本或同版本缓存内容不符时，安装器停止；请在插件管理页核对来源，确认后再决定是否移除旧版和原市场。
+2. 在线用户刷新原 Git 市场并更新插件；若曾在同版本装过源码副本，核对来源后从原市场重装预构建版。离线用户退出 ZCode（含托盘），将旧解压目录改名备份，把新版完整解压到原路径，双击 `ZCode-Offline.cmd` 确认升级。遇到同名市场来自其他位置、已禁用、高版本或同版本缓存内容不符时，安装器停止；请在插件管理页核对来源，确认后再决定是否移除旧版和原市场。
 3. 保留本机绑定配置、SSH 配置及本机/远端任务状态目录；旧 profile 与任务编号继续可用。若项目仍有旧版 `.zcode/config.json` 工作区 hook/MCP，按提示用 `migrate_zcode` 预览后清理。
 4. 重启 ZCode/新会话加载新插件构建与 hook 目录；原对话中按恢复提示继续原任务/传输。
 
