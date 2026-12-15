@@ -12,6 +12,22 @@ import { WaitService } from '../build/services/wait-service-server.js';
 import { connectWaitService } from '../build/services/wait-service-client.js';
 import { ensureWaitService, stopWaitService } from '../build/services/wait-service-admin.js';
 
+import { Socket } from 'node:net';
+import { attachWaitServiceLineReader, WAIT_SERVICE_MAX_LINE_BYTES } from '../build/services/wait-service-protocol.js';
+
+it('limits each IPC line independently when multiple response pages arrive together', () => {
+  const socket = new Socket();
+  const messages = [], errors = [];
+  attachWaitServiceLineReader(socket, { onMessage: v => messages.push(v), onProtocolError: e => errors.push(e) });
+  const data = JSON.stringify('x'.repeat(WAIT_SERVICE_MAX_LINE_BYTES / 2)) + '\n';
+  socket.emit('data', data + data);
+  assert.equal(messages.length, 2);
+  assert.deepEqual(errors, []);
+  socket.emit('data', 'x'.repeat(WAIT_SERVICE_MAX_LINE_BYTES + 1));
+  assert.equal(errors.length, 1);
+  socket.destroy();
+});
+
 const windows = process.platform === 'win32';
 
 async function withService(options, run) {

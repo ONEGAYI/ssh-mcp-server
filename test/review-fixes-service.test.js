@@ -538,6 +538,14 @@ it('C: observer surfaces ownership-mismatched registrations as issues and emits 
       });
       const status = await client.status();
       assert.ok(status.issueCount >= 2);
+      for (const clientType of ['mcp', 'hook']) {
+        const limited = await connectWaitService({ stateDir, clientType });
+        clients.push(limited);
+        const summary = await limited.status();
+        assert.ok(summary.issueCount >= 2);
+        assert.equal(summary.issues, undefined);
+        assert.doesNotMatch(JSON.stringify(summary), /sess-other|ws-obs/);
+      }
       const listed = await client.list({ workspaceId: 'ws-obs', binding: 'alpha', sessionId: 'sess-1' });
       assert.deepEqual(listed.events, [], 'mismatched registrations never produce completion events');
       const allListed = await client.list();
@@ -1451,6 +1459,41 @@ it('I: read-only status/list/hook/remote_service probes keep an idle old service
 // after observed workload completes.
 // ---------------------------------------------------------------------------
 
+it('an explicit force stop reaches a busy older build on the same protocol', async () => {
+  await withRoot('old-force', async ({ root }) => {
+    const stateDir = join(root, 'service');
+    const service = new WaitService({ stateDir, buildVersion: 'old-build', processStartTime: 'test:old-force',
+      workload: { observedTasks: () => 1, activeTasks: () => 1, pendingEvents: () => 0 } });
+    try {
+      await service.start();
+      await assert.rejects(ensureWaitService({ stateDir }), { code: 'SERVICE_VERSION_BUSY' });
+      const result = await stopWaitService({ stateDir, force: true, processStartTimeQuery: async () => undefined });
+      assert.equal(result.stopped, true);
+      assert.equal(result.serviceId, service.serviceId);
+    } finally { await service.stop({ force: true }); }
+  });
+});
+
+it('a CLI force stop interrupts a drain without waiting for stuck work', async () => {
+  await withRoot('force-drain', async ({ root }) => {
+    let active = 1;
+    const stateDir = join(root, 'service');
+    const service = new WaitService({ stateDir, processStartTime: 'test:drain-force',
+      workload: { observedTasks: () => active, activeTasks: () => active, pendingEvents: () => 0 } });
+    await service.start();
+    const draining = service.stop({ drain: true });
+    try {
+      await waitUntil(async () => (await getWaitServiceStatus({ stateDir })).service?.draining === true);
+      const result = await stopWaitService({ stateDir, force: true, waitTimeoutMs: 2000, processStartTimeQuery: async () => undefined });
+      assert.equal(result.stopped, true);
+      assert.equal(result.forced, true);
+    } finally {
+      active = 0;
+      await draining;
+    }
+  });
+});
+
 it('J: drain holds endpoint and registry, rejects new tasks, attaches ensure as draining without a second instance, then releases', async () => {
   await withRoot('j-drain', async ({ root }) => {
     const stateDir = join(root, 'service');
@@ -1540,6 +1583,31 @@ it('J: drain holds endpoint and registry, rejects new tasks, attaches ensure as 
 // K. Service-hosted task/transfer operations restore hourly maintenance.
 // ---------------------------------------------------------------------------
 
+it('a slow maintenance round cannot hide a started task or delay its inbox registration', async () => {
+  await withRoot('slow-maintenance', async ({ root }) => {
+    const profilePath = await writeWorkspace(root);
+    const stateDir = join(root, 'service');
+    const remote = fakeRemote();
+    const { createRuntime } = runtimeFactory(remote);
+    let release;
+    const blocked = new Promise(resolve => { release = resolve; });
+    const service = new WaitService({ stateDir, processStartTime: 'test:slow-maintenance',
+      taskRuntimeFactory: async path => ({ ...await createRuntime(path), maintain: () => blocked }) });
+    await service.start();
+    const cli = await connectWaitService({ stateDir, clientType: 'cli' });
+    try {
+      const result = await cli.startTask({ profilePath, sessionId: 'maintenance', command: 'echo hi' }, 1200);
+      assert.equal(result.jobId, 'job-1');
+      const inbox = await readTaskObservations({ stateDir });
+      assert.equal(inbox.registrations[0].jobId, result.jobId);
+    } finally {
+      release();
+      cli.close();
+      await service.stop({ force: true });
+    }
+  });
+});
+
 it('K: service task/transfer operations trigger throttled maintenance without blocking or firing on rejected paths', async () => {
   await withRoot('k-maintenance', async ({ root }) => {
     const profilePath = await writeWorkspace(root, {
@@ -1623,6 +1691,7 @@ it('K: service task/transfer operations trigger throttled maintenance without bl
         profilePath, sessionId: 'sess-k', command: 'sleep 60', intent: 'maintenance task',
       });
       assert.equal(taskMaintenanceCalls, 1, 'startTask triggers maintenance once');
+      await waitUntil(() => taskRemoteMaintenanceCalls > 0);
       assert.equal(taskRemoteMaintenanceCalls, 1, 'first maintenance round reaches the remote');
       const status = await client.taskStatus({ profilePath, sessionId: 'sess-k', jobId: started.jobId });
       assert.equal(status.jobId, started.jobId);

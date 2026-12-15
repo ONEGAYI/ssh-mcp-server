@@ -18,7 +18,8 @@ import {
 
 it('remote_bash notifies a reachable service via IPC and falls back to inbox-only when the service is absent', async () => {
   await withRoot('remotebash-service', async ({ root, clients }) => {
-    const profilePath = await writeWorkspace(root, { profile: { workspaceId: 'ws-bash' } });
+    // The file name is authoritative even without an explicit bindingName.
+    const profilePath = await writeWorkspace(root, { profile: { workspaceId: 'ws-bash', bindingName: undefined } });
     const stateDir = join(root, 'service-state');
     const remote = fakeRemote();
     const completedAt = Date.now() / 1000 + 1;

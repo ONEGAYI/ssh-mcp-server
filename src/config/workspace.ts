@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, posix, resolve } from "node:path";
+import { basename, dirname, join, posix, resolve } from "node:path";
 import { z } from "zod";
 import { CommandLineParser } from "../cli/command-line-parser.js";
 import { SshConnectionConfigMap } from "../models/types.js";
@@ -80,9 +80,22 @@ export interface WorkspaceConfig {
   sessionStart: SessionStartConfig;
 }
 
-export async function loadWorkspaceConfig(profilePath: string): Promise<WorkspaceConfig> {
+/** Legacy tasks can be attributed to ZCode only on a single-host ZCode binding. */
+export function canWakeZcode(config: WorkspaceConfig, item: { wakeEligible?: boolean }): boolean {
+  return config.clients.includes("zcode") && (item.wakeEligible ?? config.clients.length === 1);
+}
+
+export async function loadWorkspaceConfig(profilePath: string): Promise<WorkspaceConfig>;
+export async function loadWorkspaceConfig(profilePath: string, client: WorkspaceClient): Promise<WorkspaceConfig | undefined>;
+export async function loadWorkspaceConfig(profilePath: string, client?: WorkspaceClient): Promise<WorkspaceConfig | undefined> {
   const absolute = resolve(profilePath);
   const profile = profileSchema.parse(JSON.parse(await readFile(absolute, "utf8")));
+  // Legacy named profiles may rely solely on the file name. IPC, hooks and
+  // background observers must resolve the same binding as plugin discovery.
+  const suffix = /^\.ssh-mcp-workspace\.(.+)\.json$/.exec(basename(absolute))?.[1];
+  if (suffix && bindingNamePattern.test(suffix) && !profile.bindingName) profile.bindingName = suffix;
+  const clients = profile.clients ?? ["zcode"];
+  if (client && !clients.includes(client)) return undefined;
   const sshConfigFile = resolve(dirname(absolute), profile.sshConfigFile);
   const { configs } = CommandLineParser.parseArgs(["--config-file", sshConfigFile]);
   const connection = configs[profile.connectionName];
@@ -98,7 +111,7 @@ export async function loadWorkspaceConfig(profilePath: string): Promise<Workspac
     localStateDir: profile.localStateDir ? resolve(dirname(absolute), profile.localStateDir) : join(homedir(), ".ssh-mcp-agent"),
     localRoot: profile.localRoot ? resolve(dirname(absolute), profile.localRoot) : dirname(absolute),
     policy: resolvePolicy(profile.policy),
-    clients: profile.clients ?? ["zcode"],
+    clients,
     sessionStart: { ...sessionStartDefaults, ...profile.sessionStart },
   };
 }

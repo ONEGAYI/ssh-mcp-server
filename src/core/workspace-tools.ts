@@ -1,8 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { join } from "node:path";
-import { identityStateDirectory } from "../config/workspace.js";
+import { join, relative } from "node:path";
+import { canWakeZcode, identityStateDirectory } from "../config/workspace.js";
 import { FileService } from "../services/file-service.js";
+import { boundedCommandPreview, listCompletionEvents } from "../services/wait-service-events.js";
+import { readAckFile } from "../services/wait-service-observation.js";
 import { MaintenanceService } from "../services/maintenance.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
 import { buildStorageReport } from "../services/storage-report.js";
@@ -22,6 +24,7 @@ export interface WorkspaceToolContext {
   files: FileService;
   transfers: TransferService;
   maintain(): Promise<unknown>;
+  release?(): void;
 }
 
 export interface WorkspaceToolRequestExtra {
@@ -103,8 +106,9 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
   const register = (name: string, description: string, schema: z.ZodRawShape | z.ZodObject<any>,
     action: (args: WorkspaceToolActionArgs) => Promise<unknown>, online = true) => {
     server.registerTool(name, { description, inputSchema: schema }, async (rawInput: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
+      let context: WorkspaceToolContext | undefined;
       try {
-        const context = await options.resolveContext(rawInput, extra);
+        context = await options.resolveContext(rawInput, extra);
         const session = options.resolveSessionId(rawInput, extra);
         const input: Record<string, any> = { ...rawInput, sessionId: session };
         delete input.binding;
@@ -117,12 +121,16 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
             && ["completed", "failed", "cancelled", "interrupted"].includes(transfer.state as string);
           result = { ...transfer, acknowledgementRequired,
             nextAction: acknowledgementRequired ? { tool: name, arguments: {
-              action: "ack", sessionId: session, transferId: transfer.transferId ?? input.transferId } } : undefined };
+              action: "ack", sessionId: session, transferId: transfer.transferId ?? input.transferId,
+              ...(rawInput.binding !== undefined ? { binding: rawInput.binding } : {}),
+            } } : undefined };
         }
         return toolSuccess(result);
       }
       catch (error) {
         return toolFailure(error, rawInput);
+      } finally {
+        context?.release?.();
       }
     });
   };
@@ -219,12 +227,38 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
   const jobId = z.string().min(1).max(80);
   const job = (): z.ZodRawShape => scope({ sessionId, jobId });
   const own = async (context: WorkspaceToolContext, owner: string, job: string) => {
-    if ((await context.runtime.tasks.record(job)).sessionId !== owner) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another conversation");
+    const record = await context.runtime.tasks.record(job);
+    if (record.sessionId !== owner || (options.bindingSchema && !canWakeZcode(context.runtime.config, record))) {
+      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another conversation or host");
+    }
   };
   register("remote_pending", "List this conversation's registered tasks whose results have not been acknowledged. No SSH required. Query nextOffset for more.",
     scope({ sessionId, offset: z.number().int().nonnegative().default(0) }), async ({ input, sessionId: owner, context }) => {
-      const pending = await context.runtime.tasks.pending(owner);
-      return { tasks: pending.slice(input.offset, input.offset + 50).map(({ jobId, createdAt, command, cwd }) => ({ jobId, createdAt, commandPreview: command.slice(0, 200), cwd })),
+      const { config, tasks } = context.runtime;
+      const rows = new Map<string, Record<string, unknown>>();
+      for (const record of await tasks.pending(owner)) {
+        if (options.bindingSchema && !canWakeZcode(config, record)) continue;
+        const { jobId, createdAt, command, cwd } = record;
+        rows.set(jobId, { jobId, createdAt, commandPreview: boundedCommandPreview(command), cwd });
+      }
+      if (options.bindingSchema) {
+        const events = await listCompletionEvents({ sessionId: owner, workspaceId: config.workspaceId,
+          binding: config.bindingName ?? config.workspaceId });
+        const base = identityStateDirectory(config.localStateDir, config.identity);
+        for (const event of events) {
+          if (relative(config.profilePath, event.profilePath) || !canWakeZcode(config, event)) continue;
+          if (event.delivery.status === "confirmed" ||
+              (await readAckFile(join(base, "tasks", event.jobId), event.jobId)).state === "valid") {
+            rows.delete(event.jobId);
+            continue;
+          }
+          const { jobId, createdAt, commandPreview, state, eventId, exitCode } = event;
+          rows.set(jobId, { jobId, createdAt, commandPreview, ...rows.get(jobId), state, exitCode,
+            eventId, deliveryStatus: event.delivery.status });
+        }
+      }
+      const pending = [...rows.values()];
+      return { tasks: pending.slice(input.offset, input.offset + 50),
         nextOffset: pending.length > input.offset + 50 ? input.offset + 50 : null, registryIssueCount: context.runtime.tasks.registryIssues.length };
     }, false);
   register("remote_status", "Observe an owned task without restarting it.", job(), async ({ input, sessionId: owner, context }) => {
@@ -276,6 +310,8 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
         while (attempted < ids.length && !signal.aborted) {
           const id = ids[attempted++];
           try {
+            if (options.bindingSchema) await own(context, owner, id);
+            if (signal.aborted) { attempted--; break; }
             const confirmed = await Promise.race([
               context.runtime.tasks.acknowledge(id, owner, signal).then(() => true), stopped,
             ]);

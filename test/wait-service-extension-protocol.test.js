@@ -1,4 +1,6 @@
 import { it } from 'node:test';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -128,6 +130,88 @@ async function withService(options, run) {
 async function connect(stateDir, clientType = 'extension') {
   return connectWaitService({ stateDir, clientType, requestTimeoutMs: 3000 });
 }
+
+it('rolls back a partial batch claim when the second persistence fails before delivery', async t => {
+  await withService({ serviceOptions: { observation: { inboxScanIntervalMs: 60000 } } }, async ({ stateDir, clock }) => {
+    const a = await makeEvent(stateDir, 'first-event', { clock });
+    const b = await makeEvent(stateDir, 'second-event', { clock });
+    const client = await connect(stateDir);
+    const rename = fs.rename;
+    let failed = false;
+    const mocked = t.mock.method(fs, 'rename', async (from, to) => {
+      if (!failed && to === join(stateDir, 'events', b.eventId + '.json')) {
+        failed = true;
+        throw Object.assign(new Error('fixture claim failure'), { code: 'EIO' });
+      }
+      return rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      const claim = { sessionId: a.sessionId, eventIds: [a.eventId, b.eventId], requestId: 'failed-batch' };
+      await assert.rejects(client.beginDelivery(claim));
+      assert.equal(failed, true);
+      const after = await client.listDeliverableEvents();
+      assert.equal(after.events.length, 2);
+      assert.ok(after.events.every(e => e.delivery.attempts === 0));
+      await client.beginDelivery({ ...claim, requestId: 'retry-batch' });
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+      client.close();
+    }
+  });
+});
+
+it('manual drain allows the extension to deliver outstanding work', async () => {
+  await withService({}, async ({ stateDir, clock, service }) => {
+    const event = await makeEvent(stateDir, 'during-drain', { clock });
+    await service.list();
+    const extension = await connect(stateDir);
+    const drain = service.stop({ drain: true, timeoutMs: 1500 });
+    try {
+      const { events } = await extension.listDeliverableEvents();
+      assert.deepEqual(events.map(e => e.eventId), [event.eventId]);
+      const claim = { sessionId: event.sessionId, requestId: 'draining-id' };
+      await extension.beginDelivery({ ...claim, eventIds: [event.eventId] });
+      await extension.reportDelivery({ ...claim, outcome: 'accepted', inputId: 'id' });
+      await drain;
+      assert.equal((await readCompletionEvents({ stateDir })).events[0].delivery.status, 'delivered');
+    } finally { extension.close(); await service.stop({ force: true }); }
+  });
+});
+
+it('pages a UTF-8 wake backlog across polls without dropping or claiming events', async () => {
+  await withService({ serviceOptions: { observation: { inboxScanIntervalMs: 60000 } } }, async ({ stateDir, clock }) => {
+    const jobs = new Set();
+    for (let batch = 0; batch < 20; ++batch) {
+      await Promise.all(Array.from({ length: 10 }, async (_, i) => {
+        const id = 'backlog-' + (10 * batch + i);
+        jobs.add(id);
+        await makeEvent(stateDir, id, { clock, sessionId: id, intent: '\u0001'.repeat(500),
+          reason: '测'.repeat(500), commandPreview: '条'.repeat(200) });
+      }));
+    }
+    const client = await connect(stateDir);
+    try {
+      const cli = await connect(stateDir, 'cli');
+      try {
+        const listed = await cli.list();
+        assert.equal(listed.events.length, jobs.size);
+        assert.deepEqual(new Set(listed.events.map(event => event.jobId)), jobs);
+        assert.equal((await cli.status()).serviceId.length > 0, true);
+      } finally { cli.close(); }
+      for (let poll = 0; poll < 4 && jobs.size; poll++) {
+        const { events } = await client.listDeliverableEvents();
+        assert.ok(events.length && events.length < 200);
+        for (const event of events) {
+          assert.equal(event.delivery.attempts, 0);
+          jobs.delete(event.jobId);
+        }
+      }
+      assert.equal(jobs.size, 0);
+    } finally { client.close(); }
+  });
+});
 
 it('lists deliverable events across sessions for extension clients only and validates strict params', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-ext-proto-list-'));

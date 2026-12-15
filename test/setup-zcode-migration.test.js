@@ -174,6 +174,22 @@ it('ZCode updates keep named bindings discoverable and never write project ZCode
   }
 });
 
+it('only ZCode-enabled profiles are visible to plugin discovery and pluginManaged matches the selected hosts', async () => {
+  const { root, common } = await makeProject('ssh-mcp-zcode-hosts-');
+  try {
+    const foreign = await configureFromTool({ ...common, bindingName: 'other', connectionName: 'other',
+      remoteRoot: '/other', clients: ['codex'] });
+    assert.equal((await discoverWorkspaceBindings(root)).profileFiles, 0);
+    assert.equal(foreign.pluginManaged, false);
+    await configureFromTool({ ...common, bindingName: 'main', connectionName: 'eda', remoteRoot: '/main' });
+    const visible = await discoverWorkspaceBindings(root);
+    assert.equal(visible.defaultBinding, 'main');
+    assert.deepEqual(visible.summaries.map(item => item.binding), ['main']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('switching a binding away from zcode cleans only its own legacy ZCode entries per ownership', async () => {
   const { root, common } = await makeProject('ssh-mcp-zcode-switch-');
   try {

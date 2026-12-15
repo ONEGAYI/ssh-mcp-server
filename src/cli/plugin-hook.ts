@@ -8,12 +8,13 @@
  * up on their next invocation.
  */
 import { isAbsolute, join, resolve } from "node:path";
-import { loadWorkspaceConfig, identityStateDirectory, type WorkspaceConfig } from "../config/workspace.js";
+import { canWakeZcode, loadWorkspaceConfig, identityStateDirectory, type WorkspaceConfig } from "../config/workspace.js";
 import {
   discoverWorkspaceBindings,
   type WorkspaceBindingDiscovery,
   type WorkspaceBindingSummary,
 } from "../services/plugin-bindings.js";
+import { readAckFile } from "../services/wait-service-observation.js";
 import { TaskService, type TaskRecord } from "../services/task-service.js";
 import { TransferService, type PendingTransfer } from "../services/transfer-service.js";
 import {
@@ -26,6 +27,7 @@ import {
   type TaskObservationRegistration,
 } from "../services/wait-service-inbox.js";
 import {
+  boundedCommandPreview,
   readCompletionEvents,
   type CompletionEvent,
   type CompletionEventIssue,
@@ -190,7 +192,9 @@ async function collectBindingWork(
   for (const binding of discovery.bindings) {
     let config: WorkspaceConfig;
     try {
-      config = await loadWorkspaceConfig(binding.profilePath);
+      const selected = await loadWorkspaceConfig(binding.profilePath, "zcode");
+      if (!selected) continue;
+      config = selected;
     } catch {
       // Discovery validated the profile; a concurrent edit may still remove it.
       continue;
@@ -213,9 +217,20 @@ async function collectBindingWork(
       subject.sessionId === sessionId
       && subject.workspaceId === config.workspaceId
       && sameLocalPath(subject.profilePath, config.profilePath);
-    const registrations = inbox.registrations.filter(matchesScope);
-    const events = ledger.events.filter(event =>
-      matchesScope(event) && event.delivery.status !== "confirmed");
+    const owned = new Set(pendingTasks.filter(task => canWakeZcode(config, task)).map(task => task.jobId));
+    const scoped = inbox.registrations.filter(item => matchesScope(item)
+      && (config.clients.length === 1 || owned.has(item.jobId)));
+    const unconfirmed = ledger.events.filter(event =>
+      matchesScope(event) && canWakeZcode(config, event) && event.delivery.status !== "confirmed");
+    const hidden = new Set(pendingTasks.filter(task => !owned.has(task.jobId)).map(task => task.jobId));
+    const directory = join(identityStateDirectory(config.localStateDir, config.identity), "tasks");
+    // The ledger can lag a direct MCP ack while the service is stopped.
+    for (const id of new Set([...scoped, ...unconfirmed].map(row => row.jobId))) {
+      if (!hidden.has(id) && (await readAckFile(join(directory, id), id)).state === "valid") hidden.add(id);
+    }
+    pendingTasks = pendingTasks.filter(task => !hidden.has(task.jobId));
+    const registrations = scoped.filter(item => !hidden.has(item.jobId));
+    const events = unconfirmed.filter(item => !hidden.has(item.jobId));
     bindings.push({
       binding,
       config,
@@ -471,7 +486,7 @@ function buildUserPromptContext(
         const listed = entry.pendingTasks.slice(0, MAX_CONTEXT_ITEMS_PER_BINDING).map(task => ({
           jobId: task.jobId,
           createdAt: task.createdAt,
-          commandPreview: previewText(task.command, MAX_CONTEXT_COMMAND_PREVIEW_CHARS),
+          commandPreview: boundedCommandPreview(task.command, MAX_CONTEXT_COMMAND_PREVIEW_CHARS),
           cwd: task.cwd,
         }));
         lines.push(`未确认任务（${entry.pendingTasks.length} 个）：`);

@@ -5,7 +5,7 @@ description: 准备并发布 ssh-mcp-server 仓库的新版本：版本号同步
 
 # ssh-mcp-server 版本发布
 
-离线包是唯一对外分发物；发布以 `gh release create` 附带离线 zip 为完成标志，只发 CHANGELOG 不附包不算发布完成。
+离线包是完整交付物；ZCode 原生市场 ZIP 只能从同一构建提取，不能取代离线包。发布以 `gh release create` 附带离线 zip 为完成标志，只发 CHANGELOG 不附包不算发布完成。
 
 ## 前置条件
 
@@ -29,10 +29,10 @@ description: 准备并发布 ssh-mcp-server 仓库的新版本：版本号同步
 
 ## 构建与离线包
 
-1. `npm run build`
-2. `node scripts/package-offline.mjs --output <仓库外目录>/ssh-mcp-<版本>-offline`（输出目录必须不存在，脚本不覆盖既有目录）
-3. 将离线目录压缩为同名 zip
-4. 抽查：用包内 `runtime/node`（Windows 为 `runtime/node.exe`）分别以 `build/index.js` 与 `--setup` 启动，完成 MCP 握手并报告本版版本号；zip 可完整解压
+1. 在干净的 Windows x64 工作树安装锁定依赖（`npm ci`），运行 `npm.cmd run package:offline -- --output <仓库外目录>/ssh-mcp-<版本>-offline --market-output <仓库外目录>/zcode-<版本>`。两个目标目录须独立且不存在。脚本先编译独立入口，再生成预构建插件、原生 ZIP 和两套市场清单。
+2. 压缩离线目录为同名 zip，完整解压，保留点文件。用包内 `runtime/node.exe` 检查原版、setup 和工作区 MCP 版本及工具列表。
+3. 在独立的 Windows 用户环境用外层启动器实测本地市场添加、安装、重复启动、两项 MCP、三个钩子、setup 技能与扩展。确认不依赖 npm、Git 或系统 Node。按验收清单另记桌面授权和唤醒结果。
+4. 检查市场 ZIP 根直接含 `.zcode-plugin/plugin.json`，文件与本地 `plugins/ssh-mcp-server/` 相同，且不含 Node 或 node_modules。核对候选清单 URL、版本和 SHA-256；不可对市场 ZIP 二次压缩。
 
 ## 发布
 
@@ -40,14 +40,13 @@ description: 准备并发布 ssh-mcp-server 仓库的新版本：版本号同步
 gh release create v<版本> --title "v<版本>：<主题>" --notes-file <notes 路径> <zip 路径>
 ```
 
-发布后核对 Release 资产含 zip。发布记录（Release 链接）按先例以 chore 提交通过 PR 合入（先例：PR #47）。
+获准接入在线市场时，将同一构建的 `ssh-mcp-server-<版本>.zip` 一并作为 Release 资产上传。发布后核对资产名和版本。发布记录（Release 链接）按先例以 chore 提交通过 PR 合入（先例：PR #47）。
 
 ## 插件渠道说明
 
-ZCode 插件随 git 市场分发，与上面的离线包发布相互独立：
+当前仓库市场是源码入口。首次切换前先验收离线成品并发布同版原生 ZIP；验证下载地址与 SHA-256 后，再通过 PR 使用候选 `marketplace.json` 更新在线入口。不可把尚未发布的 URL 写入生效市场，也不可把本地目录源提交为在线入口。
 
-- 插件版本即仓库版本，main 推送后市场即可刷新，无独立发布动作
-- 用户侧更新顺序：市场刷新 → 插件更新 → 新任务运行 setup 技能（新版本缓存目录需重装依赖并重新构建）
+预构建渠道更新后只需重启宿主并在新会话核对 setup，无需在安装缓存中构建。无系统 Node 的离线用户继续用固定路径的 `ZCode-Offline.cmd` 启动。
 
 ## 边界
 

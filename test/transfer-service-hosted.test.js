@@ -331,30 +331,35 @@ it('plugin-global MCP uses the same durable service-hosted transfer path', async
     const data = Buffer.alloc(CHUNK + 4, 0x91);
     await writeFile(join(h.root, 'remote-source.bin'), data);
     const localTarget = join(h.root, 'plugin-download.bin');
+    const other = JSON.parse(await readFile(h.profilePath, 'utf8'));
+    await writeFile(join(h.root, '.ssh-mcp-workspace.beta.json'), JSON.stringify({
+      ...other, workspaceId: 'ws-other', bindingName: 'beta',
+    }));
+    let nextAction;
     const client = await h.connectPlugin();
     const meta = { session_id: 'session-plugin', workspace_path: h.root };
     try {
       const startedReply = await client.callTool({ name: 'remote_download', arguments: {
-        action: 'start', path: '/work/source.bin', localPath: localTarget,
+        action: 'start', path: '/work/source.bin', localPath: localTarget, binding: 'alpha',
       }, _meta: meta });
       assert.equal(startedReply.isError, undefined, startedReply.content?.[0]?.text);
       const started = JSON.parse(startedReply.content[0].text);
       assert.equal(started.state, 'preparing');
       await waitUntil(async () => {
         const statusReply = await client.callTool({ name: 'remote_download', arguments: {
-          action: 'status', transferId: started.transferId,
+          action: 'status', transferId: started.transferId, binding: 'alpha',
         }, _meta: meta });
         assert.equal(statusReply.isError, undefined, statusReply.content?.[0]?.text);
         const status = JSON.parse(statusReply.content[0].text);
+        nextAction = status.nextAction;
         return status.state === 'completed';
       });
       assert.deepEqual(await readFile(localTarget), data);
-      const pendingReply = await client.callTool({ name: 'remote_transfer_pending', arguments: {}, _meta: meta });
+      const pendingReply = await client.callTool({ name: 'remote_transfer_pending', arguments: { binding: 'alpha' }, _meta: meta });
       const pending = JSON.parse(pendingReply.content[0].text);
       assert.equal(pending.transfers.length, 1);
-      const ackReply = await client.callTool({ name: 'remote_download', arguments: {
-        action: 'ack', transferId: started.transferId,
-      }, _meta: meta });
+      assert.equal(nextAction.arguments.binding, 'alpha');
+      const ackReply = await client.callTool({ name: nextAction.tool, arguments: nextAction.arguments, _meta: meta });
       assert.equal(ackReply.isError, undefined, ackReply.content?.[0]?.text);
       assert.equal(JSON.parse(ackReply.content[0].text).acknowledged, true);
     } finally { await client.close(); }

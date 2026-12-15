@@ -79,6 +79,86 @@ function taskRemote() {
   return remote;
 }
 
+it('a direct workspace ack during the extension batch window prevents a stale claim', async () => {
+  await withTaskService('claim-ack', async ({ profilePath, remote, connect }) => {
+    const cli = await connect();
+    const extension = await connect('extension');
+    const started = await cli.startTask(startParams(profilePath));
+    remote.complete(started.jobId);
+    await waitUntil(async () => (await extension.listDeliverableEvents()).events.length === 1);
+    const [event] = (await extension.listDeliverableEvents()).events;
+    const config = await loadWorkspaceConfig(profilePath);
+    const tasks = new TaskService(remote, config.localStateDir, config.identity);
+    await tasks.acknowledge(started.jobId, event.sessionId);
+    await assert.rejects(extension.beginDelivery({ sessionId: event.sessionId, requestId: 'stale',
+      eventIds: [event.eventId] }), { code: 'EVENT_NOT_DELIVERABLE' });
+  }, { observation: { inboxScanIntervalMs: 60000 } });
+});
+
+it('wait on a legacy mixed-host task cannot send an unproven session to ZCode', async () => {
+  await withTaskService('legacy-mixed', async ({ profilePath, remote, connect }) => {
+    const profile = JSON.parse(await readFile(profilePath, 'utf8'));
+    await writeFile(profilePath, JSON.stringify({ ...profile, clients: ['zcode', 'codex'] }));
+    const config = await loadWorkspaceConfig(profilePath);
+    const tasks = new TaskService(remote, config.localStateDir, config.identity);
+    const record = await tasks.start({ sessionId: 'sess-1', command: 'echo original', cwd: '/work' });
+    remote.complete(record.jobId);
+    const cli = await connect();
+    await cli.waitTask({ profilePath, jobId: record.jobId, sessionId: 'sess-1', waitTimeoutMs: 1000 });
+    await waitUntil(async () => (await cli.list()).events.length === 1);
+    const extension = await connect('extension');
+    assert.equal((await extension.listDeliverableEvents()).events.length, 0);
+  });
+});
+
+it('a Codex-only task is observable but not deliverable to a ZCode session with the same ID', async () => {
+  await withTaskService('host-scope', async ({ profilePath, remote, connect }) => {
+    const config = JSON.parse(await readFile(profilePath, 'utf8'));
+    await writeFile(profilePath, JSON.stringify({ ...config, clients: ['codex'] }));
+    const cli = await connect();
+    const extension = await connect('extension');
+    const task = await cli.startTask(startParams(profilePath));
+    remote.complete(task.jobId);
+    await waitUntil(async () => (await cli.list()).events.length === 1);
+    const [event] = (await cli.list()).events;
+    assert.deepEqual((await extension.listDeliverableEvents()).events, []);
+    await assert.rejects(extension.beginDelivery({ sessionId: event.sessionId, requestId: 'wrong-host',
+      eventIds: [event.eventId] }), { code: 'EVENT_NOT_DELIVERABLE' });
+    assert.equal((await cli.status()).pendingEvents, 0);
+  });
+});
+
+it('a replaced binding no longer holds the old lease and resumes the original task on restoration', async () => {
+  await withTaskService('rebind-observe', async ({ profilePath, remote, connect, tracker, stateDir }) => {
+    const cli = await connect();
+    const original = await readFile(profilePath, 'utf8');
+    const task = await cli.startTask(startParams(profilePath));
+    await waitUntil(async () => (await cli.list()).tasks.some(t => t.state === 'running'));
+    await writeFile(profilePath, JSON.stringify({ ...JSON.parse(original), remoteRoot: '/replacement' }));
+    await waitUntil(async () => (await cli.status()).issueCount > 0);
+    assert.equal((await cli.status()).activeTasks, 0);
+    assert.equal((await readdir(join(stateDir, 'inbox'))).length, 1);
+    await waitUntil(() => tracker.closed > 0);
+    await writeFile(profilePath, original);
+    remote.complete(task.jobId);
+    await waitUntil(async () => (await cli.list()).events.some(e => e.jobId === task.jobId));
+  });
+});
+
+it('revalidates the profile and SSH settings for new CLI tasks even with a cached runtime', async () => {
+  await withTaskService('reload-binding', async ({ profilePath, root, remote, connect }) => {
+    const cli = await connect();
+    await cli.startTask(startParams(profilePath));
+    const config = JSON.parse(await readFile(profilePath, 'utf8'));
+    await writeFile(profilePath, JSON.stringify({ ...config, remoteRoot: '/changed' }));
+    await cli.startTask(startParams(profilePath));
+    assert.deepEqual(remote.calls.filter(c => c.action === 'task_register').map(c => c.request.cwd), ['/work', '/changed']);
+    await writeFile(join(root, 'ssh.json'), '{}');
+    await assert.rejects(cli.startTask(startParams(profilePath)), { code: 'INVALID_CONFIG' });
+    assert.equal(remote.calls.filter(c => c.action === 'task_register').length, 2);
+  });
+});
+
 async function taskRuntimeFactory(remote) {
   const tracker = { created: [], closed: 0 };
   const createRuntime = async profilePath => {
@@ -768,4 +848,3 @@ it('starts a task through the isolated runtime, records observation and serves w
     await waitUntil(async () => (await service.status).observedTasks === 0);
   });
 });
-

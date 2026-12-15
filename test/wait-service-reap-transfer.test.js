@@ -89,6 +89,26 @@ async function createReapFixture(name) {
   return { root, profilePath, config, stateDir, transferDir, seed, pathExists };
 }
 
+it('reap preserves uncertain records and registrations from a replaced binding', async () => {
+  const f = await createReapFixture('uncertain');
+  try {
+    const id = 'd'.repeat(32);
+    const { directory, record } = await f.seed(id, {}, { error: { phase: 'transfer-state' } });
+    const registration = join(f.stateDir, 'transfers', id + '.json');
+    const contents = JSON.parse(await readFile(registration, 'utf8'));
+    await writeFile(registration, JSON.stringify({ ...contents, transferDirectory: directory }));
+    await writeFile(join(directory, 'record.json'), '{');
+    const unreadable = await reapWaitService({ stateDir: f.stateDir });
+    assert.deepEqual(unreadable.removedTransferRegistrations, []);
+    assert.ok(await f.pathExists(join(directory, 'driver.json')));
+    await writeFile(join(directory, 'record.json'), JSON.stringify(record));
+    const profile = JSON.parse(await readFile(f.profilePath, 'utf8'));
+    await writeFile(f.profilePath, JSON.stringify({ ...profile, remoteRoot: '/replacement' }));
+    assert.deepEqual((await reapWaitService({ stateDir: f.stateDir })).removedTransferRegistrations, []);
+    assert.ok(await f.pathExists(registration));
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
 it('reap cleans stale transfer drivers and terminal/expired registrations while preserving resumable records', async () => {
   const fixture = await createReapFixture('stale');
   try {

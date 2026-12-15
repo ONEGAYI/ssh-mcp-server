@@ -51,6 +51,22 @@ function baseInput(overrides = {}) {
   };
 }
 
+it('redacts credential-bearing command lines before truncation and when reading legacy events', () => {
+  for (const value of [
+    'export API_TOKEN=fixture-value; echo ok',
+    'curl -H "Authorization: Bearer fixture-value" https://example.invalid',
+    'tool --password "quoted fixture-value" --verbose',
+    'test https://demo:fixture-value@example.invalid/',
+    'curl -u demo:fixture-value example.invalid',
+  ]) {
+    assert.doesNotMatch(boundedCommandPreview(value), /fixture-value/);
+    const event = createCompletionEvent(baseInput({ commandPreview: value }));
+    assert.doesNotMatch(JSON.stringify(event), /fixture-value/);
+    assert.doesNotMatch(parseCompletionEvent({ ...event, commandPreview: value }).commandPreview, /fixture-value/);
+  }
+  assert.equal(boundedCommandPreview('npm  test'), 'npm test');
+});
+
 async function withRoot(run) {
   const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-events-'));
   try {

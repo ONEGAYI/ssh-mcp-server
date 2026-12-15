@@ -6,6 +6,8 @@ export const TRANSFER_WAIT_END_STATES = new Set(["completed", "failed", "cancell
 export interface DriveTransferOptions {
   budgetMs?: number;
   waitTimeoutMs?: number;
+  /** A draining service cannot start another driver; return control to the caller. */
+  handoffError?: () => Error | undefined;
   signal?: AbortSignal;
 }
 
@@ -59,6 +61,10 @@ export async function driveTransfer(
       if (TRANSFER_WAIT_END_STATES.has(outcome.state) && !(outcome.state === "paused" && outcome.resumeAttempted)) {
         return { outcome, timedOut: false };
       }
+      if (outcome.resumeRequired && !outcome.driverRunning) {
+        const handoff = options.handoffError?.();
+        if (handoff) throw handoff;
+      }
       retryDelay = 500; // progress happened; keep driving without backoff
     } catch (error) {
       if (options.signal?.aborted) throw abortReason(options.signal);
@@ -67,6 +73,8 @@ export async function driveTransfer(
         if (error instanceof Error && !("transferId" in error)) Object.assign(error, { transferId });
         throw error;
       }
+      const handoff = options.handoffError?.();
+      if (handoff) throw Object.assign(handoff, { transferId });
       // Connection trouble: bounded backoff; the pause is observable, not fatal.
       if (Date.now() >= deadline) return { timedOut: true };
       await delay(Math.min(retryDelay, Math.max(0, deadline - Date.now())), options.signal);

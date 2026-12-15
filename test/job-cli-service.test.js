@@ -237,8 +237,26 @@ it('run prints the omitted-output hint when displayed output exceeds 65536 bytes
   });
 });
 
+it('start returns the original id even if combined registration and execution outlast the CLI default RPC timer', async () => {
+  await withCliService('start-timeout', async ({ remote, invoke, env }) => {
+    const base = remote.call;
+    remote.call = async (action, request) => {
+      if (action === 'task_register' || action === 'task_start') await new Promise(r => setTimeout(r, 180));
+      return base(action, request);
+    };
+    // Compress the CLI's 30 second general IPC timeout; the remote operations
+    // remain individually bounded. Do not add 30 seconds to the test suite.
+    const preload = 'const real = globalThis.setTimeout; globalThis.setTimeout = (fn, ms, ...args) => real(fn, ms === 30000 ? 250 : ms, ...args);';
+    const result = await invoke(['start', '--command', 'echo slow'], {
+      env: { ...env, NODE_OPTIONS: '--import=data:text/javascript,' + encodeURIComponent(preload) },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).jobId, 'job-1');
+  });
+});
+
 it('run preserves jobId and structured details when task startup is unconfirmed', async () => {
-  await withCliService('start-unconfirmed', async ({ remote, invoke }) => {
+  await withCliService('start-unconfirmed', async ({ remote, invoke, stateDir }) => {
     const baseCall = remote.call;
     remote.call = async (action, request) => {
       if (action === 'task_start') throw new Error('connection lost during start');
@@ -252,6 +270,12 @@ it('run preserves jobId and structured details when task startup is unconfirmed'
     assert.equal(error.details?.jobId, error.jobId);
     assert.equal(error.details?.causeMessage, 'connection lost during start');
     assert.equal(result.stdout.trim(), '', 'no task-started packet is printed for an unconfirmed start');
+    assert.equal((await readdir(join(stateDir, 'inbox'))).length, 1);
+    remote.call = baseCall;
+    await waitUntil(() => remote.tasks.get(error.jobId)?.state === 'running');
+    remote.complete(error.jobId);
+    await waitUntil(async () => (await readCompletionEvents({ stateDir })).events.some(event => event.jobId === error.jobId));
+    assert.equal(remote.calls.filter(c => c.action === 'task_register').length, 1);
   });
 });
 

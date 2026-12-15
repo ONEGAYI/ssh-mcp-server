@@ -80,6 +80,8 @@ export interface CompletionEvent {
   schemaVersion: 1;
   eventId: string;
   jobId: string;
+  /** False for callers whose results must not be sent to ZCode. */
+  wakeEligible?: boolean;
   /** Profile workspaceId (the scope used by remote_service/service list). */
   workspaceId: string;
   bindingName?: string;
@@ -102,6 +104,7 @@ export interface CompletionEvent {
 }
 
 export interface CreateCompletionEventInput {
+  wakeEligible?: boolean;
   eventId: string;
   jobId: string;
   workspaceId: string;
@@ -166,7 +169,7 @@ export class CompletionEventStoreError extends Error {
 const EVENT_ID_PATTERN = /^[0-9a-f]{64}$/;
 const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 const EVENT_KEYS = new Set([
-  "schemaVersion", "eventId", "jobId", "workspaceId", "bindingName", "profilePath",
+  "schemaVersion", "eventId", "jobId", "workspaceId", "bindingName", "profilePath", "wakeEligible",
   "sessionId", "intent", "commandPreview", "state", "exitCode", "reason",
   "createdAt", "completedAt", "durationMs", "outputHint", "nextAction", "delivery",
 ]);
@@ -196,7 +199,10 @@ function validOptionalTimestamp(value: unknown): boolean {
 /** Normalize a command into a single-line bounded preview; never includes env or logs. */
 export function boundedCommandPreview(command: string, maxChars = MAX_COMMAND_PREVIEW_CHARS): string {
   const singleLine = String(command).replace(/\s+/g, " ").trim();
-  return singleLine.slice(0, maxChars);
+  // Shell quoting is not a reliable delimiter. Suppress the whole preview on
+  // known credential forms rather than risk retaining part of the value.
+  const sensitive = /(?:pass(?:word|wd|phrase)?|token|secret|api[-_]?key|access[-_]?key|authorization|cookie|credential)["']?\s*(?:[:=]|\s)|\bbearer\s+|(?:^|\s)(?:-u|--user|--proxy-user)\s*\S+:|:\/\/[^\s/]+:[^\s/]*@/i;
+  return (sensitive.test(singleLine) ? "[redacted]" : singleLine).slice(0, maxChars);
 }
 
 function parseNextAction(value: unknown): CompletionEventNextAction | undefined {
@@ -254,6 +260,7 @@ export function parseCompletionEvent(value: unknown): CompletionEvent | undefine
     if (!EVENT_KEYS.has(key)) return undefined;
   }
   if (value.schemaVersion !== COMPLETION_EVENT_SCHEMA_VERSION) return undefined;
+  if (value.wakeEligible !== undefined && typeof value.wakeEligible !== "boolean") return undefined;
   if (typeof value.eventId !== "string" || !EVENT_ID_PATTERN.test(value.eventId)) return undefined;
   if (typeof value.jobId !== "string" || !JOB_ID_PATTERN.test(value.jobId)) return undefined;
   if (!nonEmptyString(value.workspaceId, 128)) return undefined;
@@ -278,13 +285,14 @@ export function parseCompletionEvent(value: unknown): CompletionEvent | undefine
   return {
     schemaVersion: 1,
     eventId: value.eventId,
+    ...(value.wakeEligible !== undefined ? { wakeEligible: value.wakeEligible } : {}),
     jobId: value.jobId,
     workspaceId: value.workspaceId,
     ...(value.bindingName !== undefined ? { bindingName: value.bindingName as string } : {}),
     profilePath: value.profilePath,
     sessionId: value.sessionId,
     intent: value.intent,
-    commandPreview: value.commandPreview,
+    commandPreview: boundedCommandPreview(value.commandPreview),
     state: value.state as CompletionEventState,
     ...(value.exitCode !== undefined ? { exitCode: value.exitCode as number } : {}),
     ...(value.reason !== undefined ? { reason: value.reason as string } : {}),
@@ -306,6 +314,7 @@ export function createCompletionEvent(input: CreateCompletionEventInput): Comple
   const event: CompletionEvent = {
     schemaVersion: 1,
     eventId: input.eventId,
+    ...(input.wakeEligible !== undefined ? { wakeEligible: input.wakeEligible } : {}),
     jobId: input.jobId,
     workspaceId: input.workspaceId,
     ...(input.bindingName !== undefined ? { bindingName: input.bindingName } : {}),
@@ -321,7 +330,7 @@ export function createCompletionEvent(input: CreateCompletionEventInput): Comple
     durationMs,
     outputHint: input.outputHint ?? COMPLETION_EVENT_OUTPUT_HINT,
     nextAction: input.nextAction ?? { ...COMPLETION_EVENT_NEXT_ACTION },
-    delivery: input.delivery ?? { status: "pending", attempts: 0 },
+    delivery: input.delivery ?? { status: input.wakeEligible === false ? "deferred" : "pending", attempts: 0 },
   };
   const parsed = parseCompletionEvent(event);
   if (!parsed) throw new Error("Invalid completion event input");

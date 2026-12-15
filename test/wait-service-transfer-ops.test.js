@@ -641,6 +641,24 @@ it('drain stop stops drivers and waiting clients while preserving progress witho
   } finally { await h.close(); }
 });
 
+it('an invalid profile in an unrelated register request cannot fail another session transfer', async () => {
+  const h = await createHarness('registration-owner', { service: { transferScanIntervalMs: 60000 } });
+  const client = await h.connect();
+  try {
+    const transferId = '1'.repeat(32);
+    const dir = await h.seedRecord(transferId);
+    const record = join(dir, 'record.json');
+    const before = await readFile(record, 'utf8');
+    await writeTransferServiceRegistration(createTransferServiceRegistration({
+      profilePath: h.profilePath, transferId, transferDirectory: dir, workspaceId: h.config.workspaceId,
+      bindingName: 'alpha', sessionId: 'session-a', direction: 'download',
+    }), { stateDir: h.stateDir });
+    await assert.rejects(client.transferRegister({ profilePath: join(h.root, 'missing'), transferId,
+      sessionId: 'unrelated' }), { code: 'INVALID_CONFIG' });
+    assert.equal(await readFile(record, 'utf8'), before);
+  } finally { client.close(); await h.close(); }
+});
+
 it('maps invalid profiles/options to structured errors and authorizes transfer scopes', async () => {
   const h = await createHarness('errors', { service: { authorizeScope: (hello, scope, method) => {
     if (scope.sessionId === 'blocked') throw new Error('denied by policy');
@@ -679,6 +697,21 @@ it('maps invalid profiles/options to structured errors and authorizes transfer s
       assert.equal(blocked.code, 'SERVICE_FORBIDDEN');
     } finally { client.close(); }
   } finally { await h.close(); }
+});
+
+it('an unbounded transfer wait can hand off a retryable background driver on version drain', async () => {
+  const h = await createHarness('handoff-transfer');
+  const client = await h.connect();
+  try {
+    const transferId = 'f'.repeat(32);
+    const dir = await h.seedRecord(transferId, { retryAfter: Date.now() + 60000 });
+    const waiter = client.transferWait({ profilePath: h.profilePath, sessionId: 'session-a', transferId }, 1500)
+      .catch(error => error);
+    await waitUntil(() => h.service.status.activeTransfers > 0);
+    await assert.rejects(h.connect('cli', { buildVersion: 'next' }), { code: 'SERVICE_VERSION_BUSY' });
+    assert.equal((await waiter).code, 'SERVICE_VERSION_BUSY');
+    assert.equal(JSON.parse(await readFile(join(dir, 'record.json'), 'utf8')).state, 'transferring');
+  } finally { client.close(); await h.close(); }
 });
 
 it('transferWait honors waitTimeoutMs without stopping background work', async () => {

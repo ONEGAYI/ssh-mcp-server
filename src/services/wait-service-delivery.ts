@@ -120,7 +120,7 @@ export function isCompletionEventDeliverable(
 ): boolean {
   const policy = resolvePolicy(options);
   const delivery = event.delivery;
-  if (delivery.status === "delivered" || delivery.status === "confirmed") return false;
+  if (event.wakeEligible === false || delivery.status === "delivered" || delivery.status === "confirmed") return false;
   if (isCompletionEventDeliveryUnresolved(event)) return false;
   if (delivery.status === "pending") {
     if (delivery.outcome !== undefined && !isRetryableDeliveryOutcome(delivery.outcome)) return false;
@@ -252,7 +252,22 @@ export async function claimCompletionEventDeliveries(
       };
       const updated = parseCompletionEvent({ ...event, delivery });
       if (!updated) throw deliveryError("EVENT_INVALID", "Updated completion event is invalid");
-      await writeCompletionEventDocument(completionEventPath(paths, event.eventId), updated);
+      try {
+        await writeCompletionEventDocument(completionEventPath(paths, event.eventId), updated);
+      } catch (error) {
+        // No send can have occurred before the entire claim returns. Restore
+        // even the failing file if its rename succeeded before chmod failed.
+        const persisted = await readCompletionEvents(options);
+        const written = new Set(persisted.events.filter(row => row.delivery.requestId === input.requestId
+          && row.delivery.attemptAt === attemptIso).map(row => row.eventId));
+        const restores = selected.filter(row => written.has(row.eventId)).map(original =>
+          writeCompletionEventDocument(completionEventPath(paths, original.eventId), original));
+        const outcomes = await Promise.allSettled(restores);
+        if (outcomes.some(result => result.status === "rejected")) {
+          throw deliveryError("EVENT_ROLLBACK_FAILED", "Failed to restore a partial delivery claim; check the recovery ledger");
+        }
+        throw error;
+      }
       claimed.push(updated);
     }
     return claimed;

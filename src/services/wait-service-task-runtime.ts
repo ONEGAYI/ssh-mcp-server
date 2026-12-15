@@ -1,4 +1,6 @@
 import { resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { loadWorkspaceConfig, type WorkspaceConfig } from "../config/workspace.js";
 import type { RemoteTask, TaskRecord, TaskRequest } from "./task-service.js";
 import type { ObservationRuntime, ObservationTaskService } from "./wait-service-observation.js";
 import { createWorkspaceRuntime } from "./workspace-runtime.js";
@@ -53,39 +55,44 @@ export function taskRuntimeCacheKey(profilePath: string): string {
   return process.platform === "win32" ? absolute.toLowerCase() : absolute;
 }
 
-/**
- * Per-profile isolated runtime cache shared between task operations and the
- * observation engine. Close is wrapped idempotently because both the engine's
- * shutdown and the service shutdown may release the same cached runtime.
- */
-export class WaitServiceRuntimeCache<T extends { close(): void } = TaskOperationRuntime> {
+/** One active generation per profile, with deferred close for in-flight callers. */
+export class WaitServiceRuntimeCache<T extends { config: WorkspaceConfig; close(): void } = TaskOperationRuntime> {
+  private readonly retired = new Set<T>();
   private readonly entries = new Map<string, Promise<T>>();
 
-  constructor(private readonly factory: (profilePath: string) => Promise<T>) {}
+  constructor(private readonly factory: (profilePath: string, snapshot?: WorkspaceConfig) => Promise<T>) {}
 
-  get(profilePath: string): Promise<T> {
+  async get(profilePath: string, snapshot?: WorkspaceConfig): Promise<T> {
     const key = taskRuntimeCacheKey(profilePath);
-    let pending = this.entries.get(key);
-    if (!pending) {
-      pending = this.factory(profilePath).then(runtime => {
-        const originalClose = runtime.close.bind(runtime);
-        let closed = false;
-        runtime.close = () => {
-          if (closed) return;
-          closed = true;
-          originalClose();
-        };
-        return runtime;
-      });
-      this.entries.set(key, pending);
-      pending.catch(() => {
-        if (this.entries.get(key) === pending) this.entries.delete(key);
-      });
+    const current = this.entries.get(key);
+    if (current) {
+      // A path is a slot, not an identity. Re-read the referenced SSH library
+      // too: credentials and command/path restrictions may change independently.
+      const previous = await current;
+      const config = snapshot ?? await loadWorkspaceConfig(profilePath);
+      if (current !== this.entries.get(key)) return this.get(profilePath, snapshot);
+      if (isDeepStrictEqual(previous.config, config)) return previous;
+      this.retired.add(previous);
+      this.entries.delete(key);
     }
-    return pending;
+    const pending = this.factory(profilePath, snapshot);
+    this.entries.set(key, pending);
+    try {
+      return await pending;
+    } catch (error) {
+      if (this.entries.get(key) === pending) this.entries.delete(key);
+      throw error;
+    }
+  }
+
+  /** The owner calls this at a quiescent point, never mid-command or mid-transfer. */
+  releaseRetired(): void {
+    for (const runtime of this.retired) runtime.close();
+    this.retired.clear();
   }
 
   async closeAll(): Promise<void> {
+    this.releaseRetired();
     const pending = [...this.entries.values()];
     this.entries.clear();
     await Promise.allSettled(pending.map(async promise => {

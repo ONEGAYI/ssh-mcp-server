@@ -64,10 +64,16 @@ export function resolveWorkspaceRoot(rawMeta: unknown, options: WorkspaceRootOpt
   return resolve(candidate);
 }
 
-/** Explicit sessionId wins; otherwise infer from request metadata, never root_session_id. */
+/** A host session is authoritative. Other clients can supply a fallback. */
 export function resolvePluginSessionId(explicit: unknown, rawMeta: unknown): string {
-  if (typeof explicit === "string" && explicit.length > 0) return explicit;
   const inferred = readWorkspaceRequestMeta(rawMeta).sessionId;
+  if (typeof explicit === "string" && explicit.length > 0) {
+    if (inferred && explicit !== inferred) {
+      throw new RemoteAgentError("SESSION_SCOPE_MISMATCH", "Explicit sessionId must match the request metadata session");
+    }
+    if (explicit.length <= 256 && !explicit.includes("\0")) return explicit;
+    throw new RemoteAgentError("INVALID_SESSION", "Invalid session identifier");
+  }
   if (typeof inferred === "string" && inferred.length > 0 && inferred.length <= 256 && !inferred.includes("\0")) {
     return inferred;
   }
@@ -167,11 +173,12 @@ async function inspectProfileFile(
   workspaceRoot: string,
   fileName: string,
   suffix: string | undefined,
-): Promise<{ kind: "valid"; base: ValidBase } | { kind: "invalid"; base: InvalidBase }> {
+): Promise<{ kind: "valid"; base: ValidBase } | { kind: "invalid"; base: InvalidBase } | undefined> {
   const profilePath = join(workspaceRoot, fileName);
   let config;
   try {
-    config = await loadWorkspaceConfig(profilePath);
+    config = await loadWorkspaceConfig(profilePath, "zcode");
+    if (!config) return undefined;
   } catch (error) {
     return {
       kind: "invalid",
@@ -249,7 +256,8 @@ export async function discoverWorkspaceBindings(workspaceRoot: string): Promise<
 
   const items: Array<{ kind: "valid"; base: ValidBase } | { kind: "invalid"; base: InvalidBase }> = [];
   for (const entry of profileFiles) {
-    items.push(await inspectProfileFile(root, entry.name, entry.match.named ? entry.match.suffix : undefined));
+    const item = await inspectProfileFile(root, entry.name, entry.match.named ? entry.match.suffix : undefined);
+    if (item) items.push(item);
   }
 
   const validBases = items.filter((item): item is { kind: "valid"; base: ValidBase } => item.kind === "valid").map(item => item.base);
@@ -274,7 +282,7 @@ export async function discoverWorkspaceBindings(workspaceRoot: string): Promise<
   }
   return {
     workspaceRoot: root,
-    profileFiles: profileFiles.length,
+    profileFiles: items.length,
     bindings,
     invalid,
     summaries,

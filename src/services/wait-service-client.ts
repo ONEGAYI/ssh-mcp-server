@@ -54,6 +54,8 @@ export interface WaitServiceClientOptions {
 }
 
 interface PendingRequest {
+  method: string;
+  pages?: WaitServiceListResult;
   resolve: (value: unknown) => void;
   reject: (error: unknown) => void;
   timer?: NodeJS.Timeout;
@@ -279,10 +281,27 @@ export class WaitServiceClient {
     }
     const entry = this.pending.get(id);
     if (!entry) return;
+    if (message.ok === true && entry.method === "list" && (message.more === true || entry.pages)) {
+      const page = message.result;
+      if (!isPlainObject(page) || !Array.isArray(page.tasks) || !Array.isArray(page.events)
+          || (page.transfers !== undefined && !Array.isArray(page.transfers))
+          || (page.issues !== undefined && !Array.isArray(page.issues))) {
+        this.failConnection(new WaitServiceError("SERVICE_PROTOCOL_ERROR", "Invalid list page"));
+        return;
+      }
+      const all: WaitServiceListResult = entry.pages ??= { tasks: [], events: [] };
+      for (const field of ["tasks", "events", "transfers", "issues"] as const) {
+        const rows = page[field];
+        if (!Array.isArray(rows)) continue;
+        const target: unknown[] = all[field] ??= [];
+        for (const row of rows) target.push(row);
+      }
+      if (message.more === true) return;
+    }
     if (entry.timer) clearTimeout(entry.timer);
     this.pending.delete(id);
     if (message.ok === true) {
-      entry.resolve(message.result);
+      entry.resolve(entry.pages ?? message.result);
       return;
     }
     if (message.ok === false && isPlainObject(message.error) && typeof message.error.code === "string") {
@@ -329,6 +348,7 @@ export class WaitServiceClient {
         timer.unref?.();
       }
       this.pending.set(id, {
+        method,
         resolve: value => resolveRequest(value as T),
         reject: rejectRequest,
         timer,
@@ -368,7 +388,7 @@ export class WaitServiceClient {
   }
 
   /** CLI-only: register and start a remote task, then hand it to the observation engine. */
-  startTask(input: WaitServiceStartTaskParams, timeoutMs?: number): Promise<WaitServiceStartTaskResult> {
+  startTask(input: WaitServiceStartTaskParams, timeoutMs?: number | null): Promise<WaitServiceStartTaskResult> {
     const params: Record<string, unknown> = {
       profilePath: input.profilePath,
       sessionId: input.sessionId,

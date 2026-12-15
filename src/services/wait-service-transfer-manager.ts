@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { identityStateDirectory, type WorkspaceConfig } from "../config/workspace.js";
 import { FileService } from "./file-service.js";
@@ -14,13 +13,10 @@ import { WaitServiceError } from "./wait-service-common.js";
 import { WaitServiceRuntimeCache } from "./wait-service-task-runtime.js";
 import {
   createTransferServiceRegistration,
-  parseTransferServiceRegistration,
   readTransferServiceRegistrations,
   removeTransferServiceRegistration,
   writeTransferServiceRegistration,
-  type TransferServiceRegistration,
 } from "./wait-service-transfer-registry.js";
-import { writeTransferState } from "./transfer-state.js";
 import { MaintenanceService } from "./maintenance.js";
 import type { WaitServiceScope } from "./wait-service-protocol.js";
 
@@ -169,6 +165,7 @@ export class WaitServiceTransferManager {
   }
 
   private notifyWork(): void {
+    if (!this.scanning && !this.pendingStarts.size && this.activeCount() === 0) this.runtimeCache.releaseRetired();
     try {
       this.onWorkChanged();
     } catch {
@@ -236,53 +233,6 @@ export class WaitServiceTransferManager {
     }
   }
 
-  /** Persist a durable failure for a registered record whose runtime/profile
-   * could not be loaded, keeping the old worker-init visibility semantics. */
-  private async markRegistrationRecordFailed(
-    registration: TransferServiceRegistration,
-    code: string,
-    message: string,
-  ): Promise<void> {
-    const directory = registration.transferDirectory;
-    if (!directory) return;
-    const recordPath = join(directory, "record.json");
-    let record: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(await readFile(recordPath, "utf8"));
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-      record = parsed as Record<string, unknown>;
-    } catch {
-      return;
-    }
-    const state = typeof record.state === "string" ? record.state : undefined;
-    if (state === "unknown" || (state !== undefined
-      && ["completed", "failed", "cancelled", "interrupted"].includes(state))) return;
-    record.state = "failed";
-    record.error = { code, message };
-    record.completedAt = Date.now();
-    await writeTransferState(recordPath, record).catch(() => undefined);
-  }
-
-  /** Called by the service IPC layer when runtime creation failed for a
-   * registered transfer; only configuration failures converge the record. */
-  async recordRuntimeFailure(transferId: string, error: unknown): Promise<void> {
-    const code = error instanceof WaitServiceError
-      ? error.code
-      : error instanceof RemoteAgentError ? error.code : undefined;
-    if (code !== "INVALID_CONFIG") return;
-    let registration: TransferServiceRegistration | undefined;
-    try {
-      registration = parseTransferServiceRegistration(
-        JSON.parse(await readFile(join(this.stateDir, "transfers", `${transferId}.json`), "utf8")),
-      );
-    } catch {
-      return;
-    }
-    if (registration) {
-      await this.markRegistrationRecordFailed(registration, code, error instanceof Error ? error.message : String(error));
-    }
-  }
-
   async clearRegistration(transferId: string): Promise<void> {
     await removeTransferServiceRegistration(transferId, { stateDir: this.stateDir }).catch(error => {
       this.lastErrorValue = error instanceof Error ? error.message : String(error);
@@ -319,13 +269,7 @@ export class WaitServiceTransferManager {
     const key = driverKey(input.profilePath, input.transferId);
     if (this.drivers.has(key) || this.pendingStarts.has(key)) return false;
     const task = (async (): Promise<boolean> => {
-      let runtime: TransferOperationRuntime;
-      try {
-        runtime = await this.runtimeFor(input.profilePath);
-      } catch (error) {
-        await this.recordRuntimeFailure(input.transferId, error);
-        throw error;
-      }
+      const runtime = await this.runtimeFor(input.profilePath);
       const plan = await runtime.transfers.driverPlan(input.sessionId, input.transferId);
       if (plan.terminal || plan.unknown || plan.running) return false;
       if (!input.cancel && (plan.retryAfter ?? 0) > Date.now()) return false;
@@ -465,11 +409,8 @@ export class WaitServiceTransferManager {
             && ["TRANSFER_NOT_FOUND", "TRANSFER_SCOPE_MISMATCH", "REGISTRY_CORRUPT"].includes(error.code)) {
             continue;
           }
-          if ((error instanceof WaitServiceError || error instanceof RemoteAgentError)
-            && error.code === "INVALID_CONFIG") {
-            await this.markRegistrationRecordFailed(registration, error.code, error.message);
-            continue;
-          }
+          // No verified runtime means no authority to change a record. Preserve
+          // the last confirmed progress for pickup once the binding is repaired.
           this.lastErrorValue = error instanceof Error ? error.message : String(error);
         }
       }

@@ -12,6 +12,31 @@ import {
   type WaitServiceStateDirOptions,
 } from "./wait-service-common.js";
 
+import type { WorkspaceConfig } from "../config/workspace.js";
+
+/** Keep a lost start acknowledgement observable without issuing another registration. */
+export async function observeUnconfirmedStart(
+  error: unknown,
+  config: WorkspaceConfig,
+  sessionId: string,
+  intent: string,
+  options: WaitServiceStateDirOptions = {},
+): Promise<never> {
+  const fault = error as { code?: string; jobId?: string };
+  if (fault?.code !== "START_UNCONFIRMED" || !fault.jobId) throw error;
+  try {
+    const { workspaceId, bindingName, profilePath } = config;
+    const registration = createTaskObservationRegistration({
+      profilePath, workspaceId, bindingName, sessionId, jobId: fault.jobId, intent,
+    });
+    await writeTaskObservationRegistration(registration, options);
+  } catch {
+    // Preserve the original error code and jobId even if the inbox is unavailable.
+    if (error instanceof Error) error.message += "; observation registration failed, use wait with the original jobId";
+  }
+  throw error;
+}
+
 export const TASK_OBSERVATION_SCHEMA_VERSION = 1 as const;
 export const TASK_OBSERVATION_KIND = "task" as const;
 

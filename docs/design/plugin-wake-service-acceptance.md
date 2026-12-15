@@ -1,6 +1,6 @@
 # ZCode 插件共享等待服务真实环境验收清单
 
-状态：2026-12-15 文档收尾与本地自动化回归完成。实现票据 #62–#69 已在集成分支 `feat/plugin-wake-service` 落地，票据 #70 完成文档、验收清单与全量回归留证；**真实 ZCode Desktop 4.2.1（Windows 本机）与 CentOS 7 远端尚未人工验收**；两轴代码审查已完成，发现项已由 `bd5d093` 修复；合入与发布尚未进行。GitHub issues #62–#70 保持 open，本清单不得被理解为已通过或已验收。
+状态：2026-12-15 文档收尾与本地自动化回归完成。实现票据 #62–#69 已在集成分支 `feat/plugin-wake-service` 落地，票据 #70 完成文档、验收清单与全量回归留证；**真实 ZCode Desktop 4.2.1（Windows 本机）与 CentOS 7 远端尚未人工验收**；两轴代码审查已完成，发现项已由 `bd5d093` 修复；后续审查修复与打包验证见第 7 节，发布状态以 CHANGELOG 和 GitHub Release 为准。
 
 关联文档：[规格](plugin-wake-service.md)、[实施票据](plugin-wake-service-tickets.md)、[ADR-0014](../adr/0014-zcode-plugin-shared-wait-service.md)、[GLOSSARY](../../GLOSSARY.md)、[使用说明](usage.md)。
 
@@ -30,20 +30,21 @@
 
 ### 1.1 插件安装与清单加载
 
-- [ ] 从仓库/git 市场（或离线包/本地目录，按实际方式）安装 `ssh-mcp-server` 插件，确认 ZCode 能读取仓库根 `.zcode-plugin/plugin.json` 与 `marketplace.json`，版本显示为当前构建版本（当前为 3.0.0，未随本批改版本号）。
+- [ ] 在没有系统 Node、npm、Git 的 Windows x64 环境完整解压离线 ZIP，完全退出 ZCode 后双击 `ZCode-Offline.cmd` 确认安装。核对根 `marketplace.json`、`plugins/ssh-mcp-server/.zcode-plugin/plugin.json` 和插件缓存版本均与目标版本一致。
 - [ ] 确认插件清单声明了 `skills: ./plugin-skills`、扩展入口 `./extension/index.js`、授权 `sessions.write` 与 `activationEvents: ["onAvailable"]`。
 - [ ] 记录实际安装路径、插件缓存目录与是否出现加载/校验错误。
 
-**预期证据**：插件管理页/日志中的插件名、版本、路径；`plugin.json`/`marketplace.json` 解析结果；无清单加载错误。  
+**预期证据**：插件管理页/日志中的插件名、版本、路径；`plugin.json`/`marketplace.json` 解析结果；无清单加载错误。\
 **实际记录**：待填写。
 
-### 1.2 setup 技能安装依赖与构建
+### 1.2 预构建插件和启动环境
 
-- [ ] 在新会话中运行 `setup` 技能（`plugin-skills/setup/SKILL.md`），按步骤在插件根执行 `npm install` 与 `npm run build`，再执行 `node build/index.js --version`。
-- [ ] 确认生成 `build/index.js`、`build/core/plugin-workspace-server.js`、`build/cli/plugin-hook.js`、`build/extension/main.js` 与 `build/cli/service-host.js` 等产物；记录 npm 与 TypeScript 的错误输出（若有）。
-- [ ] 在 `build/` 尚未就绪时观察插件入口行为：hook 包装器应静默退出 0；扩展包装器应做有界重试并在构建完成后激活，不调用 `process.exit`。
+- [ ] 新开会话运行 setup 技能，不执行 npm。确认插件缓存含 `release.json`、`build/index.js`、`build/core/plugin-workspace-server.js`、`build/cli/plugin-hook.js`、`build/extension/main.js` 和 `build/cli/service-host.js`，无 `node_modules/`、`node.exe`。
+- [ ] 从无默认连接库的本机账户触发 setup 技能，新建测试连接，核对预览、确认、默认路径及多项目复用。密码测试只用虚拟数据，核对本机终端不回显、取消不落盘，以及对话与日志均不含口令。
+- [ ] 再次从启动器打开 ZCode，确认未重复安装。验证两个 MCP 与三个进程 hook 都能解析便携 Node，退出后系统 PATH 不变。
+- [ ] 仅源码开发场景：按 `plugin-skills/setup/development.md` 构建。构建前 hook 应静默退出 0，扩展包装器有界重试，不调用 `process.exit`。
 
-**预期证据**：命令输出、退出码、构建目录文件列表、版本号一致；安装/构建失败时的完整错误。  
+**预期证据**：命令输出、退出码、构建目录文件列表、版本号一致；安装/构建失败时的完整错误。\
 **实际记录**：待填写。
 
 ### 1.3 全局工作区 MCP 握手与工具面
@@ -52,10 +53,10 @@
 - [ ] 核对工具列表包含 `remote_bash`、`remote_bindings`、`remote_service`、`remote_help` 与既有文件/任务/传输工具；项目未配置绑定时，工具应返回结构化 `WORKSPACE_NOT_CONFIGURED`/绑定错误而不是崩溃。
 - [ ] 检查 `remote_bash` 入参顺序与注解：第一个参数 `intent`、第二个参数 `command`；`binding`/`cwd`/`env`/`executionTimeoutMs`/`maxOutputBytes`/`sessionId` 均为可选；`readOnlyHint=false`、`destructiveHint=true`、`idempotentHint=false`。
 - [ ] 确认工具调用经过 ZCode 的高风险工具审批/确认流程；记录审批弹窗文案、拒绝后的调用结果（不应启动远端任务）。
-- [ ] 观察请求元数据中的工作区路径与会话标识：工具应从 `_meta.session_id` 推断会话，`sessionId` 显式传入可覆盖；不猜测、不借用其他会话标识。
+- [ ] 观察请求元数据中的工作区路径与会话标识：工具应从 `_meta.session_id` 推断会话，宿主未提供时才以 `sessionId` 后备，两者冲突返回 `SESSION_SCOPE_MISMATCH`；不猜测、不借用其他会话标识。
 - [ ] 多绑定时确认 `remote_bindings`/`binding` 行为：单绑定自动选中；多绑定省略 `binding` 返回歧义错误并列出可选绑定；无效 profile 以摘要形式报告且不泄漏凭据。
 
-**预期证据**：工具列表输出摘要（可脱敏）、`remote_bash` schema、审批记录、会话推断结果、错误结构。  
+**预期证据**：工具列表输出摘要（可脱敏）、`remote_bash` schema、审批记录、会话推断结果、错误结构。\
 **实际记录**：待填写。
 
 ### 1.4 新 ZCode setup 与项目配置边界
@@ -66,7 +67,7 @@
 - [ ] 指定 `clients: ["zcode", "codex"]` 或含 `"agy"` 时，确认 Codex 的 `.codex/config.toml`、`.codex/hooks.json` 与 AGY 的 `.agents/plugins/<pluginName>/` 仍按原规则生成，ZCode 不写项目条目。
 - [ ] 运行会话规则/技能注入开关：`sessionStart` 默认关闭；带 `revision` 开启后在下一次 `SessionStart` 生效，关闭后下一次不注入，历史已注入内容不撤回。
 
-**预期证据**：`remote_setup` 返回的 `zcode`/`hooksInstalled`/`pluginManaged`/`configWritten` 字段、`config.json` 前后哈希、生成文件清单、`inspect` 摘要。  
+**预期证据**：`remote_setup` 返回的 `zcode`/`hooksInstalled`/`pluginManaged`/`configWritten` 字段、`config.json` 前后哈希、生成文件清单、`inspect` 摘要。\
 **实际记录**：待填写。
 
 ### 1.5 旧项目迁移（`migrate_zcode`）
@@ -77,7 +78,7 @@
 - [ ] 手动入口 `node scripts/setup-workspace.mjs --zcode-migration --local-root <dir> [--apply --revision <rev>]` 行为与结论一致；迁移后新会话不再被旧 ZCode 工作区 hook/MCP 重复注入。
 - [ ] 旧 profile 迁移后继续被插件全局 MCP、插件 hook 与 CLI 自动发现；旧任务编号仍可在 `remote_pending`/恢复提示中出现。
 
-**预期证据**：预览与确认返回 JSON、`config.json` 前后差异、保留/冲突条目清单、迁移后新会话 hook 输出与工具调用结果。  
+**预期证据**：预览与确认返回 JSON、`config.json` 前后差异、保留/冲突条目清单、迁移后新会话 hook 输出与工具调用结果。\
 **实际记录**：待填写。
 
 ## 2. 命令、hook 与唤醒主链路
@@ -90,7 +91,7 @@
 - [ ] 调用 `remote_wait` 做不超过 10 秒的短观察；确认它不替代完成等待，也不产生后台等待进程。
 - [ ] 用 `remote_output`/`remote_status` 读取输出与状态；触发命令白名单/黑名单拒绝时确认未执行且返回结构化错误；命令策略与高风险审批生效。
 
-**预期证据**：`remote_bash` 返回 JSON、耗时、远端副作用证据、ZCode 工具调用/审批记录、无悬挂 Bash 进程的进程检查结果。  
+**预期证据**：`remote_bash` 返回 JSON、耗时、远端副作用证据、ZCode 工具调用/审批记录、无悬挂 Bash 进程的进程检查结果。\
 **实际记录**：待填写。
 
 ### 2.2 `Stop` 插件 hook
@@ -100,7 +101,7 @@
 - [ ] 当前工作区无绑定、绑定文件无效、输入非法或服务状态不可读时，hook 退出码为 0 且不阻塞主回合、不泄漏凭据。
 - [ ] 确认 hook 不需要工作区信任，且不向项目 `.zcode/config.json` 写入内容。
 
-**预期证据**：hook 输入/输出摘要与退出码、服务 `service.json`/进程 pid、状态目录是否创建、调用耗时。  
+**预期证据**：hook 输入/输出摘要与退出码、服务 `service.json`/进程 pid、状态目录是否创建、调用耗时。\
 **实际记录**：待填写。
 
 ### 2.3 `UserPromptSubmit` 离线恢复提示
@@ -111,7 +112,7 @@
 - [ ] 在有工作时确认能 ensure 共享服务；工作区无绑定或输入无效时输出安全空响应；读取失败时给出“不可据此认定没有未完成任务”的安全降级。
 - [ ] 大量任务/事件/传输时确认输出按预算截断并提示用 `remote_pending`/`remote_service`/`service list` 查询完整列表。
 
-**预期证据**：hook 输出 JSON/文本摘要（脱敏）、服务是否 ensure、离线 SSH 不可达时的结果、截断提示。  
+**预期证据**：hook 输出 JSON/文本摘要（脱敏）、服务是否 ensure、离线 SSH 不可达时的结果、截断提示。\
 **实际记录**：待填写。
 
 ### 2.4 `SessionStart` 开关
@@ -120,7 +121,7 @@
 - [ ] 对绑定开启 `sessionStart` 后触发：注入远端根 `AGENTS.md` 与技能目录元数据（ZCode 额外读取 `.zcode/skills`），只给名称/描述/路径，不预读引用内容；失败/超限可见并给出可读提示。
 - [ ] 多绑定分别开启/关闭时确认只合并启用绑定，总输出受预算限制并带截断标记；关闭后下一次 `SessionStart` 不再注入。
 
-**预期证据**：hook 输出、远端规则/技能列表、开关切换前后对比、失败兜底输出。  
+**预期证据**：hook 输出、远端规则/技能列表、开关切换前后对比、失败兜底输出。\
 **实际记录**：待填写。
 
 ### 2.5 会话去激活后服务继续观察
@@ -129,7 +130,7 @@
 - [ ] 确认任务最终完成并写入完成事件账本、清理 inbox 登记；没有遗留的每任务等待器或孤儿进程。
 - [ ] 检查 `ssh-mcp-job service status` 与 `service list` 中的观察任务、活跃任务与待投递事件状态。
 
-**预期证据**：任务完成时间、`service.json`/`service list` 输出、进程树前后对比、账本事件文件摘要。  
+**预期证据**：任务完成时间、`service.json`/`service list` 输出、进程树前后对比、账本事件文件摘要。\
 **实际记录**：待填写。
 
 ### 2.6 任务完成后的扩展唤醒
@@ -140,7 +141,7 @@
 - [ ] 扩展投递后处理任务并调用 `remote_ack`（单项或 `jobIds` 批量）；确认账本事件转为已确认，之后不再重复唤醒；若任务在完成事件投递前已被确认，确认事件被抑制或确认。
 - [ ] 多次完成/重试场景下确认同一事件不重复发送；`accepted` 回执按 `inputId`/`commandId` 幂等去重。
 
-**预期证据**：会话中收到的唤醒消息原文/摘要、发送时间与合并批次、`service list` 中事件状态（`pending`/`delivered`/`confirmed`）、`remote_pending` 前后变化。  
+**预期证据**：会话中收到的唤醒消息原文/摘要、发送时间与合并批次、`service list` 中事件状态（`pending`/`delivered`/`confirmed`）、`remote_pending` 前后变化。\
 **实际记录**：待填写。
 
 ### 2.7 扩展 `sessions.write` 授权弹窗与拒绝路径
@@ -149,7 +150,7 @@
 - [ ] 拒绝授权或授权被撤销时：确认扩展不崩溃、不阻塞宿主，投递结果为 `not-granted` 类；完成事件继续保留在账本（按有界重试后转 `deferred`），由恢复提示或 `remote_pending`/`service list` 可见。
 - [ ] 重新授权后确认扩展重连/重试可在可投递窗口内补投；已 `unknown` 的投递不自动重发。
 
-**预期证据**：授权弹窗截图/日志、拒绝后的 `service list`/账本事件状态、重新授权后的投递记录。  
+**预期证据**：授权弹窗截图/日志、拒绝后的 `service list`/账本事件状态、重新授权后的投递记录。\
 **实际记录**：待填写。
 
 ### 2.8 冷会话唤醒（此前未验证，必须实测记录）
@@ -158,7 +159,7 @@
 - [ ] **明确记录 ZCode Desktop 4.2.1 是否会将已去激活/未驻留会话 A 重新拉起并产生新一轮处理**；若会，记录新轮输入来源标识、上下文与 `remote_ack` 行为；若不会，记录事件在账本中保留为待恢复，并在下次用户继续会话 A 时由 `UserPromptSubmit` 恢复提示接管。
 - [ ] 该项在此之前没有真实 ZCode 4.2.1 证据，不得依据自动化测试或 4.2.0 源码推定通过；无论结果如何均如实记录版本、时间、会话状态与证据。
 
-**预期证据**：会话 A 状态截图/日志、服务账本事件状态、扩展日志、是否拉起新轮的明确结论。  
+**预期证据**：会话 A 状态截图/日志、服务账本事件状态、扩展日志、是否拉起新轮的明确结论。\
 **实际记录**：待填写（未验证）。
 
 ### 2.9 `root_session_id` 元数据记录
@@ -166,7 +167,7 @@
 - [ ] 在 ZCode Desktop 4.2.1 中观察主会话与子代理调用 `remote_bash`/`remote_workspace` 时 MCP `_meta` 实际携带的字段：是否包含 `session_id`、`root_session_id`、`workspace_path`、`runtime_scope` 以及嵌套 `com.zcode/request-context` 结构。
 - [ ] 记录实现约定：当前插件 MCP 以请求 `session_id` 作为归属，包含子代理调用；**不使用 `root_session_id`**。确认 4.2.1 是否补齐/改变了 `root_session_id` 或会话字段；若实际行为与约定不符，记录差异并作为待评审问题，不临时猜测归属标识。
 
-**预期证据**：脱敏后的 `_meta` 字段记录（至少字段名与示例值）、跨会话拒绝/子代理会话归属结果。  
+**预期证据**：脱敏后的 `_meta` 字段记录（至少字段名与示例值）、跨会话拒绝/子代理会话归属结果。\
 **实际记录**：待填写（待核实 4.2.1 是否补齐该字段）。
 
 ### 2.10 扩展重载、崩溃与重连补投
@@ -175,7 +176,7 @@
 - [ ] 重连后确认可投递事件继续投递；投递前已持久化尝试记录，崩溃/断线后同事件不盲目重发；未确认结果标为待恢复。
 - [ ] 扩展连接失败时按有界退避重连且不创建服务状态目录。
 
-**预期证据**：扩展日志、服务 `service list` 状态变化、重启前后事件只投递一次的证据。  
+**预期证据**：扩展日志、服务 `service list` 状态变化、重启前后事件只投递一次的证据。\
 **实际记录**：待填写。
 
 ### 2.11 插件 hook catalog 冻结与新会话加载
@@ -184,7 +185,7 @@
 - [ ] 确认 `hooks/entry.mjs` 是稳定薄包装器，动态导入 `build/cli/plugin-hook.js`，更新构建无需改写 hook 入口；hook 仅做薄确保/注入，热更新逻辑在 MCP/扩展/服务。
 - [ ] 记录实际 ZCode 4.2.1 的 resident session 行为与生效边界。
 
-**预期证据**：新旧会话 hook 日志/命令列表、修改前后插件清单与构建时间、生效观察。  
+**预期证据**：新旧会话 hook 日志/命令列表、修改前后插件清单与构建时间、生效观察。\
 **实际记录**：待填写。
 
 ### 2.12 插件升级与服务版本切换
@@ -193,7 +194,7 @@
 - [ ] 服务空闲时确认不兼容版本可平滑切换（旧服务优雅退出，新客户端 ensure 启动新版本）；服务忙（活跃任务/即时事件）时确认返回结构化 `SERVICE_VERSION_BUSY`，旧服务排空后退出再切换。
 - [ ] 旧账本事件与旧任务/传输记录在新版本服务下可读，不被静默丢弃或重复执行。
 
-**预期证据**：`ssh-mcp-job service status` 中协议/构建版本、切换前后 `service list`、任务/事件连续性结果。  
+**预期证据**：`ssh-mcp-job service status` 中协议/构建版本、切换前后 `service list`、任务/事件连续性结果。\
 **实际记录**：待填写。
 
 ## 3. 共享等待服务生命周期与安全
@@ -205,7 +206,7 @@
 - [ ] 用 `service ensure --idle-timeout <ms>`（或测试配置）验证可配置窗口；服务退出后状态目录中的任务记录、完成事件与账本保留，下一次 `ensure` 可恢复。
 - [ ] 检查心跳字段（`lastHeartbeatAt`）与状态文件更新，但心跳不错误地延续空闲计时的语义偏差。
 
-**预期证据**：启动/退出时间、`service status` 输出、进程存活检查、退出后状态目录文件清单。  
+**预期证据**：启动/退出时间、`service status` 输出、进程存活检查、退出后状态目录文件清单。\
 **实际记录**：待填写。
 
 ### 3.2 `ssh-mcp-job service` 管理命令
@@ -215,7 +216,7 @@
 - [ ] 验证 `stop` 默认/排空/强制行为：不取消远端任务，保留 inbox 与账本；`--drain` 等待观察中工作完成；`--force` 立即退出但仍保留账本。
 - [ ] 验证 `service reap`：清理过期 `service.json`、死端点、旧版 `waiters/` 等待器记录、陈旧临时文件与失效传输驱动/登记；不删除可恢复记录，不终止存活服务或正在运行的驱动；对 PID 复用给出保护结果而非误杀。
 
-**预期证据**：各命令输出与退出码、`--help` 摘要、状态目录前后变化、无关进程 PID 未被终止的记录。  
+**预期证据**：各命令输出与退出码、`--help` 摘要、状态目录前后变化、无关进程 PID 未被终止的记录。\
 **实际记录**：待填写。
 
 ### 3.3 PID 启动时间保护与残留清理
@@ -224,7 +225,7 @@
 - [ ] 构造死端点/POSIX socket 残留、过期临时文件、旧版等待器进程：确认 `reap` 仅在进程启动时间或命令行归属验证通过时清理；超龄临时文件按阈值清理。
 - [ ] 确认 `service.json` 中 `processStartTime` 为不可比较/缺失时的保守行为（跳过或报告身份不可用，不猜测杀进程）。
 
-**预期证据**：`service reap` JSON 结果中的 `pidReused`/`skipped`/`terminated*` 字段、无关进程仍存活的检查。  
+**预期证据**：`service reap` JSON 结果中的 `pidReused`/`skipped`/`terminated*` 字段、无关进程仍存活的检查。\
 **实际记录**：待填写。
 
 ### 3.4 版本兼容、单例与并发
@@ -233,7 +234,7 @@
 - [ ] 协议版本或构建版本不兼容时：空闲服务收到握手拒绝并优雅退出，客户端重新 ensure 启动兼容版本；忙时拒绝新客户端并返回 `SERVICE_VERSION_BUSY`（带服务版本信息），旧服务排空后切换。
 - [ ] 状态查询/`reap` 对不兼容但存活的旧服务保持只读探测，不因查询意外触发空闲退出。
 
-**预期证据**：并发命令输出、实际服务进程数、版本字段、`SERVICE_VERSION_BUSY`/不兼容错误结构。  
+**预期证据**：并发命令输出、实际服务进程数、版本字段、`SERVICE_VERSION_BUSY`/不兼容错误结构。\
 **实际记录**：待填写。
 
 ### 3.5 服务崩溃/被杀后的恢复
@@ -242,7 +243,7 @@
 - [ ] 确认服务启动时扫描 `inbox/`、任务记录、事件账本与传输登记，核对已有 `jobId` 的远端状态并恢复观察，不重新执行远端命令、不重复生成完成事件。
 - [ ] 服务被杀时处于 `unknown`/未回报的唤醒投递记录转为待恢复，不自动重发；恢复提示与 `service list` 可见。
 
-**预期证据**：杀进程前后 `service status`/`service list`、远端副作用计数、事件 `eventId` 唯一性、恢复后任务终态与 ack 结果。  
+**预期证据**：杀进程前后 `service status`/`service list`、远端副作用计数、事件 `eventId` 唯一性、恢复后任务终态与 ack 结果。\
 **实际记录**：待填写。
 
 ### 3.6 Windows 上脱离服务进程存活
@@ -251,7 +252,7 @@
 - [ ] 在会话去激活、Desktop 关闭、Window Host 重启后观察服务进程与任务/账本；无任务后确认 5 分钟空闲退出；再次使用 CLI/插件能重新拉起。
 - [ ] 记录是否发现上层 Job Object 或其他宿主机制影响 detached 服务存活；此场景真实 ZCode 4.2.1 行为需实测，自动化仅覆盖进程派生参数与契约。
 
-**预期证据**：任务管理器/进程命令行的父子关系与存活时间、Desktop 退出前后 `service status`、空闲退出时间、日志。  
+**预期证据**：任务管理器/进程命令行的父子关系与存活时间、Desktop 退出前后 `service status`、空闲退出时间、日志。\
 **实际记录**：待填写。
 
 ### 3.7 状态目录、权限与敏感信息
@@ -261,7 +262,7 @@
 - [ ] 确认命名管道/UDS 仅当前用户可访问，不监听任何 TCP/HTTP 端口；握手校验每用户令牌、协议/构建版本与客户端类型，未知字段/越权请求被拒绝。
 - [ ] 检查 `service.json`、事件账本、日志与命令行参数中不包含密码、私钥内容、完整敏感命令参数或环境变量；命令预览与摘要均为有界脱敏文本。
 
-**预期证据**：目录树与权限输出、监听端口/管道检查、脱敏抽样输出、恶意/越权握手拒绝结果。  
+**预期证据**：目录树与权限输出、监听端口/管道检查、脱敏抽样输出、恶意/越权握手拒绝结果。\
 **实际记录**：待填写。
 
 ## 4. 传输服务托管
@@ -273,7 +274,7 @@
 - [ ] 服务不可用时确认 MCP 只持久化传输登记并返回可恢复提示（`resumeRequired=true` 等），不悄悄在 MCP 内派生长驱动；后续 hook/CLI ensure 接管。
 - [ ] 确认传输完成不写入扩展唤醒完成事件账本；结果仍需通过 `remote_upload`/`remote_download` 的 `status`/`nextAction`/`ack` 或 CLI `transfer wait/status/ack` 读取与确认。
 
-**预期证据**：`start` 返回、`service status/list` 中的传输摘要、进程检查（无 MCP 子驱动）、MCP 退出后传输进度与最终结果。  
+**预期证据**：`start` 返回、`service status/list` 中的传输摘要、进程检查（无 MCP 子驱动）、MCP 退出后传输进度与最终结果。\
 **实际记录**：待填写。
 
 ### 4.2 Stop/UserPromptSubmit 对待接管传输的恢复
@@ -282,7 +283,7 @@
 - [ ] 触发 `UserPromptSubmit`：确认恢复提示列出待处理 `transferId`/方向/状态/进度/本地与远端路径，并给出 `transfer wait`/`remote_upload`/`remote_download` 的接续与 ack 指引；其他会话/绑定的传输不出现。
 - [ ] 对未完成传输确认不会自动重新 `start`；对 `paused` 保留原编号与数据，解除占用后按原编号恢复。
 
-**预期证据**：hook 输出摘要、服务登记的传输文件、服务 `list`/`status` 变化。  
+**预期证据**：hook 输出摘要、服务登记的传输文件、服务 `list`/`status` 变化。\
 **实际记录**：待填写。
 
 ### 4.3 CLI `transfer` 走服务客户端
@@ -292,7 +293,7 @@
 - [ ] 验证 `transfer pending` 仍离线可读，不创建服务状态、不连 SSH；CLI 服务版本忙/断连返回结构化错误且不本地回退。
 - [ ] 验证既有覆盖/创建/`expectedVersion` 校验、分块与预算参数、本机允许路径边界保持生效。
 
-**预期证据**：各命令标准输出/错误输出与退出码、服务状态/账本变化、离线 pending 检查。  
+**预期证据**：各命令标准输出/错误输出与退出码、服务状态/账本变化、离线 pending 检查。\
 **实际记录**：待填写。
 
 ### 4.4 服务崩溃/重启/停止后的传输恢复
@@ -301,7 +302,7 @@
 - [ ] 服务重启恢复不重复执行已提交块/确认结果；`paused` 元数据与 `retryAfter` 保留，`unknown` 不自动猜测完成。
 - [ ] 运行 `service reap`：清理陈旧/遗留传输驱动与失效登记，不误杀存活服务托管的驱动、存活独立端点或 PID 复用进程，不删除可续传记录；`driverRunning`/`resumeRequired` 等状态一致。
 
-**预期证据**：杀服务/停止前后传输记录、已确认偏移曲线、最终摘要校验、`service reap` 输出与进程存活检查。  
+**预期证据**：杀服务/停止前后传输记录、已确认偏移曲线、最终摘要校验、`service reap` 输出与进程存活检查。\
 **实际记录**：待填写。
 
 ## 5. 非 ZCode 宿主回归
@@ -312,7 +313,7 @@
 - [ ] ZCode 新 setup 不写项目 `.zcode/config.json`，不向 Codex/AGY 注入 ZCode 插件 hook/MCP 条目；迁移只清理归属旧 ZCode 条目，Codex/AGY 文件字节不变。
 - [ ] 检查 AGY 全局插件安装器与既有离线包脚本仍可用；在装有 ZCode 插件的机器上 AGY/Codex 行为不受影响。
 
-**预期证据**：生成文件清单与内容差异、Codex/AGY 恢复钩子输出、AGY 校验结果。  
+**预期证据**：生成文件清单与内容差异、Codex/AGY 恢复钩子输出、AGY 校验结果。\
 **实际记录**：待填写。
 
 ### 5.2 无 ZCode 插件时 CLI 等待仍经共享服务
@@ -321,16 +322,16 @@
 - [ ] 验证 Codex/AGY 恢复钩子/工作区 MCP 仍能离线发现未确认任务与传输；不要求 ZCode Desktop 或扩展在线。
 - [ ] 验证非 ZCode MCP 的旧工作区工具（`--workspace`）与新共享服务协作：传输驱动由服务托管，恢复提示指向正确工具，不要求工作区 hook 信任之外的 ZCode 入口。
 
-**预期证据**：无 ZCode 插件环境下的 CLI 输出/退出码、服务状态、Codex/AGY hook 输出。  
+**预期证据**：无 ZCode 插件环境下的 CLI 输出/退出码、服务状态、Codex/AGY hook 输出。\
 **实际记录**：待填写。
 
 ### 5.3 本地脚本与迁移入口
 
 - [ ] `scripts/setup-workspace.mjs` 的 configure、remove、`--zcode-migration` 预览/按 revision 应用路径与 MCP 工具一致；帮助输出准确。
-- [ ] `scripts/install-agy-plugin.mjs` 与离线打包脚本仍能工作；离线包包含 `.zcode-plugin/`、`.mcp.json`、`marketplace.json`、`hooks/`、`extension/`、完整 `plugin-skills/`，且不包含 `.artifacts`、秘密、profile、缓存与临时文件。
-- [ ] 记录离线包能否作为 ZCode 插件/市场目录被安装（**此路径尚未人工验证**；即使本地文件齐全，也需在真实 ZCode 4.2.1 中尝试安装并记录结果）。
+- [ ] `scripts/install-agy-plugin.mjs` 与离线打包脚本仍能工作；离线根有本地市场与便携运行时，`plugins/ssh-mcp-server/` 有清单、两个 MCP、三个钩子、扩展和 setup 技能；包内不含 `.artifacts`、秘密、profile、缓存与临时文件。
+- [ ] 核对市场 ZIP 与离线插件目录内文件逐项相同；桌面注册、扩展授权与激活需在真实 ZCode 4.2.1 中单独记录。
 
-**预期证据**：脚本帮助/输出、离线包文件树与 MANIFEST、真实插件安装尝试记录。  
+**预期证据**：脚本帮助/输出、离线包文件树与 MANIFEST、真实插件安装尝试记录。\
 **实际记录**：待填写。
 
 ## 6. 自动化已覆盖与仍未验证项
@@ -381,12 +382,40 @@
 - 远端 `remote/` 相对基线 `5e868b5` 零改动；按仓库测试纪律复用 v3.0.0 的 WSL Python 有效记录（AGENTS.md 记载 WSL Python 222 项；该条目未单独列出跳过数），本轮未伪造新的 Python 运行记录，也未宣称真实 CentOS 7 验收通过。
 - 测试结束后检查：未发现残留 `service-host.js`/`transfer-worker.js` 进程；未触碰用户主目录既有状态数据。
 
+### 7.3 交接分支复修（基于 `64f61f9`）
+
+在集成工作树上完成首批修复和 4 轮双轴审查修复，未以先前的通过记录代替新行为测试。针对性日志位于本地 `.artifacts/recheck-*.log`。
+
+| 轮次 | Standards | Spec |
+|---|---|---|
+| 1 | 运行时换代与旧观察租约；传输初始化失败只能由发起方在取得执行权后写入 | 保留下载提交回执时间；排空时允许完成投递；多绑定确认指引带回绑定名 |
+| 2 | 校验中断保留进度；清理跳过不可读和身份变化的记录；列表按帧传输 | 维护不阻塞任务编号返回；非 ZCode 任务隔离；领取唤醒前检查本地确认 |
+| 3 | 启动请求持有租约；版本交接可接续传输；批量认领中途失败回滚 | CLI 启动沿用远端分阶段超时；混合绑定 hook 过滤；同协议旧服务可显式强停 |
+| 4 | 清理竞争者不再按裸 PID 重复终止；状态诊断限量、列表保留明细 | 旧混合任务不误投；敏感命令预览隐藏；已受理启动完成登记；插件 pending 合并本地事件 |
+
+- 第 3 轮集成回归复现旧版排空等待超时；可控时钟复现收件箱扫描先于窗口计时器的交错。改为账本真正离开 pending 后释放租约，相关用例通过（`recheck-r3-expire-durable.log`、`recheck-r4-drain-green.log`）。
+- 第 4 轮后 `npm test`（`recheck-final-full.log`，退出码 1）：669 项，645 通过、21 跳过、3 失败。两项是上述 AGY Lab_1 的父子计数；另一项下载清单测试因墙钟预算在第 3 块前耗尽，尚未进入损坏恢复步骤。
+- 将该测试改为按完成块推进时钟，保留完整性断言并增加清单内容和零重传检查，复现已确认块数不变时残缺尾行未被清理的问题。修复后构建及相关 8 项传输回归通过（`recheck-final-manifest-green.log`，退出码 0），未重复全量。远端 Python 无改动。
+
+### 7.4 Windows x64 预构建分发
+
+- `recheck-zcode-dist-full.log`：674 项，650 通过、21 跳过、3 失败。两个为既有 AGY Lab_1 严格校验及父测试，另一个为 Windows 维护并发测试替换 `maintenance.json` 时出现 EPERM，隔离复测通过（`recheck-zcode-lock-isolated.log`）。
+- 五项分发与安装测试通过。覆盖独立插件双 MCP、钩子、扩展入口、服务启停、回环 SSH 传送辅助脚本、离线市场与市场 ZIP 内容一致、禁用/降级/来源冲突保护及同版本缓存不符。AGY 全局插件离线安装与握手测试通过。桌面验证仍按第 1 节记录。
+- 在 Windows x64 用 `npm.cmd run package:offline` 生成本地候选，解压到含空格和中文的临时路径，使用独立用户目录。启动前 PATH 只含 Windows 和 System32；对 Node 子进程拦截 TCP 连接，安装与本地冒烟未触发该拦截。实际 ZCode 4.2.1 随附 CLI 通过预览、安装、重复运行、缓存清单校验，识别 2 个 MCP、3 个可运行钩子和 1 个技能。
+- 市场 ZIP、解压出的插件与 ZCode 缓存的 53 个文件逐一相同。从缓存执行 setup 配置和工作区绑定查询成功（工作区 20 个工具），3 个钩子和等待服务启停通过。外层原版、setup、工作区 MCP 握手也通过。启动器的子进程用替身验证能解析外层 Node，未启动真实桌面。记录：`.artifacts/distribution-win-x64-preview/` 下的 `build-cmd.log`、`install.log`、`again.log`、`validate-cache.log`、`cache-smoke.log`、`launch-inheritance.log`。
+
+### 7.5 setup 配置技能与连接库
+
+- `recheck-skill-setup-suite.log`：35 项通过。覆盖连接库预览与确认、配置保留、默认路径、凭据不回显与硬链接保护，以及预构建插件从空库到创建绑定、修改策略和会话上下文。Windows 交互终端另以虚拟口令实测，输入未回显，值正确写入隔离 JSON。
+- `recheck-skill-agy.log`：2 项通过，覆盖 AGY 全局插件安装、严格校验和握手。该测试与上文 Lab_1 项目插件的严格校验不同。
+- 前向试用：仅根据插件内技能在隔离目录新建两条 Pageant 连接，列出并保存默认路径。未连接真实服务器。
+
 ## 8. 验收结论（待填写）
 
 | 项目 | 结论 |
 |---|---|
 | 真实 ZCode Desktop 4.2.1（Windows） | 未验收 / 待填写 |
 | CentOS 7 远端 | 未验收 / 待填写 |
-| 代码审查 | 已完成两轴审查（Standards + Spec），发现项由 `bd5d093` 修复并新增 21 项契约测试；修复后全量 640 项 / 617 通过 / 2 既有 AGY 环境基线失败 / 21 跳过 |
-| 合入与发布 | 待进行（版本号保持 3.0.0，未发布） |
+| 代码审查 | 交接后的 4 轮双轴审查修复与回归结果见第 7.3 节；AGY 严格校验仍失败 |
+| 合入与发布 | 见 仓库 CHANGELOG 与 GitHub Release，实机验收单独记录 |
 | 阻塞项与备注 | 待填写 |

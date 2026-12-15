@@ -414,7 +414,7 @@ it('resolves the workspace root from request metadata before environment then cw
   });
 });
 
-it('infers session identity from request metadata, honors explicit overrides and keeps task ownership checks', async () => {
+it('infers session identity from request metadata and only permits a matching or fallback explicit ID', async () => {
   await withFixture('session', async ({ root, connect }) => {
     await writeSsh(root);
     const profilePath = join(root, '.ssh-mcp-workspace.json');
@@ -432,9 +432,11 @@ it('infers session identity from request metadata, honors explicit overrides and
     assert.equal(first.sessionId, 'sess-meta');
     assert.equal(first.jobId, 'job-1');
 
-    // Explicit sessionId overrides request metadata.
+    const conflict = await client.callTool({ name: 'remote_bash',
+      arguments: { intent: 'blocked', command: 'echo blocked', sessionId: 'sess-explicit' }, _meta: meta });
+    expectError(conflict, 'SESSION_SCOPE_MISMATCH');
     const explicit = await client.callTool({ name: 'remote_bash',
-      arguments: { intent: 'second', command: 'echo two', sessionId: 'sess-explicit' }, _meta: meta });
+      arguments: { intent: 'second', command: 'echo two', sessionId: 'sess-explicit' } });
     assert.equal(explicit.isError, undefined, explicit.content?.[0]?.text);
     const second = parseResult(explicit);
     assert.equal(second.sessionId, 'sess-explicit');
@@ -474,11 +476,10 @@ it('infers session identity from request metadata, honors explicit overrides and
       expectError(reply, 'TASK_SCOPE_MISMATCH');
     }
 
-    // Explicit sessionId also overrides metadata for ownership checks.
-    const status = await client.callTool({ name: 'remote_status',
-      arguments: { jobId: 'job-1', sessionId: 'sess-meta' }, _meta: otherMeta });
-    assert.equal(status.isError, undefined, status.content?.[0]?.text);
-    assert.equal(parseResult(status).state, 'running');
+    for (const name of ['remote_status', 'remote_output', 'remote_cancel', 'remote_ack']) {
+      const reply = await client.callTool({ name, arguments: { jobId: 'job-1', sessionId: 'sess-meta' }, _meta: otherMeta });
+      expectError(reply, 'SESSION_SCOPE_MISMATCH');
+    }
   });
 });
 
@@ -619,6 +620,13 @@ it('remote_bash preserves jobId on start errors, reports inbox failures without 
       _meta: { session_id: 'sess-unconfirmed', workspace_path: root } });
     const body = expectError(reply, 'START_UNCONFIRMED');
     assert.equal(body.jobId, 'job-1');
+    const inbox = join(root, 'service-state', 'inbox');
+    const files = await readdir(inbox);
+    assert.equal(files.length, 1);
+    const registration = JSON.parse(await readFile(join(inbox, files[0]), 'utf8'));
+    assert.equal(registration.jobId, body.jobId);
+    assert.equal(registration.intent, 'lost response');
+    assert.equal(registration.sessionId, 'sess-unconfirmed');
     assert.equal(typeof body.message, 'string');
     assert.equal(body.retriable, false);
   });
@@ -647,6 +655,50 @@ it('remote_bash preserves jobId on start errors, reports inbox failures without 
     assert.equal(allowed.isError, undefined, allowed.content?.[0]?.text);
     assert.equal(parseResult(allowed).jobId, 'job-1');
     assert.deepEqual((await readLog(logFile)).map(call => call.action), ['task_register', 'task_start']);
+  });
+});
+
+it('remote_pending merges scoped recovery events offline, including event-only results, without reviving acked jobs', async () => {
+  const { writeEvent, offlineTask } = await import('./fixtures/plugin-hooks.mjs');
+  await withFixture('pending-ledger', async ({ root, connect }) => {
+    await writeSsh(root);
+    const name = '.ssh-mcp-workspace.json';
+    await writeProfile(root, name, profile({}));
+    const path = join(root, name);
+    const stateDir = join(root, 'service-state');
+    const config = await loadWorkspaceConfig(path);
+    for (const jobId of ['duplicate', 'acked']) await offlineTask(path, { jobId });
+    await writeFile(join(identityStateDirectory(config.localStateDir, config.identity), 'tasks', 'acked', 'ack.json'),
+      JSON.stringify({ jobId: 'acked', acknowledgedAt: new Date().toISOString() }));
+    for (const jobId of ['duplicate', 'acked', 'only-event']) {
+      await writeEvent(stateDir, path, { jobId, delivery: { status: 'deferred', attempts: 1 } });
+    }
+    await writeEvent(stateDir, path, { jobId: 'other', sessionId: 'other' });
+    await writeEvent(stateDir, path, { jobId: 'foreign', bindingName: 'foreign' });
+    await writeEvent(stateDir, path, { jobId: 'confirmed', delivery: { status: 'confirmed', attempts: 1 } });
+    const client = await connect();
+    const reply = await client.callTool({ name: 'remote_pending', arguments: { sessionId: 'session-own' } });
+    const jobs = parseResult(reply).tasks;
+    assert.deepEqual(jobs.map(t => t.jobId).sort(), ['duplicate', 'only-event']);
+    assert.ok(jobs.every(t => t.deliveryStatus === 'deferred' && t.eventId && t.state === 'exited'));
+    await assert.rejects(access(join(stateDir, 'service.json')), { code: 'ENOENT' });
+  });
+});
+
+it('picks up same-path binding replacements and changed SSH allowlists on the next request', async () => {
+  await withFixture('changed', async ({ root, connect }) => {
+    await writeSsh(root);
+    const file = '.ssh-mcp-workspace.json';
+    await writeProfile(root, file, profile({ remoteRoot: '/first' }));
+    const client = await connect({ preload: await writePreload(root, genericCallPreload()) });
+    const _meta = { session_id: 's', workspace_path: root };
+    const workspace = async () => parseResult(await client.callTool({ name: 'remote_workspace', arguments: {}, _meta })).request;
+    assert.equal((await workspace()).workspaceRoot, '/first');
+    await writeProfile(root, file, profile({ remoteRoot: '/second' }));
+    assert.equal((await workspace()).workspaceRoot, '/second');
+    await writeSsh(root, { conn: { host: '127.0.0.2', port: 1, username: 'tester',
+      password: fixturePassword, allowedRemotePaths: ['/changed'] } });
+    assert.deepEqual((await workspace()).allowedRemotePaths, ['/changed']);
   });
 });
 

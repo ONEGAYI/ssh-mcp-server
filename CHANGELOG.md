@@ -11,7 +11,7 @@
 **插件全局工作区 MCP 与 `remote_bash`**（[#63](https://github.com/ONEGAYI/ssh-mcp-server/issues/63)）
 
 - `.mcp.json` 新增插件全局 `ssh-mcp-workspace`（`build/core/plugin-workspace-server.js`），按工作区发现 `.ssh-mcp-workspace.json` / `.ssh-mcp-workspace.<名称>.json`，多绑定通过 `remote_bindings` 与 `binding` 参数选择并拒绝歧义；旧 `--workspace` 服务保留给 Codex/AGY 与未迁移旧项目。
-- 新增主入口工具 `remote_bash`：第一参数 `intent`、第二参数 `command`，会话身份默认由请求 `_meta.session_id` 推断（包括子代理调用，不读取 `root_session_id`），`sessionId` 仅作显式覆盖；登记并启动持久任务后立即返回 `jobId` 与 `state=starting`，写入共享服务观察登记并返回登记/服务状态与失败 warning；保持命令白名单/黑名单、高风险注解（`readOnlyHint=false`、`destructiveHint=true`）与宿主审批。
+- 新增主入口工具 `remote_bash`：第一参数 `intent`、第二参数 `command`，会话身份默认由请求 `_meta.session_id` 推断（包括子代理调用，不读取 `root_session_id`），`sessionId` 仅在宿主缺失时补充、与宿主冲突时拒绝；登记并启动持久任务后立即返回 `jobId` 与 `state=starting`，写入共享服务观察登记并返回登记/服务状态与失败 warning；保持命令白名单/黑名单、高风险注解（`readOnlyHint=false`、`destructiveHint=true`）与宿主审批。
 - 新增只读 `remote_service`（`status`/`list`），既有工具支持会话推断与可选 `binding`，插件工具定义保持 20 KiB 预算；更新 `remote_help`、CLI 帮助与旧工作区指引，明确插件优先路径与旧项目/Codex/AGY 边界。
 
 **插件级 hook**（[#66](https://github.com/ONEGAYI/ssh-mcp-server/issues/66)）
@@ -41,7 +41,15 @@
 **文档、离线打包与验收清单**（[#70](https://github.com/ONEGAYI/ssh-mcp-server/issues/70)）
 
 - 更新 `README.md`、`docs/design/usage.md`、`plugin-skills/setup/SKILL.md`、`AGENTS.md`、规格与票据状态，新增 `docs/design/plugin-wake-service-acceptance.md`（真实 ZCode Desktop 4.2.1 / CentOS 7 验收步骤、证据栏、自动化覆盖与未验证项）。
-- `scripts/package-offline.mjs` 纳入 `.zcode-plugin/`、`.mcp.json`、`marketplace.json`、`hooks/`、`extension/` 与完整 `plugin-skills/`，并过滤 `.artifacts`、缓存、临时文件、profile 与连接配置；离线包可作为插件/市场源目录候选，真实 ZCode 插件安装待人工验收。
+- ZCode `setup` 技能支持从零建库与多项目复用，按需引导多绑定、配额、会话规则、迁移和排障。新增本机连接库管理脚本，修改前预览、校验版本，密码与密钥口令仅由用户在交互终端输入。默认路径助手不回显配置解析错误中的原文，拒绝将连接库覆盖为默认路径记录。
+- Windows x64 离线包根目录提供本地市场与 `ZCode-Offline.cmd`。插件在构建机内联 JS 依赖，安装不运行 npm；便携 Node 仅留在外层，由启动器提供给新进程，不修改系统 PATH。安装器会检查市场来源、禁用状态、版本、注册结果和缓存内容。
+- `scripts/package-offline.mjs --market-output` 可将同一预构建目录封装为 ZCode 市场 ZIP，生成带 SHA-256 的候选清单。仓库市场仍指向源码，待成品验收和对应版本资产发布后再切换。
+
+### 交接后复修
+
+- 重新核对绑定配置和宿主归属；修复具名绑定的观察登记、启动回执丢失后的核对及离线完成事件恢复。敏感命令预览不再原样发送。
+- 修复旧版排空、强制停止、并发清理及大账本查询。下载停服后按原编号接续，确认前可补交远端完成状态；修复残缺的分块清单尾行。
+- 4 轮双轴审查与后续回归结果见[验收记录第 7.3 节](docs/design/plugin-wake-service-acceptance.md#73-交接分支复修基于-64f61f9)。
 
 ### 兼容与升级注意
 
@@ -53,7 +61,7 @@
 ### 验证状态
 
 - 本地构建：`npm run build` 退出码 0。
-- 本地全量（审查修复后最终记录，提交 `bd5d093`）：`npm test` 共 640 项（617 通过 / 2 失败 / 21 环境跳过，VM 门控套件因未设置 `SSH_MCP_TEST_WORKSPACE` 跳过）。2 项失败为已知 AGY `--strict` 环境基线条目（`test/agy-integration.test.js` 的 `Lab_1` 父子计数）；此前一次并行高负载时序抖动（`test/wait-service-drain.test.js`）单独重跑 6/6 通过，最终全量未复现；未修改断言、未跳过。审查修复新增 21 项契约测试全部通过；既有离线包 AGY 安装/MANIFEST/握手冒烟测试通过；`node --check scripts/package-offline.mjs` 退出码 0。
+- 前次本地全量（提交 `bd5d093`）：`npm test` 共 640 项（617 通过 / 2 失败 / 21 环境跳过，VM 门控套件因未设置 `SSH_MCP_TEST_WORKSPACE` 跳过）。2 项失败为已知 AGY `--strict` 环境基线条目（`test/agy-integration.test.js` 的 `Lab_1` 父子计数）；此前一次并行高负载时序抖动（`test/wait-service-drain.test.js`）单独重跑 6/6 通过，最终全量未复现；未修改断言、未跳过。审查修复新增 21 项契约测试全部通过；既有离线包 AGY 安装/MANIFEST/握手冒烟测试通过；`node --check scripts/package-offline.mjs` 退出码 0。
 - 远端 Python：`remote/` 零变更，按仓库测试纪律复用 v3.0.0 的 WSL Python 222 项有效记录，本轮未伪造新运行记录。
 - 仍未验证：真实 ZCode Desktop 4.2.1 插件安装/构建/审批/会话元数据（含 `root_session_id` 是否补齐）、冷会话唤醒、扩展 `sessions.write` 授权与来源展示、Windows 脱离服务存活、插件升级热更新、真实 CentOS 7 端到端操作与真实 Windows ACL；代码审查已完成（发现项由 `bd5d093` 修复），合入与发布待后续。证据日志路径与失败明细见 `docs/design/plugin-wake-service-acceptance.md` 第 7 节。
 

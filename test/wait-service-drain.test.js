@@ -397,6 +397,92 @@ it('reuses a compatible service and switches an idle incompatible service via en
   });
 });
 
+it('an accepted start keeps its lease across the idle deadline until observation takes over', async () => {
+  await withRoot('start-lease', async ({ root }) => {
+    const profilePath = await writeWorkspace(root);
+    const remote = fakeRemote();
+    const { createRuntime } = runtimeFactory(remote);
+    const stateDir = join(root, 'service');
+    const clock = fakeClock();
+    let release, entered;
+    const blocked = new Promise(resolve => { release = resolve; });
+    const starting = new Promise(resolve => { entered = resolve; });
+    const service = new WaitService({
+      stateDir, clock, idleTimeoutMs: 100, processStartTime: 'test:starting',
+      taskRuntimeFactory: async path => {
+        const runtime = await createRuntime(path);
+        return { ...runtime, async start(request) { entered(); await blocked; return runtime.tasks.start(request); } };
+      },
+    });
+    await service.start();
+    const client = await connectWaitService({ stateDir, clientType: 'cli' });
+    try {
+      const result = client.startTask({ profilePath, sessionId: 'sess-1', command: 'echo ok' });
+      await starting;
+      clock.advance(101);
+      await assert.rejects(connectWaitService({ stateDir, clientType: 'cli', buildVersion: 'replacement' }),
+        { code: 'SERVICE_VERSION_BUSY' });
+      release();
+      assert.equal((await result).jobId, 'job-1');
+      assert.equal((await client.status()).observedTasks, 1);
+    } finally { release(); client.close(); await service.stop({ force: true }); }
+  });
+});
+
+it('drain exits when inbox maintenance expires the last event before the window timer runs', async () => {
+  await withRoot('drain-expiry', async ({ root }) => {
+    const profilePath = await writeWorkspace(root);
+    const remote = fakeRemote();
+    const { record } = await startLocalTask(profilePath, remote);
+    const stateDir = join(root, 'service');
+    const clock = fakeClock();
+    let elapsed = 0;
+    const service = new WaitService({
+      stateDir, buildVersion: 'prior', processStartTime: 'test:drain-expiry',
+      clock: { ...clock, now: () => clock.now() + elapsed },
+      observation: observationOptions(runtimeFactory(remote).createRuntime, { deliveryWindowMs: 2000 }),
+    });
+    await writeTaskObservationRegistration(registrationFor(profilePath, record), { stateDir });
+    try {
+      await service.start();
+      await assert.rejects(ensureWaitService({ stateDir }), { code: 'SERVICE_VERSION_BUSY' });
+      remote.complete(record.jobId, { completedAt: clock.now() / 1000 });
+      await waitUntil(() => service.status.observedTasks === 0 && service.status.pendingEvents === 1);
+      elapsed = 3000; // Advance wall time without firing the clock's timeout callback.
+      await waitUntil(async () => (await readCompletionEvents({ stateDir })).events[0]?.delivery.status === 'deferred');
+      await waitUntil(async () => !(await probeWaitServiceEndpoint(service.paths.endpoint, 100)), 1500);
+    } finally { await service.stop({ force: true }); }
+  });
+});
+
+it('a draining version leaves late inbox registrations for the replacement service', async () => {
+  await withRoot('version-handoff', async ({ root }) => {
+    const profilePath = await writeWorkspace(root);
+    const remote = fakeRemote();
+    const first = await startLocalTask(profilePath, remote);
+    const late = await startLocalTask(profilePath, remote);
+    const stateDir = join(root, 'service');
+    const { createRuntime } = runtimeFactory(remote);
+    const service = new WaitService({ stateDir, buildVersion: 'prior', processStartTime: 'test:prior',
+      observation: observationOptions(createRuntime, { inboxScanIntervalMs: 10, deliveryWindowMs: 80 }) });
+    await writeTaskObservationRegistration(registrationFor(profilePath, first.record), { stateDir });
+    try {
+      await service.start();
+      await assert.rejects(ensureWaitService({ stateDir }), { code: 'SERVICE_VERSION_BUSY' });
+      await writeTaskObservationRegistration(registrationFor(profilePath, late.record), { stateDir });
+      remote.complete(first.record.jobId);
+      await waitUntil(async () => (await readCompletionEvents({ stateDir })).events[0]?.delivery.status === 'deferred');
+      assert.equal(service.status.observedTasks, 0);
+      assert.equal((await readdir(join(stateDir, 'inbox'))).length, 1);
+    } finally { await service.stop({ force: true }); }
+    const next = new WaitService({ stateDir, processStartTime: 'test:next', observation: observationOptions(createRuntime) });
+    try {
+      await next.start();
+      await waitUntil(async () => (await next.list()).tasks.some(t => t.jobId === late.record.jobId));
+    } finally { await next.stop({ force: true }); }
+  });
+});
+
 it('keeps a busy incompatible service alive, returns SERVICE_VERSION_BUSY, drains after immediate events and hands off to the new version', async () => {
   await withRoot('drain-busy', async ({ root }) => {
     const profilePath = await writeWorkspace(root, { profile: { workspaceId: 'ws-busy' } });
@@ -430,7 +516,8 @@ it('keeps a busy incompatible service alive, returns SERVICE_VERSION_BUSY, drain
       await oldService.start();
       await waitUntil(async () => {
         const status = await oldService.status;
-        return status.observedTasks === 1 && status.activeTasks === 1;
+        return status.observedTasks === 1 && status.activeTasks === 1
+          && (await oldService.list()).tasks[0]?.state === 'running';
       });
       await assert.rejects(
         ensureWaitService({ stateDir }),

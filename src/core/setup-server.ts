@@ -427,7 +427,7 @@ export async function configureFromTool(input: SetupInput, defaultSshConfigFile?
   const integration = await setupWorkspaceIntegration({ ...profile, localRoot, workspaceId, profilePath }, true);
   return { status: "configured", localRoot, profilePath, serverName: integration.serverName,
     directoryScope: input.directoryScope === "unrestricted" ? "unrestricted" : "restricted",
-    hooksInstalled: false, pluginManaged: true, sshVerified: false,
+    hooksInstalled: integration.hooksInstalled, pluginManaged: integration.pluginManaged, sshVerified: false,
     zcode: integration.zcode,
     ...(integration.legacyDocs ? { legacyDocs: integration.legacyDocs } : {}),
     instructions: integration.note + " Guidance lives in the plugin workspace MCP's remote_help tool; legacy markdown files configure used to write are reclaimed and reported in legacyDocs when they still match known generated text. ZCode tools and session recovery are provided by the plugin's global MCP and hooks; after the plugin is installed, use remote_bash/remote_workspace and remote_help. Call remote_setup again with a new bindingName whenever the user wants another remote target in this project." };

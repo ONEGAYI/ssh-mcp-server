@@ -2,11 +2,10 @@
  * Tracked ZCode extension entry for ssh-mcp-server.
  *
  * The host requires `extension.main` to exist in the installed plugin root.
- * `build/` is gitignored and produced by the plugin setup skill, so this pure
- * ESM wrapper is always present and dynamically imports the compiled entry
- * `../build/extension/main.js`.
+ * The prebuilt market includes build/extension/main.js. In a source checkout
+ * this ESM wrapper also exists before the developer build is available.
  *
- * When the build output is missing (fresh install before `npm run build`),
+ * When the build output is missing,
  * the wrapper logs a diagnostic and retries the import with bounded
  * exponential backoff while the extension remains active. It never calls
  * `process.exit`.
@@ -124,7 +123,7 @@ export function createExtensionEntry(options = {}) {
       const delay = retryDelayMs;
       logForContext(
         'warn',
-        `ssh-mcp extension build output is not ready (${errorMessage(error)}); retrying in ${delay}ms. Run the plugin setup skill to build.`,
+        `ssh-mcp extension build output is not ready (${errorMessage(error)}); retrying in ${delay}ms. Run the plugin setup skill to check the installed files.`,
       );
       scheduleRetry(gen);
       return;

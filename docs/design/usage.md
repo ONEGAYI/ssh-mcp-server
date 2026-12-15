@@ -1,6 +1,6 @@
 # SSH 远端工作区使用与验收
 
-本文档面向 Windows 上的 ZCode（插件优先主流程）、Codex 与 Antigravity（AGY）提供 SSH 远端文件工具、持久命令任务与可续传传输的使用和验收口径。源码与文档维护于 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server)。ZCode 插件化共享等待服务、扩展唤醒、插件级 hook、传输服务托管与 `migrate_zcode` 迁移已在集成分支 `feat/plugin-wake-service` 实现（#62–#70），本地自动化回归完成，两轴代码审查已完成且发现项由 `bd5d093` 修复；**真实 ZCode Desktop 4.2.1（Windows 本机）与 CentOS 7 人工验收、合入 main 与发布仍待后续**（版本号保持 3.0.0）。真实验收步骤见 [plugin-wake-service-acceptance.md](plugin-wake-service-acceptance.md)。
+本文档面向 Windows 上的 ZCode（插件优先主流程）、Codex 与 Antigravity（AGY）提供 SSH 远端文件工具、持久命令任务与可续传传输的使用和验收口径。源码与文档维护于 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server)。新版已集成共享等待服务、扩展唤醒、插件级 hook、传输服务托管与 `migrate_zcode`（#62–#70）。真实桌面与 CentOS 7 验收步骤见 [plugin-wake-service-acceptance.md](plugin-wake-service-acceptance.md)。
 
 ## 运行条件
 
@@ -13,7 +13,9 @@
 
 ### ZCode 插件（推荐主流程）
 
-仓库根即 ZCode 插件根（`.zcode-plugin/plugin.json` + 根级 `marketplace.json`）。从 git 市场/插件市场安装插件，或使用包含插件文件的离线包目录（真实 ZCode Desktop 4.2.1 安装/授权流程待人工验收），然后在新任务中运行 `setup` 技能完成 `npm install`、`npm run build` 与版本冒烟。
+Windows x64 优先完整解压离线包到固定目录，退出 ZCode（含托盘）后双击 `ZCode-Offline.cmd`，确认安装并在新会话中调用 `remote_setup`。本地市场指向 `plugins/ssh-mcp-server/`，插件内联 JS 依赖，外层提供便携 Node。启动器只修改新进程的 PATH；若系统没有 Node，每次均从启动器打开桌面。只有开发者源码安装需要按 `plugin-skills/setup/development.md` 构建，不适合离线主机。
+
+首次使用可说：“用 setup 帮我接入 Linux，没有连接库就引导我创建。”技能在 `plugin-skills/setup/`，按需读取 `references/` 下的连接、绑定、策略、会话上下文、迁移与排障指引。连接库与项目绑定是两件事：`scripts/manage-connections.mjs` 在本机创建、追加、列出、改用途或移除库条目；`remote_setup` 负责项目引用和工作区设置。更改库条目需先预览，再带本次 revision 确认。多硬链接文件仅可列出，不自动改写。使用密码时由用户在独立终端输入，口令明文保存在本机 JSON，建议优先使用 agent。
 
 插件全局提供 `ssh-mcp-setup` 与 `ssh-mcp-workspace`（`.mcp.json`）：
 
@@ -27,7 +29,7 @@
 
 ### 手工 setup MCP（离线包 / Codex / AGY / 旧项目）
 
-使用离线包但暂不安装 ZCode 插件、或接入 Codex/AGY、或尚未迁移的旧项目时，可按原方式只添加一个 setup 服务。以下示例假设解压后的根目录为 `D:/Tools/ssh-mcp`，其中包含 runtime、build 和 examples。
+Codex/AGY 或已有工作区 MCP 的旧项目可以单独添加 setup 服务。新 ZCode 项目仅添加 setup 只能管理绑定，日常工具和唤醒需要完整插件。以下示例假设解压后的根目录为 `D:/Tools/ssh-mcp`，其中包含 runtime、build 和 examples。
 
 在 ZCode/Codex/AGY 的 MCP 配置（ZCode 为设置 → MCP 服务 → 完整配置）中导入 [examples/mcp-setup.json](../../examples/mcp-setup.json)，按实际解压位置修改两处路径：
 
@@ -194,7 +196,7 @@ node build/cli/job.js doctor --workspace D:/RemoteWork/example/.ssh-mcp-workspac
 
 ### ZCode 插件模式与旧工作区差异
 
-- ZCode 插件全局工作区 MCP（`ssh-mcp-workspace`）暴露 `remote_bash`、`remote_bindings`、`remote_service`、`remote_help` 与受保护文件/任务/传输工具；会话身份默认由请求 `_meta.session_id` 推断（含子代理，不读取 `root_session_id`），`sessionId` 仅作显式覆盖。旧工作区 MCP（Codex/AGY/未迁移旧项目）继续要求恢复钩子提供的真实 `sessionId`。
+- ZCode 插件全局工作区 MCP（`ssh-mcp-workspace`）暴露 `remote_bash`、`remote_bindings`、`remote_service`、`remote_help` 与受保护文件/任务/传输工具；会话身份默认由请求 `_meta.session_id` 推断（含子代理，不读取 `root_session_id`），`sessionId` 仅在宿主未提供时补充，冲突会被拒绝。旧工作区 MCP（Codex/AGY/未迁移旧项目）继续要求恢复钩子提供的真实 `sessionId`。
 - ZCode 远端命令统一使用 `remote_bash`（第一参数 `intent`，第二参数 `command`）：登记并启动持久任务后立即返回 `jobId` 与 `state=starting`，不阻塞主回合，不写观察进程；共享等待服务观察任务，插件扩展按 2 秒合并窗经 `sessions.sendToSession` 唤醒原会话。处理结果后 `remote_ack`（多项 `jobIds` 批量），`remote_wait` 仅作最多 10 秒短观察。
 - 多绑定用 `remote_bindings` 查看列表，需要选择的工具传 `binding`（绑定名或 workspaceId）；`remote_service` 只读查询服务 `status`/`list`，服务写操作只经 CLI `ssh-mcp-job service ensure|status|list|stop|reap`。
 - 插件 `Stop`/`UserPromptSubmit` hook 在有待处理任务/登记/事件/传输时 ensure 共享服务；`UserPromptSubmit` 离线注入恢复上下文（不连 SSH）；`SessionStart` 复用 `sessionStart` 开关默认关闭。
@@ -415,9 +417,9 @@ node build/cli/job.js cleanup --workspace <配置文件> --session manual-mainte
 在联网 Windows 完成依赖安装、构建与测试后：
 
 ```powershell
-node scripts/package-offline.mjs --output D:/Packages/ssh-mcp-windows-preview
+npm.cmd run package:offline -- --output D:/Packages/ssh-mcp-windows-preview --market-output D:/Packages/zcode-preview
 ```
 
-输出目录包含当前 Windows Node 运行时、已安装依赖、构建代码、Python 辅助文件、接入脚本、ZCode 插件文件（`.zcode-plugin/`、`.mcp.json`、`marketplace.json`、`hooks/`、`extension/`、完整 `plugin-skills/`）和文档。为避免迁移时遗漏间接依赖，预览包包含当前 node_modules 的开发依赖；过滤 `.artifacts`、缓存、临时文件、SSH 配置、凭据、工作区 profile 与连接配置，不复制测试产物。MANIFEST.json 提供每个文件的 SHA-256。
+离线目录根是本地市场，含 Windows Node、独立入口所需生产依赖、文档和 `MANIFEST.json`。ZCode 仅缓存 `plugins/ssh-mcp-server/`。保留解压目录，升级时备份旧目录并将新版放到原路径，避免覆盖混装。指定 `--market-output` 时，另一个目录只保存同一插件的原生 ZIP 与在线市场候选清单，不能作为本地市场使用。
 
-将目录复制到相同架构的内网 Windows 后，可用 `runtime/node.exe scripts/setup-workspace.mjs ... --apply` 重新生成路径，或作为 ZCode 插件/市场源目录的候选尝试安装（真实 ZCode Desktop 4.2.1 从离线包安装插件待人工验收）；打包目录不要求 npm install。Linux 端依然需要已有 Python 3.6+；当前未提供自带 Python 的发行物。
+找不到 ZCode 时，使用 `runtime/node.exe scripts/zcode-offline.mjs --desktop "D:/Apps/ZCode/ZCode.exe"` 预览，再加 `--install --launch` 确认安装并启动。若现有市场来源不同、插件被禁用或版本更高，请先核对原安装，脚本不会自动替换。Codex、AGY 或旧项目仍可用 `runtime/node.exe scripts/setup-workspace.mjs ... --apply` 生成路径。Linux 端需要已有 Python 3.6+。

@@ -16,6 +16,7 @@ import {
   waitServicePaths,
   WaitServiceError,
   WAIT_SERVICE_TEMP_MAX_AGE_MS,
+  WAIT_SERVICE_PROTOCOL_VERSION,
   type ProcessCommandLineQuery,
   type ProcessStartTimeQuery,
   type WaitServiceClientType,
@@ -395,11 +396,8 @@ export async function ensureWaitService(options: WaitServiceEnsureOptions = {}):
   // another instance won; otherwise it could bind later once the winner stops.
   const stopContender = (winnerPid?: number) => {
     if (!child || (winnerPid !== undefined && child.pid === winnerPid)) return;
-    const pid = child.pid;
-    try { child.kill(); } catch { /* already exited */ }
-    if (pid !== undefined) {
-      try { process.kill(pid); } catch { /* already exited */ }
-    }
+    if (child.exitCode !== null || child.signalCode !== null || child.killed || childExitCode !== undefined) return;
+    try { child.kill(); } catch { /* the process handle already closed */ }
   };
   const spawnHost = () => {
     const args = [...process.execArgv, hostEntrypoint(), "--state-dir", paths.stateDir];
@@ -481,7 +479,15 @@ export async function stopWaitService(options: WaitServiceStopOptions = {}): Pro
   const drain = options.drain === true;
   let client;
   try {
-    client = await connectWaitService(clientOptions(options, "cli"));
+    const settings = clientOptions(options, "cli");
+    const registry = force ? await readWaitServiceRegistry(paths.registryPath) : undefined;
+    const expected = registry?.status === "valid" && registry.registry.protocolVersion === WAIT_SERVICE_PROTOCOL_VERSION
+      ? registry.registry : undefined;
+    client = await connectWaitService(expected ? { ...settings, buildVersion: expected.buildVersion } : settings);
+    if (expected && (client.hello.serviceId !== expected.serviceId || client.hello.pid !== expected.pid)) {
+      client.close();
+      throw new WaitServiceError("SERVICE_CHANGED", "The service changed during stop; check status before retrying");
+    }
   } catch (error) {
     if (isUnavailable(error)) {
       return { running: false, stopped: false, forced: force, drained: drain };
@@ -714,8 +720,15 @@ async function cleanupReapTransfer(
       record = parsed as Record<string, unknown>;
       recordReadable = true;
     }
+    if (!recordReadable || record?.transferId !== transferId || record.workspaceId !== config.workspaceId) {
+      result.skipped.push(`transfer-record-invalid:${transferId}`);
+      return;
+    }
   } catch (error) {
-    if (!isMissingError(error)) record = null;
+    if (!isMissingError(error)) {
+      result.skipped.push(`transfer-record-unreadable:${transferId}`);
+      return;
+    }
   }
   const state = typeof record?.state === "string" ? record.state : undefined;
   const terminal = state !== undefined && REAP_TERMINAL_TRANSFER_STATES.has(state);
@@ -726,14 +739,20 @@ async function cleanupReapTransfer(
     const parsed = JSON.parse(await readFile(join(base, "driver.json"), "utf8"));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) driver = parsed as Record<string, unknown>;
   } catch (error) {
-    if (!isMissingError(error)) driver = null;
+    if (!isMissingError(error)) {
+      result.skipped.push(`transfer-driver-unreadable:${transferId}`);
+      return;
+    }
   }
   const driverError = driver?.error as { phase?: unknown } | undefined;
   const paused = driver !== null && recordReadable && !terminal && !unknown && !expired
     && driverError?.phase === "transfer-state";
   let endpointLive = false;
   try { endpointLive = await transferDriverRunning(config.identity, transferId); }
-  catch { endpointLive = false; }
+  catch {
+    result.skipped.push(`transfer-driver-unreachable:${transferId}`);
+    return;
+  }
   if (endpointLive) {
     // A live driver endpoint (service-managed or legacy) is never killed or deleted.
     await cleanupTransferTempFiles(base, maxAgeMs, transferId, result);
@@ -845,6 +864,11 @@ async function reapTransfers(
     }
     if (config.workspaceId !== registration.workspaceId) {
       result.skipped.push(`transfer-workspace-mismatch:${transferId}`);
+      continue;
+    }
+    const currentDir = join(identityStateDirectory(config.localStateDir, config.identity), "transfers", transferId);
+    if (registration.transferDirectory && profileKey(currentDir) !== profileKey(registration.transferDirectory)) {
+      result.skipped.push(`transfer-directory-mismatch:${transferId}`);
       continue;
     }
     processed.add(targetKey(registration.profilePath, transferId));
@@ -992,7 +1016,23 @@ export async function reapWaitService(options: WaitServiceReapOptions = {}): Pro
     }
     try {
       if (lock) {
+        // An ensure may have published a fresh registry between the optimistic
+        // probe and lock acquisition. Never treat that winning instance as stale.
         const read = await readWaitServiceRegistry(paths.registryPath);
+        const changed = read.status === "valid"
+          && (read.registry.serviceId !== liveServiceId || read.registry.pid !== liveServicePid);
+        if (await probeWaitServiceEndpoint(paths.endpoint, 400)) {
+          result.running = true;
+          if (read.status === "valid") {
+            result.serviceId = liveServiceId = read.registry.serviceId;
+            liveServicePid = read.registry.pid;
+          }
+          return result;
+        }
+        if (changed) {
+          result.skipped.push("registry-changed");
+          return result;
+        }
         if (read.status === "valid") {
           const registry = read.registry;
           const alive = isProcessAlive(registry.pid);

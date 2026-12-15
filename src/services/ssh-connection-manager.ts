@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { loadSsh2, loadSocks } from "./ssh-libraries.cjs";
 import type { Client, ClientChannel, SFTPWrapper, Stats } from "ssh2";
 import {
   SSHConfig,
@@ -1162,7 +1163,7 @@ export class SSHConnectionManager {
   }
 
   private createClient(): Client {
-    const { Client } = require("ssh2") as typeof import("ssh2");
+    const { Client } = loadSsh2();
     return new Client();
   }
 
@@ -1238,7 +1239,7 @@ export class SSHConnectionManager {
     proxyUrl: URL,
     config: SSHConfig,
   ): Promise<Duplex> {
-    const { SocksClient } = require("socks") as typeof import("socks");
+    const { SocksClient } = loadSocks();
     const proxyHost = normalizeUrlHostname(proxyUrl.hostname);
     const proxyPort = parseProxyPort(proxyUrl);
     if (!proxyHost) {

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { identityStateDirectory, loadWorkspaceConfig } from "../config/workspace.js";
+import { canWakeZcode, identityStateDirectory, loadWorkspaceConfig } from "../config/workspace.js";
 import type { WorkspaceConfig } from "../config/workspace.js";
 import { createWorkspaceRuntime } from "./workspace-runtime.js";
 import type { RemoteTask, TaskRecord } from "./task-service.js";
@@ -20,8 +20,8 @@ import {
 } from "./wait-service-inbox.js";
 import {
   createCompletionEvent,
+  getCompletionEvent,
   deferExpiredCompletionEvents,
-  isCompletionEventImmediate,
   readCompletionEvents,
   summarizeCompletionEvent,
   updateCompletionEventDelivery,
@@ -76,6 +76,8 @@ export interface TaskObservationOptions {
   retryMaxMs?: number;
   deliveryWindowMs?: number;
   createRuntime?: ObservationRuntimeFactory;
+  /** When provided, the host alone owns caching and runtime disposal. */
+  sharedRuntime?: ObservationRuntimeFactory;
   onWorkChanged?: () => void;
 }
 
@@ -111,6 +113,7 @@ interface ObservationEntry {
   eventId?: string;
   terminal: boolean;
   reconciled?: boolean;
+  suspended?: boolean;
   retryDelayMs: number;
   inFlight: boolean;
   timer?: NodeJS.Timeout;
@@ -188,7 +191,7 @@ interface AckFileState {
   message?: string;
 }
 
-async function readAckFile(taskDirectory: string, jobId: string): Promise<AckFileState> {
+export async function readAckFile(taskDirectory: string, jobId: string): Promise<AckFileState> {
   try {
     const raw = JSON.parse(await readFile(join(taskDirectory, "ack.json"), "utf8")) as Record<string, unknown>;
     if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.jobId !== jobId
@@ -238,6 +241,7 @@ export class TaskObservationEngine {
   private readonly retryMaxMs: number;
   private readonly deliveryWindowMs: number;
   private readonly createRuntime: ObservationRuntimeFactory;
+  private readonly sharedRuntime?: ObservationRuntimeFactory;
   private readonly onWorkChanged?: () => void;
   private readonly entries = new Map<string, ObservationEntry>();
   private readonly runtimes = new Map<string, Promise<ObservationRuntime>>();
@@ -262,6 +266,7 @@ export class TaskObservationEngine {
     this.retryBaseMs = options.retryBaseMs ?? DEFAULT_OBSERVATION_RETRY_BASE_MS;
     this.retryMaxMs = options.retryMaxMs ?? DEFAULT_OBSERVATION_RETRY_MAX_MS;
     this.deliveryWindowMs = options.deliveryWindowMs ?? DEFAULT_COMPLETION_EVENT_DELIVERY_WINDOW_MS;
+    this.sharedRuntime = options.sharedRuntime;
     this.createRuntime = options.createRuntime ?? (profilePath => createWorkspaceRuntime(profilePath, { isolated: true }));
     this.onWorkChanged = options.onWorkChanged;
     for (const [name, value] of [
@@ -276,18 +281,20 @@ export class TaskObservationEngine {
   }
 
   observedTasks(): number {
-    return this.entries.size;
+    let count = 0;
+    for (const entry of this.entries.values()) if (!entry.suspended) count++;
+    return count;
   }
 
   activeTasks(): number {
     let count = 0;
-    for (const entry of this.entries.values()) if (!entry.terminal) count++;
+    for (const entry of this.entries.values()) if (!entry.terminal && !entry.suspended) count++;
     return count;
   }
 
   pendingEvents(): number {
-    const now = this.clock.now();
-    return this.ledgerEvents.filter(event => isCompletionEventImmediate(event, now, this.deliveryWindowMs)).length;
+    // Release the lease only after expiry has actually reached the ledger.
+    return this.ledgerEvents.filter(event => event.delivery.status === "pending").length;
   }
 
   connectionUnavailableCount(): number {
@@ -435,7 +442,7 @@ export class TaskObservationEngine {
           }
           await this.syncAcknowledgedEvents();
           this.scheduleWindowTimer();
-          if (this.pendingEvents() !== pendingBefore) this.notifyWorkChanged();
+          if (expired.length || this.pendingEvents() !== pendingBefore) this.notifyWorkChanged();
         } finally {
           this.maintenanceInFlight = false;
         }
@@ -473,10 +480,19 @@ export class TaskObservationEngine {
     this.notifyWorkChanged();
   }
 
+  private acceptingInbox = true;
+
+  /** Drain existing observers and delivery windows, but leave new work on disk. */
+  stopAcceptingInbox(): void {
+    this.acceptingInbox = false;
+  }
+
   private async scanInbox(): Promise<void> {
+    if (!this.acceptingInbox) return;
     const read = await readTaskObservations({ stateDir: this.paths.stateDir });
     this.setInboxIssues(read.issues);
     for (const registration of read.registrations) {
+      if (!this.acceptingInbox) return;
       if (this.entries.has(registration.registrationId)) {
         const existing = this.entries.get(registration.registrationId)!;
         if (JSON.stringify(existing.registration) !== JSON.stringify(registration)) {
@@ -484,7 +500,7 @@ export class TaskObservationEngine {
         }
         continue;
       }
-      await this.addRegistration(registration, { checkExistingEvent: true });
+      await this.addRegistration(registration, { fromInbox: true });
     }
   }
 
@@ -496,7 +512,7 @@ export class TaskObservationEngine {
 
   private async addRegistration(
     registration: TaskObservationRegistration,
-    options: { checkExistingEvent: boolean },
+    options: { fromInbox: boolean },
   ): Promise<WaitServiceRegisterTaskResult> {
     const result = (status: WaitServiceRegisterTaskResult["status"], observing: boolean): WaitServiceRegisterTaskResult => ({
       registered: true,
@@ -508,14 +524,17 @@ export class TaskObservationEngine {
       status,
       observing,
     });
-    if (options.checkExistingEvent) {
-      const existingEvent = await this.findEventForRegistration(registration);
-      if (existingEvent) {
-        const acknowledged = await this.syncSingleEventAcknowledgement(existingEvent);
-        await removeTaskObservationRegistration(registration.registrationId, { stateDir: this.paths.stateDir })
-          .catch(error => this.recordError(error, "INBOX_CLEANUP_FAILED"));
-        return result(acknowledged ? "acknowledged" : "existing-event", false);
-      }
+    const existingEvent = await this.findEventForRegistration(registration);
+    if (existingEvent) {
+      const acknowledged = await this.syncSingleEventAcknowledgement(existingEvent);
+      await removeTaskObservationRegistration(registration.registrationId, { stateDir: this.paths.stateDir })
+        .catch(error => this.recordError(error, "INBOX_CLEANUP_FAILED"));
+      return result(acknowledged ? "acknowledged" : "existing-event", false);
+    }
+    // Requests already admitted by the server must finish handing off even
+    // when a version change has frozen discovery of new on-disk work.
+    if (options.fromInbox && !this.acceptingInbox) {
+      throw new WaitServiceError("SERVICE_STOPPING", "Registration remains in the inbox for the next service");
     }
     const entry: ObservationEntry = {
       registration,
@@ -559,7 +578,7 @@ export class TaskObservationEngine {
         observing: true,
       };
     }
-    return this.addRegistration(registration, { checkExistingEvent: true });
+    return this.addRegistration(registration, { fromInbox: false });
   }
 
   private scheduleEntry(entry: ObservationEntry, delayMs: number): void {
@@ -596,6 +615,15 @@ export class TaskObservationEngine {
     } finally {
       this.activeOperations.delete(operation);
       if (!this.stopping && this.entries.get(entry.registration.registrationId) === entry) {
+        // Keep the durable registration and retry for repairs, but do not pin
+        // an idle worker to a missing/replaced local profile or task forever.
+        const code = entry.issue?.code;
+        const suspended = code === "TASK_RECORD_MISSING" || code === "REGISTRATION_SCOPE_MISMATCH"
+          || code === "PROFILE_LOAD_FAILED" || code === "TASK_SCOPE_MISMATCH";
+        if (suspended !== Boolean(entry.suspended)) {
+          entry.suspended = suspended;
+          this.notifyWorkChanged();
+        }
         this.scheduleEntry(entry, nextDelayMs);
       }
     }
@@ -609,6 +637,7 @@ export class TaskObservationEngine {
   }
 
   private async getRuntime(profilePath: string): Promise<ObservationRuntime> {
+    if (this.sharedRuntime) return this.sharedRuntime(profilePath);
     const key = canonicalPath(profilePath);
     let pending = this.runtimes.get(key);
     if (!pending) {
@@ -777,6 +806,7 @@ export class TaskObservationEngine {
       const state = task.state as CompletionEventState;
       const event = createCompletionEvent({
         eventId,
+        wakeEligible: canWakeZcode(runtime.config, record),
         jobId: registration.jobId,
         workspaceId: registration.workspaceId,
         ...(registration.bindingName !== undefined ? { bindingName: registration.bindingName } : {}),
@@ -882,7 +912,17 @@ export class TaskObservationEngine {
     else this.ledgerEvents.push(updated);
   }
 
+  /** An MCP may have written ack.json after the extension's last poll. */
+  async syncClaimAcknowledgements(sessionId: string, eventIds: string[]): Promise<void> {
+    this.ackConfigs.clear();
+    for (const eventId of eventIds) {
+      const event = await getCompletionEvent(eventId, { stateDir: this.paths.stateDir });
+      if (event?.sessionId === sessionId) await this.syncSingleEventAcknowledgement(event);
+    }
+  }
+
   async syncAcknowledgedEvents(): Promise<void> {
+    this.ackConfigs.clear();
     let changed = false;
     for (const event of [...this.ledgerEvents]) {
       if (event.delivery.status === "confirmed") continue;
@@ -987,7 +1027,7 @@ export class TaskObservationEngine {
         binding: registration.bindingName ?? registration.workspaceId,
         sessionId: registration.sessionId,
         intent: registration.intent,
-        state: entry.taskState ?? "observing",
+        state: entry.suspended ? "suspended" : entry.taskState ?? "observing",
         createdAt: registration.createdAt,
         lastContactAt: entry.lastContactAt ?? null,
         connection: entry.connection,

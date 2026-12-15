@@ -1,4 +1,6 @@
 import { it } from 'node:test';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -13,7 +15,9 @@ import {
 } from '../build/services/wait-service-common.js';
 import { WaitService } from '../build/services/wait-service-server.js';
 import { connectWaitService } from '../build/services/wait-service-client.js';
-import { reapWaitService } from '../build/services/wait-service-admin.js';
+import { ensureWaitService, reapWaitService } from '../build/services/wait-service-admin.js';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 
 const jobCli = fileURLToPath(new URL('../build/cli/job.js', import.meta.url));
 const windows = process.platform === 'win32';
@@ -95,6 +99,90 @@ function runReapCli(stateDir) {
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   return JSON.parse(result.stdout.trim().split('\n').at(-1));
 }
+
+it('ensure and status keep a bounded diagnostic sample while list returns every issue', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-issues-'));
+  const paths = waitServicePaths(join(root, 'service'));
+  const service = new WaitService({ stateDir: paths.stateDir, processStartTime: 'test:issues', inboxScanIntervalMs: 60000 });
+  const entries = Array.from({ length: 5100 }, (_, i) => ({ isFile: () => true, name: i + '-损坏'.repeat(20) + '.json' }));
+  const { readdir, readFile } = fs;
+  const dir = t.mock.method(fs, 'readdir', (p, ...args) => p === paths.inboxDir ? Promise.resolve(entries) : readdir(p, ...args));
+  const read = t.mock.method(fs, 'readFile', (p, ...args) => String(p).startsWith(paths.inboxDir) ? Promise.resolve('{') : readFile(p, ...args));
+  syncBuiltinESMExports();
+  let cli;
+  try {
+    await service.start();
+    cli = await connectWaitService({ stateDir: paths.stateDir, clientType: 'cli' });
+    const status = await cli.status();
+    assert.equal(status.issueCount, entries.length);
+    assert.ok(status.issues.length > 0 && status.issues.length < entries.length);
+    assert.equal((await ensureWaitService({ stateDir: paths.stateDir })).service.serviceId, service.serviceId);
+    assert.equal((await cli.list()).issues.length, entries.length);
+  } finally {
+    cli?.close();
+    dir.mock.restore(); read.mock.restore(); syncBuiltinESMExports();
+    await service.stop({ force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('ensure never signals the recycled pid of a contender that already exited', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-exited-contender-'));
+  const calls = [];
+  const child = Object.assign(new EventEmitter(), {
+    pid: 99999999, exitCode: 0, signalCode: null, unref() {}, kill() { calls.push('handle'); },
+  });
+  const spawnMock = t.mock.method(childProcess, 'spawn', () => {
+    queueMicrotask(() => child.emit('exit', 0));
+    return child;
+  });
+  const killMock = t.mock.method(process, 'kill', (pid, signal) => {
+    if (signal !== 0) calls.push(pid);
+    return true;
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(ensureWaitService({ stateDir: join(root, 'state'), startTimeoutMs: 60 }),
+      { code: 'SERVICE_START_TIMEOUT' });
+    assert.ok(spawnMock.mock.callCount() > 0);
+    assert.deepEqual(calls, []);
+  } finally {
+    killMock.mock.restore();
+    spawnMock.mock.restore();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('reap rechecks liveness under the lock if ensure wins the startup race', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-reap-race-'));
+  const paths = waitServicePaths(join(root, 'service'));
+  const service = new WaitService({ stateDir: paths.stateDir, processStartTime: 'simulated-instance' });
+  await mkdir(paths.stateDir);
+  const open = fs.open;
+  let started = false;
+  const mocked = t.mock.method(fs, 'open', async (path, ...args) => {
+    if (path === paths.startLockPath && !started) {
+      started = true;
+      await service.start();
+    }
+    return open(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = await reapWaitService({ stateDir: paths.stateDir, processStartTimeQuery: async () => undefined });
+    assert.equal(started, true);
+    assert.equal(result.running, true);
+    assert.equal(result.serviceId, service.serviceId);
+    assert.deepEqual(result.terminatedServicePids, []);
+    assert.equal(result.removedRegistry, false);
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+    await service.stop({ force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it('reap leaves a live service untouched while cleaning old temp files and honoring age', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-reap-live-'));

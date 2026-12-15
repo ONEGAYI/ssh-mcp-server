@@ -1,6 +1,6 @@
 # ZCode 插件化共享等待服务规格
 
-状态：2026-12-15 已在集成分支 `feat/plugin-wake-service` 实现（#62–#69，提交 `ff35d5e`、`3c573a9`、`d72f50a`、`ba06243`、`14f5a26`、`fb0c848`、`c5708ad`、`b8cc8f4`），#70 完成文档收尾、验收清单与本地全量回归；两轴代码审查已完成，发现项由 `bd5d093` 修复；待真实 ZCode Desktop 4.2.1 / CentOS 7 人工验收以及合入发布。本规格取代 [ADR-0002](../adr/0002-zcode-background-shell.md) 在 ZCode 插件路径上的做法，决策记录见 [ADR-0014](../adr/0014-zcode-plugin-shared-wait-service.md)；领域术语见根目录 [GLOSSARY.md](../../GLOSSARY.md)；真实验收步骤见 [plugin-wake-service-acceptance.md](plugin-wake-service-acceptance.md)。
+状态：2026-12-15 已在集成分支 `feat/plugin-wake-service` 实现（#62–#69，提交 `ff35d5e`、`3c573a9`、`d72f50a`、`ba06243`、`14f5a26`、`fb0c848`、`c5708ad`、`b8cc8f4`），#70 完成文档收尾、验收清单与本地全量回归；两轴代码审查已完成，发现项由 `bd5d093` 修复；待真实 ZCode Desktop 4.2.1 / CentOS 7 人工验收。本规格取代 [ADR-0002](../adr/0002-zcode-background-shell.md) 在 ZCode 插件路径上的做法，决策记录见 [ADR-0014](../adr/0014-zcode-plugin-shared-wait-service.md)；领域术语见根目录 [GLOSSARY.md](../../GLOSSARY.md)；真实验收步骤见 [plugin-wake-service-acceptance.md](plugin-wake-service-acceptance.md)。
 
 ### 实现落地摘要（2026-12-15）
 
@@ -79,7 +79,7 @@ CLI ssh-mcp-job
 ### 3.1 插件全局注册与绑定发现
 
 - 插件包通过插件清单/`.mcp.json` 全局提供工作区 MCP 服务，不再由 setup 为每个绑定写入项目 `.zcode/config.json` 的 MCP 条目。
-- MCP 服务按请求元数据 `workspace_path`、环境变量 `ZCODE_PROJECT_DIR`/`CLAUDE_PROJECT_DIR`、进程 `cwd` 的优先级定位工作区根，发现其中的绑定配置：
+- MCP 服务按请求元数据 `workspace_path`、环境变量 `ZCODE_PROJECT_DIR`/`CLAUDE_PROJECT_DIR`、进程 `cwd` 的优先级定位工作区根，只发现选择了 `zcode` 的绑定（省略 `clients` 时默认选中）；新操作复核 profile 和 SSH 连接配置，不能仅按路径沿用旧连接：
   - 未命名绑定：`.ssh-mcp-workspace.json`
   - 命名绑定：`.ssh-mcp-workspace.<bindingName>.json`（文件名中的绑定名为权威名称；与 profile 声明冲突时报 `BINDING_NAME_CONFLICT`）
   - 无效 profile 列入摘要（`valid: false` 与结构化错误），不因单个损坏配置阻塞其他有效绑定，错误消息不泄漏凭据。
@@ -102,7 +102,7 @@ CLI ssh-mcp-job
 5. `env`（object<string,string>，可选）：环境变量。
 6. `executionTimeoutMs`（integer，可选）：远端执行超时。
 7. `maxOutputBytes`（integer，可选）：远端输出上限。
-8. `sessionId`（string，可选）：兼容显式覆盖；默认由 `_meta.session_id` 推断，不作为第一必填参数。
+8. `sessionId`（string，可选）：由 `_meta.session_id` 推断，宿主未提供时兼容显式传入，二者冲突则拒绝，不作为第一必填参数。
 
 语义：
 
@@ -119,9 +119,9 @@ CLI ssh-mcp-job
 ### 3.3 其他工具与只读服务状态
 
 - 现有 `remote_read`、`remote_edit`、`remote_write`、`remote_upload`、`remote_download`、`remote_list`、`remote_find`、`remote_search`、`remote_workspace`、`remote_wait`、`remote_output`、`remote_status`、`remote_cancel`、`remote_ack`、`remote_pending`、`remote_transfer_pending`、`remote_help` 保留。
-- 除 `remote_help` 等本地静态工具外，所有需要会话归属的工具都优先从 `_meta.session_id` 推断会话；`sessionId` 入参保留为可选显式覆盖（兼容非 ZCode 调用）。
+- 除 `remote_help` 等本地静态工具外，所有需要会话归属的工具都优先从 `_meta.session_id` 推断会话；仅在宿主未提供时接受 `sessionId` 作为后备；不一致返回 `SESSION_SCOPE_MISMATCH`。
 - 新增只读工具 `remote_service`：
-  - `action: "status"`：服务 pid、启动时间、协议/构建版本、服务状态（运行/已停止但存在账本/过期注册信息）、活跃任务与待投递事件数、最近错误；
+  - `action: "status"`：服务 pid、启动时间、协议/构建版本、服务状态（运行/已停止但存在账本/过期注册信息）、活跃任务与待投递事件数、问题计数；在线诊断明细和最近错误由本机 CLI 提供，避免跨会话暴露。CLI 状态只列有界样本，完整明细通过 `service list` 查看；
   - `action: "list"`：按当前绑定与会话范围列出服务观察中的任务摘要（jobId、intent、状态、开始时间、最近联系时间、事件投递状态）与事件摘要；单绑定可省略 `binding`，多绑定需显式指定；
   - 不提供 `stop`/`reap` 等写操作，也不启动或创建服务状态；管理写操作只经 CLI。
 
@@ -205,7 +205,7 @@ CLI ssh-mcp-job
 
 ### 5.2 插件打包与 setup 变化
 
-- 插件包在既有仓库根插件结构上扩展：插件全局工作区 MCP（`remote_bash` 等工具）、插件 hook（`Stop`/`UserPromptSubmit`/可选 `SessionStart`）、扩展进程与配套 skill/构建。
+- 源码根保留开发者插件结构。离线包根仅作市场，`plugins/ssh-mcp-server/` 承载预构建双 MCP、插件 hook、扩展、setup 技能和 Python 辅助脚本。JS 依赖在构建机内联，插件不携带 Node。离线启动器为桌面子进程提供外层便携 Node；在线市场候选 ZIP 直接封装同一目录，验证并发布资产后才切换。
 - 新 ZCode 绑定 setup：
   - 只生成项目内绑定配置（`.ssh-mcp-workspace.json` / `.ssh-mcp-workspace.<name>.json`）及连接配置；不再向 `.zcode/config.json` 写 hook/MCP 条目，也不需要工作区 hook 信任；全新项目不会创建 `.zcode` 目录。返回 `hooksInstalled: false`、`pluginManaged: true`、`zcode.configWritten: false`。
   - 保留既有 profile 字段、身份派生、`localStateDir` 语义与旧版本任务记录兼容；Codex/AGY 的 `.codex/` 与 `.agents/plugins/` 接入保持原样。
@@ -248,7 +248,7 @@ CLI ssh-mcp-job
   - 现有工作区 setup、`.codex/config.toml`/`.codex/hooks.json`、AGY 工作区插件与 hooks 保持不变；
   - 它们的命令行等待（任务 `run`/`wait`/... 与 `transfer ...`）由 `ssh-mcp-job` 客户端统一接入共享服务，行为对用户保持兼容（阻塞式 `run`/`wait` 结果格式与退出码保持既有契约）；旧工作区 MCP（`--workspace`）的传输驱动也由共享服务托管；
   - 不向 Codex/AGY 注入 ZCode 的插件级 hook/MCP 条目。
-- 共享服务对它们而言只是工具后端，不要求 ZCode Desktop/扩展在线；没有 ZCode 插件时 CLI 仍自动 ensure 服务。
+- 共享服务对它们而言只是工具后端，不要求 ZCode Desktop/扩展在线；没有 ZCode 插件时 CLI 仍自动 ensure 服务。Codex/AGY 专属绑定不参与 ZCode 发现；混合绑定只有明确标记来自插件的任务可唤醒 ZCode。缺少来源的旧记录仍可由 CLI 按原编号恢复。
 
 ## 8. 失败模式
 
@@ -261,7 +261,7 @@ CLI ssh-mcp-job
 | 扩展未授权/崩溃/重载 | 完成事件留在账本；重试窗口内退避重试（最多 5 次），超窗或不可重试后待恢复；扩展重连后补投；未知结果不自动重发。 |
 | 传输服务托管 | 服务内托管后台驱动；服务停止/崩溃保留传输记录与已确认数据，下个 ensure 从已确认偏移续传，不取消远端、不重传已确认块；不写扩展完成事件账本。 |
 | SSH 断线/凭据不可用 | 服务退避重试（500ms–8s），状态显示连接不可用与最近接触时间；任务保持；用户可取消或停止服务。 |
-| 任务启动确认丢失 | 沿用现有 register-then-execute/幂等核对，不自动二次执行。 |
+| 任务启动确认丢失 | `START_UNCONFIRMED` 按原 `jobId` 补写观察登记并幂等核对，不重新注册命令。 |
 | 版本不兼容且忙 | 旧服务排空活跃任务/即时事件/传输并拒绝新登记返回 `SERVICE_VERSION_BUSY`；空闲后退出并由新客户端拉起新版。 |
 | 重复 `ensure`/并发启动 | 单例端点/锁保证只有一个服务；失败方连接现有实例，ensure 派生的失败竞争者被清理。 |
 | 残留 PID/端点/旧等待器/旧传输驱动 | `service reap` 核对进程启动时间与端点/命令行后清理；不按 PID 猜测；保留存活服务/驱动与可恢复记录。 |
@@ -292,7 +292,7 @@ CLI ssh-mcp-job
 
 ### 11.1 自动化契约测试（本机）
 
-- 插件 MCP：`remote_bash` 参数顺序与校验、`sessionId` 从 `_meta` 推断与显式覆盖、多绑定默认/歧义拒绝、`binding` 选择、高风险标注、超时/取消/ack 归属、`remote_service` 只读约束、工具定义 20 KiB 预算。
+- 插件 MCP：`remote_bash` 参数顺序与校验、`sessionId` 从 `_meta` 推断、缺失时补充与冲突拒绝、多绑定默认/歧义拒绝、`binding` 选择、高风险标注、超时/取消/ack 归属、`remote_service` 只读约束、工具定义 20 KiB 预算。
 - 共享服务：单例竞争、命名管道/UDS 权限与令牌校验、状态文件/心跳、租约与 5 分钟空闲退出（可注入时钟）、任务登记 inbox 恢复、崩溃重启核对远端状态不重复执行、版本兼容/不兼容空闲/忙时行为、`service stop/reap` 清理与 PID 复用保护。
 - 唤醒：完成事件生成与 `eventId` 幂等、2 秒短窗合并且有界摘要内容、会话隔离、投递失败有界重试与账本补投、会话删除不改投、`sessions.write` 拒绝/未知结果待恢复。
 - 插件 hook：Stop 薄入口条件与幂等、UserPromptSubmit 离线恢复上下文、SessionStart 开关与预算、待处理传输登记/恢复提示、旧 ZCode hook/MCP 条目 `migrate_zcode` 预览后按归属清理且保留 Codex/AGY。
@@ -306,7 +306,7 @@ CLI ssh-mcp-job
 
 完整步骤、预期证据与记录栏见 [plugin-wake-service-acceptance.md](plugin-wake-service-acceptance.md)。关键项：
 
-- 在 ZCode Desktop 4.2.1（Windows 本机）安装插件并运行 setup 技能构建：全局 MCP 握手、工具列表、`remote_bash` 高风险审批与主回合返回、不产生后台 Bash 悬挂；Stop 钩子仅在有工作时确保服务且幂等。
+- 在 ZCode Desktop 4.2.1（Windows 本机）从预构建离线包安装插件并运行 setup 技能核对连接：全局 MCP 握手、工具列表、`remote_bash` 高风险审批与主回合返回、不产生后台 Bash 悬挂；Stop 钩子仅在有工作时确保服务且幂等。
 - UserPromptSubmit 离线恢复提示、SessionStart 默认关闭/开启行为、会话去激活（>10 分钟）后服务继续观察、任务完成后扩展 2 秒合并窗经 `sessions.sendToSession` 唤醒、来源标识/摘要/`remote_ack` 去重。
 - 扩展 `sessions.write` 授权弹窗与拒绝路径；扩展重载/崩溃重连补投；冷会话唤醒是否拉起新轮（此前未验证，需实测记录）；`root_session_id` 是否在 4.2.1 补齐（当前实现不依赖）。
 - Windows 上 hook/CLI 派生的脱离服务进程在 Desktop 退出、Window Host 重启后的存活与 5 分钟空闲退出；服务崩溃/被杀后 ensure 恢复不重复执行命令/事件。
@@ -323,7 +323,7 @@ CLI ssh-mcp-job
 - Windows 上 Electron utilityProcess/Window Host 是否存在上层 Job Object 影响 hook/CLI 派生的脱离服务进程；服务由 hook/CLI 派生而非 MCP/扩展派生以规避已知 MCP Job，真实 Desktop 退出/Window Host 重启存活仍待实测。
 - Windows 上服务状态目录/令牌/命名管道的真实 ACL 与敏感信息检查（POSIX chmod 在 win32 跳过）。
 - 插件安装/更新触发空闲会话运行时重启的覆盖范围（是否所有插件更新入口均调 `requestPluginSessionReload`）。
-- 从离线包/本地目录作为 ZCode 插件/市场源安装的真实宿主行为；离线包当前已纳入插件文件并仅通过既有 AGY 离线包冒烟测试与本地脚本语法检查，未做真实 ZCode 插件安装验收。
+- 从离线入口启动真实桌面后的 Node 解析、授权和会话唤醒。CLI 注册与桌面激活分开记录，见[验收清单](plugin-wake-service-acceptance.md)。
 - 真实 ZCode Desktop 4.2.1 与 CentOS 7 的端到端操作、真实 AGY 桌面端与 Codex 无 ZCode 插件环境下的服务化等待。
 
 ## 13. 票据

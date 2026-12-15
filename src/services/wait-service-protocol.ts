@@ -916,13 +916,14 @@ export function attachWaitServiceLineReader(socket: Socket, handlers: WaitServic
   socket.on("data", (chunk: string) => {
     if (stopped) return;
     buffer += chunk;
-    if (Buffer.byteLength(buffer, "utf8") > WAIT_SERVICE_MAX_LINE_BYTES) {
-      stopped = true;
-      handlers.onProtocolError("Message exceeds the protocol line limit");
-      return;
-    }
     for (;;) {
       const at = buffer.indexOf("\n");
+      const frame = at < 0 ? buffer : buffer.slice(0, at + 1);
+      if (Buffer.byteLength(frame, "utf8") > WAIT_SERVICE_MAX_LINE_BYTES) {
+        stopped = true;
+        handlers.onProtocolError("Message exceeds the protocol line limit");
+        return;
+      }
       if (at < 0) break;
       const line = buffer.slice(0, at).replace(/\r$/, "");
       buffer = buffer.slice(at + 1);

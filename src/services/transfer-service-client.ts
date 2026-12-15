@@ -77,7 +77,8 @@ export function createDurableTransferDriverRequest(config: WorkspaceConfig): Tra
       } finally {
         client.close();
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof WaitServiceError && error.code === "INVALID_CONFIG") throw toTransferServiceError(error);
       // Unreachable, busy or rejected: the durable registration remains for
       // service pickup and the caller gets resumeAttempted=false.
       return false;

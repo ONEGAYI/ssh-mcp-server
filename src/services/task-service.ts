@@ -19,6 +19,8 @@ export interface RemoteTask {
 }
 
 export interface TaskRequest {
+  /** Local-only eligibility; never sent to the remote executor. */
+  wakeEligible?: boolean;
   sessionId: string;
   command: string;
   cwd: string;

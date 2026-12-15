@@ -22,6 +22,7 @@ import {
   type WaitServiceRegistry,
 } from "./wait-service-common.js";
 import {
+  WAIT_SERVICE_MAX_LINE_BYTES,
   attachWaitServiceLineReader,
   encodeWaitServiceLine,
   validateWaitServiceHello,
@@ -62,6 +63,7 @@ import {
 } from "./wait-service-protocol.js";
 import {
   createTaskObservationRegistration,
+  observeUnconfirmedStart,
   readTaskObservations,
   writeTaskObservationRegistration,
   type TaskObservationRegistration,
@@ -201,6 +203,7 @@ interface ConnectionSession {
   authenticated: boolean;
   hello?: WaitServiceHello;
   handshakeTimer?: NodeJS.Timeout;
+  nextDeliveryId?: string;
   closed: boolean;
 }
 
@@ -250,8 +253,11 @@ export class WaitService {
   private idleTimer?: unknown;
   private heartbeatTimer?: unknown;
   private inFlight = 0;
+  private acceptingTasks = 0;
   private inFlightWaiters: Array<() => void> = [];
   private shutdownPromise?: Promise<void>;
+  private forceRequested = false;
+  private readonly forced = deferred<void>();
   private serverClosePromise?: Promise<void>;
   private writeQueue: Promise<void> = Promise.resolve();
   private lastError?: string;
@@ -285,7 +291,7 @@ export class WaitService {
       ...(options.retryMaxMs !== undefined ? { retryMaxMs: options.retryMaxMs } : {}),
       ...(options.deliveryWindowMs !== undefined ? { deliveryWindowMs: options.deliveryWindowMs } : {}),
       ...options.observation,
-      createRuntime: profilePath => this.runtimeCache.get(profilePath),
+      sharedRuntime: profilePath => this.runtimeCache.get(profilePath),
       stateDir: this.paths.stateDir,
       clock: this.clock,
       onWorkChanged: () => this.notifyWorkChanged(),
@@ -511,14 +517,28 @@ export class WaitService {
 
   private hasActiveWork(): boolean {
     const counts = this.counts();
-    return counts.observedTasks > 0 || counts.activeTasks > 0 || counts.pendingEvents > 0
+    return this.acceptingTasks > 0 || counts.observedTasks > 0 || counts.activeTasks > 0 || counts.pendingEvents > 0
       || this.waiters.size > 0 || this.transferManager.activeCount() > 0;
   }
 
-  getStatus(): WaitServiceStatus {
+  getStatus(clientType?: WaitServiceHello["clientType"]): WaitServiceStatus {
     const counts = this.counts();
-    const issues = this.observer.issues();
-    const recent = this.observer.recentError();
+    // Non-admin clients share one service: diagnostic details can identify unrelated sessions.
+    const detailed = clientType === undefined || clientType === "cli";
+    const allIssues = this.observer.issues();
+    // status is also used by ensure. Keep that single frame small even if
+    // thousands of diagnostics accumulate; list pages carry the full set.
+    let budget = 64 * 1024;
+    let count = 0;
+    if (detailed) {
+      for (const issue of allIssues) {
+        budget -= Buffer.byteLength(JSON.stringify(issue)) + 1;
+        if (budget < 0) break;
+        count++;
+      }
+    }
+    const issues = allIssues.slice(0, count);
+    const recent = detailed ? this.observer.recentError() : {};
     return {
       serviceId: this.serviceId,
       pid: process.pid,
@@ -535,7 +555,7 @@ export class WaitService {
       activeTasks: counts.activeTasks,
       pendingEvents: counts.pendingEvents,
       activeTransfers: this.transferManager.activeCount(),
-      issueCount: this.observer.issueCount(),
+      issueCount: allIssues.length,
       connectionUnavailable: this.observer.connectionUnavailableCount(),
       draining: this.draining || this.versionDrainRequested,
       incompatibleSeen: this.incompatibleSeen,
@@ -566,6 +586,7 @@ export class WaitService {
       this.idleSince = undefined;
       return;
     }
+    if (this.inFlight === 0) this.runtimeCache.releaseRetired();
     if (this.idleSince === undefined) this.idleSince = this.clock.now();
     this.scheduleIdleTimer();
   }
@@ -746,6 +767,7 @@ export class WaitService {
       this.versionDrainRequested = true;
       this.incompatibleReason = error.reason ?? this.incompatibleReason;
       this.transferManager.stopScanning();
+      this.observer.stopAcceptingInbox();
       this.clearIdleTimer();
       this.idleSince = undefined;
       await this.writeAndEnd(session.socket, this.helloError({
@@ -811,7 +833,15 @@ export class WaitService {
       await this.writeErrorResponse(session.socket, envelope.request.id, params.error);
       return;
     }
-    if (this.state === "stopping" || this.state === "stopped") {
+    const delivering = session.hello?.clientType === "extension" && (
+      envelope.request.method === "listDeliverableEvents" || envelope.request.method === "beginDelivery"
+      || envelope.request.method === "reportDelivery");
+    if (this.state === "stopped" || (this.state === "stopping" &&
+        !(this.draining && !this.forceRequested && delivering))) {
+      if (this.state === "stopping" && envelope.request.method === "stop" && params.stop?.force) {
+        await this.handleStopRequest(session, envelope.request.id, params.stop);
+        return;
+      }
       if (this.state === "stopping" && envelope.request.method === "status") {
         // Ensure/status probes must observe the draining state without
         // starting a second service instance.
@@ -819,7 +849,7 @@ export class WaitService {
           type: "response",
           id: envelope.request.id,
           ok: true,
-          result: this.getStatus(),
+          result: this.getStatus(session.hello!.clientType),
         });
         return;
       }
@@ -857,11 +887,16 @@ export class WaitService {
       this.startWaitTaskRequest(session, envelope.request.id, params.waitTask!);
       return;
     }
+    const accepting = envelope.request.method === "startTask" || envelope.request.method === "registerTask";
+    if (accepting) {
+      this.acceptingTasks++;
+      this.notifyWorkChanged();
+    }
     this.inFlight++;
     try {
       let result: unknown;
       if (envelope.request.method === "status") {
-        result = this.getStatus();
+        result = this.getStatus(session.hello!.clientType);
       } else if (envelope.request.method === "registerTask") {
         if (this.versionDrainRequested || this.draining) {
           throw this.versionBusyError(
@@ -926,7 +961,7 @@ export class WaitService {
           throw new WaitServiceError("SERVICE_FORBIDDEN", "Only extension clients may use wake delivery methods");
         }
         if (envelope.request.method === "listDeliverableEvents") {
-          result = await this.handleListDeliverableEvents();
+          result = await this.handleListDeliverableEvents(session);
         } else if (envelope.request.method === "beginDelivery") {
           result = await this.handleBeginDelivery(session, params.deliveryClaim!);
         } else {
@@ -944,7 +979,8 @@ export class WaitService {
           });
           return;
         }
-        result = await this.list(scope);
+        await this.writeList(session.socket, envelope.request.id, await this.list(scope));
+        return;
       }
       await this.writeMessage(session.socket, {
         type: "response",
@@ -957,6 +993,10 @@ export class WaitService {
     } finally {
       this.inFlight--;
       this.notifyInFlight();
+      if (accepting) {
+        this.acceptingTasks--;
+        this.notifyWorkChanged();
+      }
     }
   }
 
@@ -1259,6 +1299,8 @@ export class WaitService {
       sessionId: params.sessionId,
     }, "startTask");
     const request: TaskRequest = {
+      // A CLI task on a mixed-host profile has no authenticated ZCode origin.
+      ...(runtime.config.clients.some(client => client !== "zcode") ? { wakeEligible: false } : {}),
       sessionId: params.sessionId,
       command: params.command,
       cwd: params.cwd !== undefined
@@ -1268,14 +1310,18 @@ export class WaitService {
       ...(params.executionTimeoutMs !== undefined ? { executionTimeoutMs: params.executionTimeoutMs } : {}),
       ...(params.maxOutputBytes !== undefined ? { maxOutputBytes: params.maxOutputBytes } : {}),
     };
-    const record = typeof runtime.start === "function"
-      ? await runtime.start(request)
-      : await runtime.tasks.start(request);
-    // Policy-rejected or failed starts are error paths and must not create
-    // maintenance state for a task that never started.
-    await this.runMaintenance(runtime);
+    const record = await (runtime.start ? runtime.start(request) : runtime.tasks.start(request))
+      .catch(error => observeUnconfirmedStart(error, runtime.config, params.sessionId,
+        params.intent ?? DEFAULT_TASK_INTENT, { stateDir: this.paths.stateDir }));
     const intent = params.intent ?? DEFAULT_TASK_INTENT;
     const observation = await this.writeAndObserveRegistration(runtime, profilePath, record, params.sessionId, intent);
+    // A maintenance pass may take longer than the entire CLI response budget.
+    // Track its lifetime for graceful shutdown, without holding the jobId back.
+    this.inFlight++;
+    void this.runMaintenance(runtime).finally(() => {
+      this.inFlight--;
+      this.notifyInFlight();
+    });
     this.notifyWorkChanged();
     return {
       jobId: record.jobId,
@@ -1464,6 +1510,9 @@ export class WaitService {
     await this.maintainForCli(session, runtime);
     await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
     const waited = await driveTransfer(runtime.transfers, params.sessionId, params.transferId, {
+      handoffError: () => this.versionDrainRequested
+        ? this.versionBusyError("Service draining; resume the same transferId on the replacement service")
+        : undefined,
       ...(params.budgetMs !== undefined ? { budgetMs: params.budgetMs } : {}),
       ...(params.waitTimeoutMs !== undefined ? { waitTimeoutMs: params.waitTimeoutMs } : {}),
       signal,
@@ -1540,13 +1589,7 @@ export class WaitService {
         "The shared wait service is draining for a version switch and is not accepting new transfer drivers",
       );
     }
-    let runtime: TransferOperationRuntime;
-    try {
-      runtime = await this.transferManager.runtimeFor(params.profilePath);
-    } catch (error) {
-      await this.transferManager.recordRuntimeFailure(params.transferId, error);
-      throw error;
-    }
+    const runtime = await this.transferManager.runtimeFor(params.profilePath);
     await this.authorizeTransferScope(session, runtime, params.sessionId, "transferRegister");
     await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
     const started = await this.transferManager.ensureDriver({
@@ -1709,15 +1752,32 @@ export class WaitService {
     };
   }
 
-  private async handleListDeliverableEvents(): Promise<WaitServiceDeliverableEventsResult> {
-    const events = await listDeliverableCompletionEvents(this.deliveryOptions());
-    return { events: events.map(summarizeCompletionEvent) };
+  private async handleListDeliverableEvents(session: ConnectionSession): Promise<WaitServiceDeliverableEventsResult> {
+    const pending = await listDeliverableCompletionEvents(this.deliveryOptions());
+    const start = session.nextDeliveryId ? Math.max(0, pending.findIndex(e => e.eventId === session.nextDeliveryId)) : 0;
+    session.nextDeliveryId = undefined;
+    const events: WaitServiceDeliverableEventsResult["events"] = [];
+    // Leave room for the JSON envelope and a fully escaped 128-character request ID.
+    let remaining = WAIT_SERVICE_MAX_LINE_BYTES - 1024;
+    for (let i = 0; i < pending.length; i++) {
+      const event = pending[(start + i) % pending.length];
+      const summary = summarizeCompletionEvent(event);
+      const bytes = Buffer.byteLength(JSON.stringify(summary)) + 1;
+      if (bytes > remaining) {
+        session.nextDeliveryId = event.eventId;
+        break;
+      }
+      events.push(summary);
+      remaining -= bytes;
+    }
+    return { events };
   }
 
   private async handleBeginDelivery(
     session: ConnectionSession,
     claim: WaitServiceDeliveryClaimParams,
   ): Promise<WaitServiceDeliveryClaimResult> {
+    await this.observer.syncClaimAcknowledgements(claim.sessionId, claim.eventIds);
     const claimed = await claimCompletionEventDeliveries(claim, this.deliveryOptions());
     this.touchActivity();
     const eventIds = claimed.map(event => event.eventId);
@@ -1799,7 +1859,7 @@ export class WaitService {
       });
       return;
     }
-    if (this.state !== "running") {
+    if (this.state !== "running" && !(this.state === "stopping" && params.force)) {
       await this.writeErrorResponse(session.socket, id, {
         code: "SERVICE_STOPPING",
         message: "The shared wait service is not running",
@@ -1835,7 +1895,7 @@ export class WaitService {
   private async waitForWorkloadIdle(timeoutMs?: number): Promise<void> {
     if (!this.hasActiveWork()) return;
     const deadline = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
-    while (this.hasActiveWork()) {
+    while (!this.forceRequested && this.hasActiveWork()) {
       if (Date.now() >= deadline) return;
       await delay(25);
     }
@@ -1859,6 +1919,10 @@ export class WaitService {
   }
 
   private beginShutdown(options: { force: boolean; drain?: boolean; timeoutMs?: number }): Promise<void> {
+    if (options.force) {
+      this.forceRequested = true;
+      this.forced.resolve();
+    }
     if (this.shutdownPromise) return this.shutdownPromise;
     this.state = "stopping";
     if (options.drain && !options.force) this.draining = true;
@@ -1910,6 +1974,7 @@ export class WaitService {
     const drain = options.drain === true && !force;
     const stopReason = new WaitServiceError("SERVICE_STOPPING", "The shared wait service is stopping");
     this.transferManager.stopScanning();
+    this.observer.stopAcceptingInbox();
     const stopDriversEarly = !drain
       ? this.transferManager.abortDrivers(stopReason, force ? 500 : 1500)
       : Promise.resolve();
@@ -1918,7 +1983,16 @@ export class WaitService {
       stopDriversEarly,
     ]);
 
-    if (force) {
+    if (!this.forceRequested) {
+      await Promise.race([this.waitForInFlight(), this.forced.promise]);
+      if (drain) {
+        await this.waitForWorkloadIdle(options.timeoutMs);
+        this.draining = false;
+        await Promise.race([this.waitForInFlight(), this.forced.promise]);
+      }
+    }
+    if (this.forceRequested) {
+      if (drain) await this.transferManager.abortDrivers(stopReason, 500);
       await this.closeEndpointAndRegistry(true);
       await this.observer.stop({ force: true }).catch(() => undefined);
       await this.runtimeCache.closeAll().catch(() => undefined);
@@ -1932,11 +2006,7 @@ export class WaitService {
     // in-flight requests and (for --drain) observed workload settle; the
     // stopping state guard rejects new tasks. Only then release the endpoint
     // and registry so ensure cannot start a concurrent second instance.
-    await this.waitForInFlight();
-    if (drain) {
-      await this.waitForWorkloadIdle(options.timeoutMs);
-      await this.transferManager.abortDrivers(stopReason, 1500);
-    }
+    if (drain) await this.transferManager.abortDrivers(stopReason, 1500);
     await this.observer.stop({ force: false, timeoutMs: 500 }).catch(() => undefined);
     await this.runtimeCache.closeAll().catch(() => undefined);
     await this.transferManager.close().catch(() => undefined);
@@ -1970,6 +2040,28 @@ export class WaitService {
     error: { code: string; message: string; details?: Record<string, unknown> },
   ): Promise<void> {
     await this.writeMessage(socket, this.errorResponse(id, error));
+  }
+
+  /** Frame a single snapshot; subsequent pages never rescan a moving ledger. */
+  private async writeList(socket: Socket, id: string | number, result: WaitServiceListResult): Promise<void> {
+    const limit = WAIT_SERVICE_MAX_LINE_BYTES / 2;
+    let page: WaitServiceListResult = { tasks: [], events: [] };
+    let size = 0;
+    for (const field of ["tasks", "events", "transfers", "issues"] as const) {
+      for (const item of result[field] ?? []) {
+        const bytes = Buffer.byteLength(JSON.stringify(item)) + 1;
+        if (bytes > limit) throw new WaitServiceError("SERVICE_RESULT_TOO_LARGE", "A service list row exceeds the page limit");
+        if (size + bytes > limit) {
+          await this.writeMessage(socket, { type: "response", id, ok: true, more: true, result: page });
+          page = { tasks: [], events: [] };
+          size = 0;
+        }
+        const rows: unknown[] = page[field] ??= [];
+        rows.push(item);
+        size += bytes;
+      }
+    }
+    await this.writeMessage(socket, { type: "response", id, ok: true, result: page });
   }
 
   private writeMessage(socket: Socket, message: unknown): Promise<void> {

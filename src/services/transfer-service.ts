@@ -319,10 +319,19 @@ export class TransferService {
     await this.saveRecord(record);
     try { await this.ensureDriver(sessionId, transferId); }
     catch (error) {
-      const current = await this.localRecord(transferId, sessionId);
-      if (!TERMINAL_TRANSFER_STATES.has(current.state!) && current.state !== "unknown") await this.failLocal(current, "TRANSFER_DRIVER_START_FAILED", (error as Error).message);
-      Object.assign(error as Error, { transferId });
-      throw error;
+      // Only the initiating workspace knows which record it just created.
+      // Never overwrite another driver's progress on a late IPC rejection.
+      const invalid = (error as { code?: string }).code === "INVALID_CONFIG";
+      const execution = await this.claimDriver(transferId);
+      if (execution) {
+        try {
+          const current = await this.localRecord(transferId, sessionId);
+          if (current.state === "preparing" && current.initialRequest && !current.registrationPending) {
+            await this.failLocal(current, invalid ? "INVALID_CONFIG" : "TRANSFER_DRIVER_START_FAILED", (error as Error).message);
+          }
+        } finally { execution.close(); }
+      }
+      if (!invalid) throw Object.assign(error as Error, { transferId });
     }
     let observedPlan: TransferDriverPlan | undefined;
     try { observedPlan = await this.driverPlan(sessionId, transferId); } catch { observedPlan = undefined; }
@@ -334,6 +343,18 @@ export class TransferService {
       totalBytes: record.totalBytes, totalBytesKnown: record.totalBytesKnown, confirmedOffset: 0,
       driverRunning, resumeRequired,
       message: "Durably registered locally; attach ssh-mcp-job transfer wait to this identifier for completion delivery" };
+  }
+
+  private async claimDriver(transferId: string) {
+    const execution = createServer(socket => socket.destroy());
+    try {
+      execution.listen(transferDriverEndpoint(this.config.identity, transferId));
+      await once(execution, "listening");
+      return execution;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") return undefined;
+      throw error;
+    }
   }
 
   private async driver(transferId: string): Promise<{ pid: number; token: string;
@@ -424,16 +445,13 @@ export class TransferService {
       readyNotified = true;
       onReady?.(started);
     };
-    const endpoint = transferDriverEndpoint(this.config.identity, transferId);
-    const execution = createServer(socket => socket.destroy());
-    try { execution.listen(endpoint); await once(execution, "listening"); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
-        notifyReady(false);
-        return; // Another driver owns the OS endpoint.
-      }
+    const execution = await this.claimDriver(transferId).catch(error => {
       notifyReady(false);
       throw error;
+    });
+    if (!execution) {
+      notifyReady(false);
+      return;
     }
     const driverMeta = { pid: process.pid, token, ...owner };
     try {
@@ -456,7 +474,7 @@ export class TransferService {
             record = await this.localRecord(transferId, sessionId);
             record.state = outcome.state;
             record.confirmedOffset = outcome.confirmedOffset;
-            record.completedAt = Date.now();
+            record.completedAt ??= Date.now();
             await this.saveRecord(record);
             return;
           }
@@ -469,7 +487,7 @@ export class TransferService {
           record.state = outcome.state;
           record.confirmedOffset = outcome.confirmedOffset;
           record.error = null;
-          if (TERMINAL_TRANSFER_STATES.has(outcome.state)) record.completedAt = Date.now();
+          if (TERMINAL_TRANSFER_STATES.has(outcome.state)) record.completedAt ??= Date.now();
           await this.saveRecord(record);
         } catch (error) {
           if (signal?.aborted || error instanceof TransferDriverStopped
@@ -877,7 +895,7 @@ export class TransferService {
       try {
         await this.raw("transfer_verify", sessionId, { protocol: 2, transferId: record.transferId, sha256: receiverDigest }, signal);
       } catch (error) {
-        if ((error as { retriable?: boolean }).retriable === true) throw error;
+        if (signal?.aborted || (error as { retriable?: boolean }).retriable === true) throw error;
         const code = (error as RemoteAgentError)?.code;
         await this.failLocal(record, code ?? "VERIFY_MISMATCH",
           (error as Error).message || "The download failed its final verification");
@@ -904,28 +922,37 @@ export class TransferService {
     } finally { await stream.close(); }
   }
 
-  private async readManifest(record: LocalTransferRecord): Promise<Array<{ index: number; offset: number; size: number; sha256: string }>> {
+  private async readManifest(record: LocalTransferRecord) {
     const path = join(this.directory, record.transferId, "chunks.jsonl");
-    const entries = [];
+    const entries: Array<{ index: number; offset: number; size: number; sha256: string }> = [];
+    const input = createReadStream(path, { encoding: "utf8" });
+    let completeBytes = 0;
     try {
-    const lines = createInterface({ input: createReadStream(path, { encoding: "utf8" }), crlfDelay: Infinity });
-    for await (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try { entries.push(JSON.parse(trimmed)); }
-      catch { break; } // torn append tail: the manifest ends at its last complete line
-    }
+      const lines = createInterface({ input, crlfDelay: Infinity });
+      for await (const line of lines) {
+        let entry;
+        try { entry = JSON.parse(line); }
+        catch { break; }
+        if (!entry || entry.index !== entries.length || !Number.isSafeInteger(entry.size)
+          || entry.size <= 0 || entry.size > record.chunkSize || typeof entry.sha256 !== "string") break;
+        entries.push(entry);
+        completeBytes += Buffer.byteLength(line) + 1; // include the writer's LF
+      }
     } catch (error) {
       if (!isMissing(error)) throw error;
+    } finally {
+      input.destroy();
     }
-    return entries;
+    // A partial next line (or missing final LF) does not change the number of
+    // verified entries but must be repaired before another append.
+    return { entries, torn: completeBytes !== input.bytesRead };
   }
 
   /** Re-verify persisted chunks and rewind to the last trusted boundary (the
    * local twin of the remote upload heal). A missing temp restarts at zero. */
   private async healDownload(record: LocalTransferRecord): Promise<LocalTransferRecord> {
     const temp = record.tempPath!;
-    const entries = await this.readManifest(record);
+    const { entries, torn } = await this.readManifest(record);
     let trusted = 0;
     let trustedOffset = 0;
     const handle = await open(temp, "r+").catch(async error => {
@@ -968,7 +995,7 @@ export class TransferService {
         if (info) await this.ledger.attachIdentity(record.resourceId, `${info.dev}:${info.ino}`).catch(() => undefined);
       }
     }
-    if (trusted !== record.chunkCount) {
+    if (torn || trusted !== entries.length || trusted !== record.chunkCount || trustedOffset !== record.confirmedOffset) {
       const kept = entries.slice(0, trusted);
       const manifest = join(this.directory, record.transferId, "chunks.jsonl");
       const temporary = `${manifest}.${randomUUID()}.tmp`;
@@ -1493,9 +1520,22 @@ export class TransferService {
     }
     // A reclaimed remote registration has nothing left to consume remotely;
     // the local ack.json is then the whole record.
-    if (!localOnly) await this.raw("transfer_ack", sessionId, { transferId }).catch(error => {
-      if ((error as RemoteAgentError).code !== "REQUEST_EXPIRED_OR_UNKNOWN") throw error;
-    });
+    if (!localOnly) {
+      try {
+        await this.raw("transfer_ack", sessionId, { transferId }).catch(async error => {
+          if (error.code !== "TRANSFER_NOT_FINISHED" || record.direction !== "download" || state !== "completed") throw error;
+          // Shutdown can interrupt the sender commit after local publication.
+          // Only a matching durable receiver receipt authorizes this replay.
+          const receipt = JSON.parse(await readFile(join(this.directory, transferId, "receipt.json"), "utf8"));
+          if (receipt.schemaVersion !== 1 || receipt.bytes !== record.totalBytes ||
+              !Number.isFinite(receipt.committedAt) || receipt.committedAt !== record.completedAt) throw error;
+          await this.raw("transfer_commit", sessionId, { protocol: 2, transferId, targetIdentity: null });
+          await this.raw("transfer_ack", sessionId, { transferId });
+        });
+      } catch (error) {
+        if ((error as RemoteAgentError).code !== "REQUEST_EXPIRED_OR_UNKNOWN") throw error;
+      }
+    }
     await atomicJson(join(this.directory, transferId, "ack.json"),
       { schemaVersion: 1, transferId, state, acknowledgedAt: new Date().toISOString() });
     return { acknowledged: true, transferId, state };

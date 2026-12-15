@@ -225,7 +225,7 @@ async function runServiceTaskAction(
         ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
         ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
         ...(values.intent !== undefined ? { intent: values.intent } : {}),
-      }, 30000);
+      }, null); // The remote stages own their timeouts; never abandon an accepted start mid-flight.
       jobId = started.jobId;
       console.log(JSON.stringify({ kind: "task-started", jobId, sessionId, workspaceId: started.workspaceId }));
       if (action === "start") return;

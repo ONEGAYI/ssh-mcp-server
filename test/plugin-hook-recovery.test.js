@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
+import { loadWorkspaceConfig, identityStateDirectory } from '../build/config/workspace.js';
 import { getWaitServiceStatus } from '../build/services/wait-service-admin.js';
 import {
   countServiceHosts,
@@ -208,6 +209,28 @@ it('accepts camelCase fields while preferring snake_case values', async () => {
     const bothContext = assertPromptOutput(both, 'snake priority');
     assert.ok(bothContext.includes('session-snake'));
     assert.ok(!bothContext.includes('session-camel'));
+  });
+});
+
+it('offline hook omits acknowledged results and CLI-only work in a shared binding', async () => {
+  await withRoot('filtered', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    const profile = await writeProfile(root, '.ssh-mcp-workspace.json', { clients: ['zcode', 'codex'] });
+    const config = await loadWorkspaceConfig(profile);
+    const tasks = join(identityStateDirectory(config.localStateDir, config.identity), 'tasks');
+    for (const jobId of ['done-already', 'other-host']) {
+      const record = await offlineTask(profile, { jobId, command: 'hidden-command' });
+      if (jobId === 'other-host') {
+        await writeFile(join(tasks, jobId, 'record.json'), JSON.stringify({ ...record, wakeEligible: false }));
+      } else {
+        await writeFile(join(tasks, jobId, 'ack.json'), JSON.stringify({ jobId, acknowledgedAt: new Date().toISOString() }));
+      }
+      await writeInbox(stateDir, profile, { jobId, intent: 'hidden-intent' });
+      await writeEvent(stateDir, profile, { jobId, commandPreview: 'hidden-preview' });
+    }
+    const context = assertPromptOutput(runHook('user-prompt-submit', { input: promptInput(root), env }));
+    assert.doesNotMatch(context, /other-host|done-already|hidden-command|hidden-preview|hidden-intent/);
+    assert.equal(await exists(join(stateDir, 'service.json')), false);
   });
 });
 
