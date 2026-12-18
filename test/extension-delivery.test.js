@@ -142,6 +142,8 @@ it('delivers an accepted wake end-to-end, persists the attempt before send and s
       const stored = await getCompletionEvent(event.eventId, { stateDir, env: {} });
       assert.equal(stored.delivery.status, 'delivered');
       assert.equal(stored.delivery.outcome, 'accepted');
+      assert.equal(stored.delivery.queuedAt, stored.delivery.deliveredAt);
+      assert.equal(stored.delivery.startedAt, undefined);
       assert.equal(stored.delivery.commandId, 'cmd-happy');
       assert.equal(stored.delivery.inputId, 'cmd-happy');
       assert.equal(stored.delivery.attempts, 1);
@@ -159,6 +161,7 @@ it('delivers an accepted wake end-to-end, persists the attempt before send and s
         const summary = listed.events.find(item => item.eventId === event.eventId);
         assert.equal(summary.delivery.status, 'delivered');
         assert.equal(summary.delivery.outcome, 'accepted');
+        assert.equal(summary.delivery.queuedAt, stored.delivery.deliveredAt);
       } finally {
         client.close();
       }
@@ -168,6 +171,37 @@ it('delivers an accepted wake end-to-end, persists the attempt before send and s
     } finally {
       await engine.stop();
     }
+  });
+});
+
+it('queues once across merge windows and sends one catch-up summary after consumption', async () => {
+  await withService({}, async ({ stateDir, prepare }) => {
+    const first = await writeEvent(stateDir, 'initial');
+    await prepare(() => {});
+    const { ctx, calls } = createHost((input, n) => acceptedResult(input, 'queued-' + n));
+    const engine = new ExtensionWakeEngine(ctx, engineOptions(stateDir));
+    const hook = await connectWaitService({ stateDir, clientType: 'hook' });
+    const delivered = async event => (await getCompletionEvent(event.eventId, { stateDir })).delivery.status === 'delivered';
+    try {
+      await engine.start();
+      await waitUntil(() => delivered(first));
+      const second = await writeEvent(stateDir, 'follow-up-a');
+      // Each independent delivery proves the engine polled and flushed a new window.
+      const independent = await writeEvent(stateDir, 'other-a', { sessionId: 'other-a' });
+      await waitUntil(() => delivered(independent));
+      await hook.sessionStopped(first.sessionId);
+      const third = await writeEvent(stateDir, 'follow-up-b');
+      const another = await writeEvent(stateDir, 'other-b', { sessionId: 'other-b' });
+      await waitUntil(() => delivered(another));
+      const own = () => calls.send.filter(input => input.sessionId === first.sessionId);
+      assert.equal(own().length, 1);
+      await hook.sessionStopped(first.sessionId);
+      await waitUntil(async () => await delivered(second) && await delivered(third));
+      assert.equal(own().length, 2);
+      assert.match(own()[1].prompt, /follow-up-a/);
+      assert.match(own()[1].prompt, /follow-up-b/);
+      assert.doesNotMatch(own()[1].prompt, /initial|other-a|other-b/);
+    } finally { hook.close(); await engine.stop(); }
   });
 });
 

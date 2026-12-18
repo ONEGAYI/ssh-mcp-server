@@ -19,7 +19,7 @@ import type { TransferOutcome } from "./transfer-service.js";
 
 export const WAIT_SERVICE_MAX_LINE_BYTES = 1024 * 1024;
 export const WAIT_SERVICE_METHODS = [
-  "status", "list", "stop", "registerTask",
+  "status", "list", "stop", "registerTask", "sessionStopped",
   "listDeliverableEvents", "beginDelivery", "reportDelivery",
   "startTask", "waitTask", "taskStatus", "taskCancel", "taskAck",
   "transferStart", "transferWait", "transferStatus", "transferResume",
@@ -157,6 +157,7 @@ export interface WaitServiceDeliveryReportParams {
   sessionId: string;
   requestId: string;
   outcome: CompletionEventDeliveryOutcome;
+  delivery?: "queued" | "start_now";
   inputId?: string;
   commandId?: string;
   reason?: string;
@@ -317,6 +318,7 @@ export type ParamsValidation =
     ok: true;
     scope?: WaitServiceScope;
     stop?: WaitServiceStopParams;
+    stoppedSessionId?: string;
     registration?: TaskObservationRegistration;
     deliveryClaim?: WaitServiceDeliveryClaimParams;
     deliveryReport?: WaitServiceDeliveryReportParams;
@@ -649,8 +651,14 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
       },
     };
   }
+  if (method === "sessionStopped") {
+    if (Object.keys(params).length !== 1 || typeof params.sessionId !== "string" || !IDENTITY_FIELD_PATTERN.test(params.sessionId)) {
+      return invalidParams("Expected only a valid sessionStopped sessionId");
+    }
+    return { ok: true, stoppedSessionId: params.sessionId };
+  }
   if (method === "reportDelivery") {
-    const allowed = ["sessionId", "requestId", "outcome", "inputId", "commandId", "reason"];
+    const allowed = ["sessionId", "requestId", "outcome", "delivery", "inputId", "commandId", "reason"];
     for (const key of Object.keys(params)) {
       if (!allowed.includes(key)) return invalidParams(`Unknown reportDelivery parameter: ${key}`);
     }
@@ -663,6 +671,10 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
     if (typeof params.outcome !== "string"
       || !(COMPLETION_EVENT_DELIVERY_OUTCOMES as readonly string[]).includes(params.outcome)) {
       return invalidParams("Invalid reportDelivery outcome");
+    }
+    const delivery = params.delivery;
+    if (delivery !== undefined && (params.outcome !== "accepted" || (delivery !== "queued" && delivery !== "start_now"))) {
+      return invalidParams("Invalid reportDelivery delivery");
     }
     const optional = (name: string, max: number): string | undefined | null => {
       const value = params[name];
@@ -682,6 +694,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
         sessionId: params.sessionId,
         requestId: params.requestId,
         outcome: params.outcome as CompletionEventDeliveryOutcome,
+        ...(delivery !== undefined ? { delivery } : {}),
         ...(inputId !== undefined ? { inputId } : {}),
         ...(commandId !== undefined ? { commandId } : {}),
         ...(reason !== undefined ? { reason } : {}),

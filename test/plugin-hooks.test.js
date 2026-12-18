@@ -2,7 +2,8 @@ import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { getWaitServiceStatus } from '../build/services/wait-service-admin.js';
+import { getCompletionEvent } from '../build/services/wait-service-events.js';
+import { getWaitServiceStatus, ensureWaitService } from '../build/services/wait-service-admin.js';
 import {
   countServiceHosts,
   exists,
@@ -188,6 +189,29 @@ it('ensures service for unconfirmed completion events in the ledger', async () =
     assert.equal(status.running, true);
     await stopService(stateDir);
     await waitNoServiceHosts(stateDir, 4000);
+  });
+});
+
+it('signals only the current session on an already running service even without local bindings', async () => {
+  await withRoot('stop-signal', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    const profile = await writeProfile(root, 'not-a-binding.json');
+    const at = new Date().toISOString();
+    const event = await writeEvent(stateDir, profile, {
+      delivery: { status: 'delivered', attempts: 1, deliveredAt: at, queuedAt: at },
+    });
+    const read = async () => (await getCompletionEvent(event.eventId, { stateDir })).delivery;
+    const stop = id => assertQuietNonBlocking(runHook('stop', { input: stopInput(root, id), env }));
+    stop('session-own');
+    assert.equal((await getWaitServiceStatus({ stateDir })).running, false);
+    await ensureWaitService({ stateDir });
+    stop('session-other');
+    assert.equal((await read()).startedAt, undefined);
+    stop('session-own');
+    assert.ok((await read()).startedAt);
+    assert.equal((await read()).consumedAt, undefined);
+    stop('session-own');
+    assert.ok((await read()).consumedAt);
   });
 });
 

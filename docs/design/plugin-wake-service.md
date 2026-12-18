@@ -170,8 +170,8 @@ CLI ssh-mcp-job
 1. MCP `remote_bash` 或 CLI `run`/`start` 完成远端 `task_register` + `task_start` 并写本机任务记录后，向 `~/.ssh-mcp-agent/service/inbox/` 写一个任务观察登记（含绑定 profile 路径、`workspaceId`、`bindingName`（若有）、`sessionId`、`jobId`、`intent`、创建时间、稳定登记 id）；若服务正在运行，在同一操作中经 IPC 注册（失败或服务忙时依赖 inbox 持久文件并返回可观察 warning/状态）。
 2. 插件 hook 或 CLI `ensure` 拉起服务；服务读取 inbox（每 1 秒扫描），按绑定加载配置并与既有 `TaskService`/远端执行器交互，轮询任务状态与输出偏移（复用现有 `TaskService.wait` 逻辑）；连接失败按 500ms–8s 指数退避。
 3. 任务到达终态后，服务写本地完成记录与完成事件（含 schemaVersion、稳定 64 位十六进制 `eventId`、`jobId`、`workspaceId`、`binding`、`sessionId`、`intent`、最多 200 字符命令预览、状态、退出码/原因、耗时、完成时间、输出与 ack 提示），更新唤醒账本为 `pending`。事件按稳定 `eventId` 幂等，不重复生成。`eventId` 沿用 `TaskService.status()` 的派生 `sha256(JSON.stringify([workspaceId, jobId, state, completedAt]))`；其中派生首项历史上标记为 `workspaceId`，实际是绑定本地身份 `WorkspaceConfig.identity` 而非 profile 的 `workspaceId`，规则保持不变以兼容既有事件。
-4. 扩展进程轮询服务可投递事件，服务将可投递事件按会话分组；扩展按 2 秒短窗合并后调用 `sessions.sendToSession`，投递前持久化尝试（`requestId`/`attemptAt`），接受后写 `delivered`（含 `inputId`/`commandId` 回执标识），可重试拒绝按有界退避（1s–30s）重试，最多 5 次；未知结果/未回报尝试转为待恢复且不自动重发。
-5. 若事件在 5 分钟投递窗口内无法送达（扩展未授权、会话不可达、会话已删除等），保留在账本并转为 `deferred` 待恢复；不阻止服务空闲退出，不向其他会话转发；下一次 `UserPromptSubmit` 或 `remote_pending` 读取账本并注入未确认结果。
+4. 扩展进程轮询服务可投递事件，服务将可投递事件按会话分组；扩展按 2 秒短窗合并后调用 `sessions.sendToSession`，投递前持久化尝试（`requestId`/`attemptAt`），接受后写 `delivered`（含 `inputId`/`commandId` 回执标识和 `queuedAt` 或 `startedAt`），同会话后续事件等待上一批释放，可重试拒绝按有界退避（1s–30s）重试，最多 5 次；未知结果/未回报尝试转为待恢复且不自动重发。
+5. 等待上一批消费时暂停计时，释放后重开 5 分钟投递窗口。若窗口内无法送达（扩展未授权、会话不可达、会话已删除等），保留在账本并转为 `deferred` 待恢复；不阻止服务空闲退出，不向其他会话转发；下一次 `UserPromptSubmit` 或 `remote_pending` 读取账本并注入未确认结果。
 6. 任务终态后的 `remote_ack` 仍由现有工具/CLI 完成；只有 ack 后才从待处理语义中移除并确认事件，避免“只打印结果不等于已处理”。任务在完成事件可投递前已被 ack 时抑制/确认对应唤醒事件。
 7. 传输不写入上述完成事件账本：服务托管传输驱动并更新传输记录与 `transfers/` 登记，由传输工具/CLI 与恢复提示完成结果读取与确认；扩展不会因传输完成被唤醒。
 
@@ -197,7 +197,7 @@ CLI ssh-mcp-job
 
 ### 5.1 允许的插件 hook（仅插件级，非工作区）
 
-- `Stop`：钩子脚本保持薄入口（wrapper 超时 12 秒）；读取当前 `cwd` 与 `session_id`，离线发现当前会话/绑定的未确认任务、未完成观察登记、待恢复完成事件或待处理传输；存在工作时写入待接管传输登记并调用 `ssh-mcp-job service ensure`，立即返回，不阻塞等待器，也不启动每任务进程；没有工作时只读退出，不创建服务状态。输入非法/无绑定/状态不可读时退出 0，不阻塞主回合。
+- `Stop`：钩子脚本保持薄入口（wrapper 超时 12 秒）；读取当前 `cwd` 与 `session_id`，离线发现当前会话/绑定的未确认任务、未完成观察登记、待恢复完成事件或待处理传输；存在工作时写入待接管传输登记并调用 `ssh-mcp-job service ensure`，立即返回，不阻塞等待器，也不启动每任务进程；另向已运行的同版本服务报告本会话回合结束（`sessionStopped`），失败静默。没有待接管工作时不启动服务，不创建服务目录。输入非法/无绑定/状态不可读时退出 0，不阻塞主回合。
 - `UserPromptSubmit`：恢复提示注入（wrapper 超时 15 秒）——由当前会话离线发现绑定的待确认任务、观察登记、未确认完成事件、待处理传输与服务状态，向模型注入真实会话标识、绑定列表与处理指引（`remote_bash`/`remote_wait`/`remote_output`/`remote_status`/`remote_ack`/`remote_bindings`/`remote_service` 与 CLI/传输指引）；离线可用的读取，不依赖 SSH；存在工作时 ensure 服务，否则只读状态。输出受 8 KiB 预算约束并提示截断后查询完整列表。
 - `SessionStart`：可选远端规则/技能目录注入（wrapper 超时 65 秒），保留现有 profile `sessionStart` 开关语义，默认关闭；仅对启用的绑定执行并受总输出预算限制（16 KiB，超出截断并提示），不作为必需路径。
 - 插件 hook 不需要工作区信任，自动启用 hook runner；不向项目 `.zcode/config.json` 写 hook。`hooks/entry.mjs` 是稳定、无依赖的包装器，动态导入 `build/cli/plugin-hook.js`，构建缺失或处理失败时静默退出 0。
@@ -233,7 +233,7 @@ CLI ssh-mcp-job
 
 ### 6.2 唤醒消息
 
-- 对同一会话，在一个默认 2 秒合并窗口（可配置）内到达的完成事件合并为一条唤醒输入；通过 `sessions.sendToSession` 的队列投递（带 `requestId`，沿用宿主扩展发的 `queue` 语义），不中断当前轮。窗口内每会话最多排队 50 条事件。
+- 对同一会话，在一个默认 2 秒合并窗口（可配置）内到达的完成事件合并为一条唤醒输入；通过 `sessions.sendToSession` 的队列投递（带 `requestId`，沿用宿主扩展发的 `queue` 语义），不中断当前轮。扩展每会话暂存最多 50 个事件。跨窗口按[同会话单飞](wake-single-flight.md)限制在途通知：宿主接受后区分排队与立即执行，等待整批确认、Stop 推断消费或超时再合并补投。期间待投事件暂停过期，释放后重新计算 5 分钟窗口。
 - 消息为有界摘要（默认最多 10 条事件/批、总长度上限 4000 字符，超出截断并说明另有事件），不内嵌完整日志、stdout/stderr 或环境变量：
   - 开头标识“这是来自 ssh-mcp 插件/共享服务的自动完成通知，不是用户的新指令”，并带 `sessionId`；
   - 每个任务：`jobId`、`intent`（有界）、命令预览（有界）、状态、退出码/错误摘要、耗时、`eventId`、完成时间；

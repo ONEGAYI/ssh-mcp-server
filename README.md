@@ -260,6 +260,8 @@ ZCode 插件模式（推荐）：
 
 Agent 调用 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久远端任务后立即返回 `jobId`，主回合结束，不需要设置原生后台 Shell `run_in_background: true`，也不启动 `ssh-mcp-job run` 等待器。共享等待服务观察任务；完成后插件扩展按 2 秒合并窗经 `sessions.sendToSession` 唤醒原会话，摘要只含 `jobId`、`intent`、有界命令预览、状态、退出码/错误摘要、耗时与 `eventId`，不内嵌完整日志。Agent 收到唤醒后核对状态、读取日志并处理结果，再调用 `remote_ack`；一次处理多项结果时用 `jobIds` 批量确认，确认成功后任务从 `remote_pending` 移除。`remote_wait` 仅用于最多 10 秒的短观察，不替代完成投递。
 
+会话忙时，后续完成的任务先留在账本，不逐条排队。上一条通知处理完再合并补投；如果没有收到任务确认或回合结束信号，服务会在 5 分钟后放行。需要马上查看结果时，用 `remote_pending` 查询，别重复执行命令。
+
 Codex、AGY 与未迁移旧项目：使用恢复钩子提供的真实 `sessionId` 与 job CLI 入口，按各自宿主后台流程运行 `run`/`wait`（Codex 本机命令会话续读，AGY `run_command` 异步通知与 `manage_task`，旧 ZCode 工作区原生后台 Shell）；CLI 自动 ensure 共享等待服务，结果仍按既有 `task-result` 格式交接并 `remote_ack`。旧工作区接入不再是 ZCode 的主流程，新项目请使用插件 `remote_bash`。
 
 共享等待服务管理：`ssh-mcp-job service ensure|status|list|stop|reap` 可无 workspace/session 参数运行；`service list` 支持 `--workspace-id`/`--binding`/`--session` 过滤；`service stop` 支持 `--drain`/`--force`，不取消远端任务/传输；`service reap` 清理过期注册、死端点、旧等待器与失效传输驱动并保护 PID 复用。MCP 的 `remote_service` 只读查询 `status`/`list`。服务状态目录 `~/.ssh-mcp-agent/service/` 保存发现信息、令牌、观察登记、完成事件与传输登记；空闲 5 分钟自动退出，退出不删除任务与账本。

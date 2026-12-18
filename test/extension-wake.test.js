@@ -284,7 +284,7 @@ it('classifies sendToSession results and thrown errors into delivery outcomes', 
       admission: 'accepted',
       delivery: 'queued',
     }),
-    { outcome: 'accepted', inputId: 'cmd-1', commandId: 'cmd-1' },
+    { outcome: 'accepted', delivery: 'queued', inputId: 'cmd-1', commandId: 'cmd-1' },
   );
   assert.deepEqual(
     classifySendResult({
@@ -295,7 +295,7 @@ it('classifies sendToSession results and thrown errors into delivery outcomes', 
       delivery: 'start_now',
       inputId: 'input-explicit',
     }),
-    { outcome: 'accepted', inputId: 'input-explicit', commandId: 'cmd-1' },
+    { outcome: 'accepted', delivery: 'start_now', inputId: 'input-explicit', commandId: 'cmd-1' },
   );
   assert.equal(classifySendResult({
     admission: 'rejected', delivery: 'none', reason: 'sessions.write not-granted',

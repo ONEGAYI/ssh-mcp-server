@@ -22,9 +22,12 @@ import {
   createCompletionEvent,
   getCompletionEvent,
   deferExpiredCompletionEvents,
+  deliveryWindowStart,
+  notificationDeadlines,
+  DEFAULT_CONSUME_TIMEOUT_MS,
   readCompletionEvents,
   summarizeCompletionEvent,
-  updateCompletionEventDelivery,
+  markCompletionEventConfirmed,
   writeCompletionEvent,
   completionEventMatchesScope,
   DEFAULT_COMPLETION_EVENT_DELIVERY_WINDOW_MS,
@@ -75,6 +78,7 @@ export interface TaskObservationOptions {
   retryBaseMs?: number;
   retryMaxMs?: number;
   deliveryWindowMs?: number;
+  consumeTimeoutMs?: number;
   createRuntime?: ObservationRuntimeFactory;
   /** When provided, the host alone owns caching and runtime disposal. */
   sharedRuntime?: ObservationRuntimeFactory;
@@ -240,6 +244,7 @@ export class TaskObservationEngine {
   private readonly retryBaseMs: number;
   private readonly retryMaxMs: number;
   private readonly deliveryWindowMs: number;
+  readonly consumeTimeoutMs: number;
   private readonly createRuntime: ObservationRuntimeFactory;
   private readonly sharedRuntime?: ObservationRuntimeFactory;
   private readonly onWorkChanged?: () => void;
@@ -266,6 +271,7 @@ export class TaskObservationEngine {
     this.retryBaseMs = options.retryBaseMs ?? DEFAULT_OBSERVATION_RETRY_BASE_MS;
     this.retryMaxMs = options.retryMaxMs ?? DEFAULT_OBSERVATION_RETRY_MAX_MS;
     this.deliveryWindowMs = options.deliveryWindowMs ?? DEFAULT_COMPLETION_EVENT_DELIVERY_WINDOW_MS;
+    this.consumeTimeoutMs = options.consumeTimeoutMs ?? DEFAULT_CONSUME_TIMEOUT_MS;
     this.sharedRuntime = options.sharedRuntime;
     this.createRuntime = options.createRuntime ?? (profilePath => createWorkspaceRuntime(profilePath, { isolated: true }));
     this.onWorkChanged = options.onWorkChanged;
@@ -275,6 +281,7 @@ export class TaskObservationEngine {
       ["retryBaseMs", this.retryBaseMs],
       ["retryMaxMs", this.retryMaxMs],
       ["deliveryWindowMs", this.deliveryWindowMs],
+      ["consumeTimeoutMs", this.consumeTimeoutMs],
     ] as const) {
       if (!Number.isFinite(value) || value < 0) throw new WaitServiceError("SERVICE_INVALID_OPTION", `${name} must be nonnegative`);
     }
@@ -364,11 +371,7 @@ export class TaskObservationEngine {
     this.stopping = false;
     try {
       await this.refreshLedger();
-      const transferred = await deferExpiredCompletionEvents({
-        stateDir: this.paths.stateDir,
-        now: this.clock.now(),
-        deliveryWindowMs: this.deliveryWindowMs,
-      });
+      const transferred = await this.expireEvents();
       if (transferred.length > 0) await this.refreshLedger();
       await this.scanInbox();
       await this.syncAcknowledgedEvents();
@@ -431,11 +434,7 @@ export class TaskObservationEngine {
         this.maintenanceInFlight = true;
         try {
           const pendingBefore = this.pendingEvents();
-          const expired = await deferExpiredCompletionEvents({
-            stateDir: this.paths.stateDir,
-            now: this.clock.now(),
-            deliveryWindowMs: this.deliveryWindowMs,
-          });
+          const expired = await this.expireEvents();
           await this.refreshLedger();
           if (expired.length > 0) {
             this.recordError(`Deferred ${expired.length} expired completion event(s)`, "DELIVERY_WINDOW_EXPIRED");
@@ -888,7 +887,9 @@ export class TaskObservationEngine {
         return false;
       }
       this.syncIssues.delete(`ack:${event.eventId}`);
-      const updated = await updateCompletionEventDelivery(event.eventId, { status: "confirmed" }, { stateDir: this.paths.stateDir });
+      const updated = await markCompletionEventConfirmed(event.eventId, {}, {
+        stateDir: this.paths.stateDir, now: this.clock.now(), consumeTimeoutMs: this.consumeTimeoutMs,
+      });
       this.replaceLedgerEvent(updated);
       this.notifyWorkChanged();
       return true;
@@ -931,6 +932,7 @@ export class TaskObservationEngine {
     }
     if (changed) {
       await this.refreshLedger();
+      this.scheduleWindowTimer();
       this.notifyWorkChanged();
     }
   }
@@ -962,23 +964,27 @@ export class TaskObservationEngine {
     this.notifyWorkChanged();
   }
 
+  private expireEvents(): Promise<CompletionEvent[]> {
+    return deferExpiredCompletionEvents({
+      stateDir: this.paths.stateDir,
+      now: this.clock.now(),
+      deliveryWindowMs: this.deliveryWindowMs,
+      consumeTimeoutMs: this.consumeTimeoutMs,
+    });
+  }
+
   private scheduleWindowTimer(): void {
     if (!this.running || this.stopping) return;
     this.clearWindowTimer();
     const now = this.clock.now();
+    const held = notificationDeadlines(this.ledgerEvents, this.consumeTimeoutMs);
     let earliest: number | undefined;
-    let expired = false;
     for (const event of this.ledgerEvents) {
       if (event.delivery.status !== "pending") continue;
-      const deadline = Date.parse(event.completedAt) + this.deliveryWindowMs;
-      if (!Number.isFinite(deadline)) continue;
-      if (deadline <= now) {
-        expired = true;
-        continue;
-      }
+      const release = event.wakeEligible === false ? undefined : held.get(event.sessionId);
+      const deadline = release ?? (deliveryWindowStart(event) + this.deliveryWindowMs);
       if (earliest === undefined || deadline < earliest) earliest = deadline;
     }
-    if (expired) earliest = now;
     if (earliest === undefined) return;
     this.windowTimer = this.clock.setTimeout(() => {
       this.windowTimer = undefined;
@@ -989,15 +995,10 @@ export class TaskObservationEngine {
   private async runWindowTick(): Promise<void> {
     if (this.stopping) return;
     try {
-      const changed = await deferExpiredCompletionEvents({
-        stateDir: this.paths.stateDir,
-        now: this.clock.now(),
-        deliveryWindowMs: this.deliveryWindowMs,
-      });
-      if (changed.length > 0) {
-        await this.refreshLedger();
-        this.notifyWorkChanged();
-      }
+      await this.expireEvents();
+      // A timeout can refresh pending windows without deferring any event.
+      await this.refreshLedger();
+      this.notifyWorkChanged();
     } catch (error) {
       this.recordError(error, "LEDGER_TRANSITION_FAILED");
     }
@@ -1005,11 +1006,7 @@ export class TaskObservationEngine {
   }
 
   async list(scope: WaitServiceScope = {}): Promise<WaitServiceListResult> {
-    await deferExpiredCompletionEvents({
-      stateDir: this.paths.stateDir,
-      now: this.clock.now(),
-      deliveryWindowMs: this.deliveryWindowMs,
-    });
+    await this.expireEvents();
     await this.refreshLedger();
     await this.syncAcknowledgedEvents();
     const events = this.ledgerEvents;
