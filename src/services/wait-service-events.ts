@@ -584,9 +584,24 @@ export function deliveryWindowStart(event: CompletionEvent): number {
   return Date.parse(event.delivery.windowStartedAt ?? event.completedAt);
 }
 
+/** True when an attempt was persisted but no receipt outcome was ever recorded. */
+export function isCompletionEventDeliveryUnresolved(event: CompletionEvent): boolean {
+  const delivery = event.delivery;
+  if (delivery.attempts <= 0) return false;
+  if (delivery.requestId === undefined) return false;
+  if (delivery.outcome !== undefined) return false;
+  return delivery.status !== "delivered" && delivery.status !== "confirmed";
+}
+
 function notificationDeadline(event: CompletionEvent, timeout: number): number | undefined {
   const d = event.delivery;
-  if (event.wakeEligible === false || d.status !== "delivered" || d.consumedAt) return undefined;
+  if (event.wakeEligible === false) return undefined;
+  // Offline catch-up may already be past completedAt + deliveryWindowMs.
+  // Until the receipt arrives, the claim has its own bounded lease.
+  if (isCompletionEventDeliveryUnresolved(event)) {
+    return Date.parse(d.attemptAt ?? d.lastAttemptAt ?? event.completedAt) + timeout;
+  }
+  if (d.status !== "delivered" || d.consumedAt) return undefined;
   const start = d.startedAt ?? d.deliveredAt;
   return start ? Date.parse(start) + timeout : undefined;
 }
@@ -600,6 +615,25 @@ export function notificationDeadlines(events: CompletionEvent[], timeout = DEFAU
     deadlines.set(event.sessionId, Math.max(deadline, deadlines.get(event.sessionId) ?? deadline));
   }
   return deadlines;
+}
+
+/** Refresh only waiting events, not the send itself or its retry budget. */
+export async function refreshWaitingWindowsLocked(
+  events: CompletionEvent[],
+  releasing: Set<string>,
+  options: CompletionEventWindowOptions,
+): Promise<void> {
+  if (!releasing.size) return;
+  const paths = documentPaths(options);
+  const windowStartedAt = new Date(options.now ?? Date.now()).toISOString();
+  for (const event of events) {
+    if (!releasing.has(event.sessionId) || event.delivery.status !== "pending"
+      || event.wakeEligible === false || isCompletionEventDeliveryUnresolved(event)) continue;
+    const updated = await writeCompletionEventDocument(completionEventPath(paths, event.eventId), {
+      ...event, delivery: { ...event.delivery, windowStartedAt },
+    });
+    event.delivery = updated.delivery;
+  }
 }
 
 /** Called with the ledger lock held. Refresh waiters BEFORE removing the last
@@ -621,6 +655,18 @@ export async function settleNotificationsLocked(
     if (deadline === undefined) continue;
     const stopped = signal?.kind === "stop";
     const acknowledged = signal?.kind === "ack" && signal.eventId === event.eventId;
+    if (isCompletionEventDeliveryUnresolved(event)) {
+      // A turn ending before the receipt tells us nothing about this send.
+      if (acknowledged) {
+        releasing.add(event.sessionId);
+      } else if (deadline <= now) {
+        changes.set(event, { status: "deferred", outcome: "unknown", lastError: "Delivery receipt timed out; recovery required" });
+        releasing.add(event.sessionId);
+      } else {
+        active.add(event.sessionId);
+      }
+      continue;
+    }
     const queued = event.delivery.queuedAt && !event.delivery.startedAt;
     if (acknowledged || deadline <= now || (stopped && !queued)) {
       changes.set(event, { consumedAt: at });
@@ -630,21 +676,16 @@ export async function settleNotificationsLocked(
       active.add(event.sessionId);
     }
   }
-  if (!changes.size) return false;
+  if (!changes.size && !releasing.size) return false;
+  for (const sessionId of active) releasing.delete(sessionId);
+  await refreshWaitingWindowsLocked(events, releasing, { ...options, now });
   const paths = documentPaths(options);
-  async function persist(event: CompletionEvent, patch: CompletionEventDeliveryPatch): Promise<void> {
+  for (const [event, patch] of changes) {
     const updated = await writeCompletionEventDocument(completionEventPath(paths, event.eventId), {
       ...event, delivery: { ...event.delivery, ...patch },
     });
     event.delivery = updated.delivery;
   }
-  for (const event of events) {
-    if (event.delivery.status === "pending" && event.wakeEligible !== false
-      && releasing.has(event.sessionId) && !active.has(event.sessionId)) {
-      await persist(event, { windowStartedAt: at });
-    }
-  }
-  for (const [event, patch] of changes) await persist(event, patch);
   return true;
 }
 
@@ -719,7 +760,7 @@ export async function markCompletionEventConfirmed(
 ): Promise<CompletionEvent> {
   return withCompletionEventStoreLock(options, async () => {
     const current = await getCompletionEvent(eventId, options);
-    if (current?.delivery.status === "delivered" && !current.delivery.consumedAt) {
+    if (current && notificationDeadline(current, options.consumeTimeoutMs ?? DEFAULT_CONSUME_TIMEOUT_MS) !== undefined) {
       const { events } = await readCompletionEvents(options);
       await settleNotificationsLocked(events, options, { kind: "ack", sessionId: current.sessionId, eventId });
     }

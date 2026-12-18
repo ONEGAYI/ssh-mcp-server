@@ -163,6 +163,114 @@ it('rolls back a partial batch claim when the second persistence fails before de
   });
 });
 
+it('keeps a catch-up send exclusive even when its original window expires before the receipt', async () => {
+  await withService({}, async ({ stateDir, clock, service }) => {
+    const first = await makeEvent(stateDir, 'offline-first', { clock, now: BASE_TIME - 120000 });
+    const next = await makeEvent(stateDir, 'offline-next', { clock, now: BASE_TIME - 120000 });
+    await service.list(); // both are now unattempted deferred events
+    const a = await connect(stateDir);
+    const b = await connect(stateDir);
+    const sessionId = first.sessionId;
+    const claim = { sessionId, requestId: 'catch-up-1', eventIds: [first.eventId] };
+    const another = { sessionId, requestId: 'catch-up-2', eventIds: [next.eventId] };
+    try {
+      await a.beginDelivery(claim);
+      await service.list(); // expiry scan races the still outstanding send
+      assert.deepEqual((await b.listDeliverableEvents()).events.map(e => e.jobId), []);
+      await assert.rejects(b.beginDelivery(another), { code: 'EVENT_NOT_DELIVERABLE' });
+      a.close();
+      await waitUntil(async () => (await getCompletionEvent(first.eventId, { stateDir })).delivery.outcome === 'unknown');
+      assert.deepEqual((await b.listDeliverableEvents()).events.map(e => e.jobId), [next.jobId]);
+      await b.beginDelivery(another);
+    } finally { a.close(); b.close(); }
+  });
+});
+
+it('holds retries during a slow send, ignores Stop before a receipt and bounds a lost receipt', async () => {
+  await withService({ serviceOptions: { consumeTimeoutMs: 90000 } }, async ({ stateDir, clock, service }) => {
+    const first = await makeEvent(stateDir, 'slow-send', { clock });
+    const waiting = await makeEvent(stateDir, 'retry-after-send', { clock, delivery: {
+      status: 'pending', attempts: 1, requestId: 'old-retry', outcome: 'rejected', nextAttemptAt: iso(BASE_TIME + 1000),
+    } });
+    const extension = await connect(stateDir);
+    const hook = await connect(stateDir, 'hook');
+    const batch = { sessionId: first.sessionId, requestId: 'slow' };
+    try {
+      await extension.beginDelivery({ ...batch, eventIds: [first.eventId] });
+      await clock.advance(61000);
+      await hook.sessionStopped(first.sessionId);
+      await service.list();
+      assert.equal((await getCompletionEvent(waiting.eventId, { stateDir })).delivery.status, 'pending');
+      assert.deepEqual((await extension.listDeliverableEvents()).events, []);
+      await clock.advance(29000);
+      await service.list();
+      const timedOut = (await getCompletionEvent(first.eventId, { stateDir })).delivery;
+      assert.equal(timedOut.outcome, 'unknown');
+      assert.equal(timedOut.status, 'deferred');
+      const { events } = await extension.listDeliverableEvents();
+      assert.deepEqual(events.map(e => e.eventId), [waiting.eventId]);
+      assert.equal(events[0].delivery.windowStartedAt, iso(clock.now()));
+      await extension.reportDelivery({ ...batch, outcome: 'rejected' });
+      assert.equal((await getCompletionEvent(first.eventId, { stateDir })).delivery.outcome, 'unknown');
+    } finally { extension.close(); hook.close(); }
+  });
+});
+
+it('restores waiting retries when a slow send fails or its extension disconnects', async () => {
+  await withService({}, async ({ stateDir, clock, service }) => {
+    for (const mode of ['rejected', 'disconnect']) {
+      const sessionId = 'session-' + mode;
+      const first = await makeEvent(stateDir, mode, { clock, sessionId });
+      const retry = await makeEvent(stateDir, 'retry-' + mode, { clock, sessionId, delivery: {
+        status: 'pending', attempts: 1, requestId: 'old-' + mode, outcome: 'rejected',
+      } });
+      const client = await connect(stateDir);
+      try {
+        await client.beginDelivery({ sessionId, requestId: mode, eventIds: [first.eventId] });
+        await clock.advance(61000);
+        if (mode === 'disconnect') {
+          client.close();
+          await waitUntil(async () => (await getCompletionEvent(first.eventId, { stateDir })).delivery.outcome === 'unknown');
+        } else {
+          await client.reportDelivery({ sessionId, requestId: mode, outcome: 'rejected' });
+        }
+        await service.list();
+        const stored = (await getCompletionEvent(retry.eventId, { stateDir })).delivery;
+        assert.equal(stored.status, 'pending', mode);
+        assert.equal(stored.windowStartedAt, iso(clock.now()), mode);
+        assert.equal(stored.attempts, 1);
+      } finally { client.close(); }
+    }
+  });
+});
+
+it('does not write another session’s expired receipt while claiming a healthy batch', async t => {
+  await withService({ serviceOptions: { inboxScanIntervalMs: 60000 } }, async ({ stateDir, clock }) => {
+    const stale = await makeEvent(stateDir, 'locked-receipt', { clock, delivery: {
+      status: 'delivered', attempts: 1, deliveredAt: iso(BASE_TIME - 301000),
+    } });
+    const healthy = await makeEvent(stateDir, 'healthy', { clock, sessionId: 'sess-2' });
+    const client = await connect(stateDir);
+    const rename = fs.rename;
+    const mocked = t.mock.method(fs, 'rename', async (from, to) => {
+      if (to === join(stateDir, 'events', stale.eventId + '.json')) {
+        throw Object.assign(new Error('unwritable unrelated receipt'), { code: 'EIO' });
+      }
+      return rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      const batch = { sessionId: healthy.sessionId, requestId: 'healthy-batch', eventIds: [healthy.eventId] };
+      assert.deepEqual(await client.beginDelivery(batch), batch);
+      assert.equal((await getCompletionEvent(stale.eventId, { stateDir })).delivery.consumedAt, undefined);
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+      client.close();
+    }
+  });
+});
+
 it('manual drain allows the extension to deliver outstanding work', async () => {
   await withService({}, async ({ stateDir, clock, service }) => {
     const event = await makeEvent(stateDir, 'during-drain', { clock });
