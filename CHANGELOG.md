@@ -4,7 +4,7 @@
 
 ## [4.0.1] - 2026-12-18
 
-ZCode 会话忙碌时，后续完成的任务先留在账本，等上一批通知处理结束再合并补投，不再每隔一个短窗口就占用一个新回合。无需新增会话读取权限。详见 [PR #73](https://github.com/ONEGAYI/ssh-mcp-server/pull/73)。
+ZCode 会话忙碌时，后续完成的任务先留在账本，等上一批通知处理结束再合并补投，不再每隔一个短窗口就占用一个新回合。无需新增会话读取权限。详见 [PR #73](https://github.com/ONEGAYI/ssh-mcp-server/pull/73)。[下载 v4.0.1 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.1)。
 
 ### Bug 修复
 
