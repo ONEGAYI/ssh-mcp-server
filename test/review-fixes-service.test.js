@@ -1393,6 +1393,11 @@ it('I: read-only status/list/hook/remote_service probes keep an idle old service
       assert.equal(cliList.service.buildVersion, '9.9.9');
       await assertStillAlive('CLI service status/list');
 
+      const { runStopHookInput } = await import('../build/cli/plugin-hook.js');
+      const stop = await runStopHookInput({ hook_event_name: 'Stop', cwd: root, session_id: 'idle' }, { env });
+      assert.equal(stop.ensured, false);
+      await assertStillAlive('idle Stop signal');
+
       plugin = await connectPluginTool(root, stateDir);
       const pluginStatusReply = await plugin.callTool({ name: 'remote_service', arguments: { action: 'status' } });
       assert.equal(pluginStatusReply.isError, undefined, pluginStatusReply.content?.[0]?.text);

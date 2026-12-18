@@ -38,7 +38,16 @@ import {
   type WaitServiceEnsureOptions,
   type WaitServiceEnsureResult,
 } from "../services/wait-service-admin.js";
-import { WaitServiceError, type WaitServiceStateDirOptions } from "../services/wait-service-common.js";
+import { connectWaitService } from "../services/wait-service-client.js";
+import {
+  readWaitServiceRegistry,
+  resolveWaitServiceStateDir,
+  waitServicePaths,
+  WAIT_SERVICE_PROTOCOL_VERSION,
+  WaitServiceError,
+  type WaitServiceStateDirOptions,
+} from "../services/wait-service-common.js";
+import { SERVER_CONFIG } from "../config/server.js";
 import { formatSessionStartOutput, sessionStartContext } from "../services/session-context.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
 
@@ -284,6 +293,27 @@ export interface StopHookResult {
   service?: WaitServiceEnsureResult;
 }
 
+/** Connect only. A missing/old service must not prevent offline takeover. */
+async function signalTurnEnd(sessionId: string, options: WaitServiceStateDirOptions): Promise<void> {
+  try {
+    // A mismatched hello asks the old service to drain. Only ensure may do that.
+    const paths = waitServicePaths(resolveWaitServiceStateDir(options));
+    const entry = await readWaitServiceRegistry(paths.registryPath);
+    if (entry.status !== "valid" || entry.registry.protocolVersion !== WAIT_SERVICE_PROTOCOL_VERSION
+      || entry.registry.buildVersion !== SERVER_CONFIG.version) return;
+    const client = await connectWaitService({
+      ...options, clientType: "hook", connectTimeoutMs: 150, requestTimeoutMs: 350,
+    });
+    try {
+      await client.sessionStopped(sessionId);
+    } finally {
+      client.close();
+    }
+  } catch {
+    // Best effort: acknowledgement and timeout still release the batch.
+  }
+}
+
 /**
  * Stop is a thin ensure gate: when the current session has offline work that
  * the shared wait service must take over, start/attach the per-user singleton
@@ -293,7 +323,10 @@ export async function runStopHookInput(input: JsonRecord, deps: PluginHookDeps =
   const parsed = parseZcodeHookInput(input);
   if (!parsed || parsed.eventName !== "Stop") return { workFound: false, ensured: false };
   const stateOptions: WaitServiceStateDirOptions = deps.env ? { env: deps.env } : {};
-  const scan = await collectBindingWork(parsed.cwd, parsed.sessionId, stateOptions);
+  const [, scan] = await Promise.all([
+    signalTurnEnd(parsed.sessionId, stateOptions),
+    collectBindingWork(parsed.cwd, parsed.sessionId, stateOptions),
+  ]);
   if (!scan.workFound) return { workFound: false, ensured: false };
   await registerPendingTransfers(scan.bindings, parsed.sessionId, stateOptions);
   const ensure = deps.ensureService ?? ensureWaitService;

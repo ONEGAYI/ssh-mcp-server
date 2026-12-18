@@ -331,6 +331,7 @@ ZCode 插件模式（推荐）：
 
 - 直接调用 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId` 与 `state=starting`；主回合不被等待占用，不需要 ZCode 原生后台 Shell，也不需要 `ssh-mcp-job run` 等待器。返回中的 `registration` 显示 inbox/服务登记状态；失败 warning 不丢失 `jobId`。
 - 共享等待服务观察任务（1 秒轮询，断线 500ms–8s 退避）；任务完成后写稳定 `eventId` 的完成事件账本；插件扩展每 1 秒轮询可投递事件，同会话 2 秒合并窗经 `sessions.sendToSession` 队列唤醒原会话。摘要包含 `jobId`、`intent`、有界命令预览、状态、退出码/错误、耗时与 `eventId`，并注明这是自动通知而非用户新指令；不内嵌完整日志/环境变量。
+- 会话忙时只投一批，后来完成的任务先留在账本。整批确认后，或服务根据 Stop 推断该轮已完成后，再合并补投。排队通知的第一次 Stop 只表示前一轮结束；若一直没有后续信号，服务从接受或推定开始处理时起等 5 分钟再放行。超过 10 项或摘要长度上限时分批补投。[同会话合并规则](wake-single-flight.md)
 - 收到唤醒后核对状态、读取日志并处理结果，再调用 `remote_ack`；一次处理多项结果时用 `sessionId` 和 `jobIds`（1–50 个编号）批量确认。`remote_pending` 可离线查看本会话未确认任务；`remote_service` 只读查看服务观察摘要。
 - 未授权 `sessions.write`、扩展离线或会话不可达时，事件在账本中按有界退避后转 `deferred` 待恢复，不无限占用空闲租约，也不转发其他会话；`UserPromptSubmit` 恢复提示与 `remote_pending` 接管。冷会话是否自动拉起新轮待真实 4.2.1 实测。
 

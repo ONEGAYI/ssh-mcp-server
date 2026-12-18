@@ -10,6 +10,11 @@ import {
   CompletionEventStoreError,
   completionEventPath,
   parseCompletionEvent,
+  deliveryWindowStart,
+  notificationDeadlines,
+  isCompletionEventDeliveryUnresolved,
+  settleNotificationsLocked,
+  refreshWaitingWindowsLocked,
   readCompletionEvents,
   withCompletionEventStoreLock,
   writeCompletionEventDocument,
@@ -52,6 +57,7 @@ const EVENT_ID_PATTERN = /^[0-9a-f]{64}$/;
 export interface DeliveryPolicyOptions extends WaitServiceStateDirOptions {
   now?: number;
   deliveryWindowMs?: number;
+  consumeTimeoutMs?: number;
   maxAttempts?: number;
   retryBaseMs?: number;
   retryMaxMs?: number;
@@ -104,14 +110,7 @@ export function isRetryableDeliveryOutcome(outcome: CompletionEventDeliveryOutco
   return (RETRYABLE_DELIVERY_OUTCOMES as readonly string[]).includes(outcome);
 }
 
-/** True when an attempt was persisted but no receipt outcome was ever recorded. */
-export function isCompletionEventDeliveryUnresolved(event: CompletionEvent): boolean {
-  const delivery = event.delivery;
-  if (delivery.attempts <= 0) return false;
-  if (delivery.requestId === undefined) return false;
-  if (delivery.outcome !== undefined) return false;
-  return delivery.status !== "delivered" && delivery.status !== "confirmed";
-}
+export { isCompletionEventDeliveryUnresolved };
 
 /** Pure deliverability check for extension wake delivery. */
 export function isCompletionEventDeliverable(
@@ -140,13 +139,22 @@ export function isCompletionEventDeliverable(
   return false;
 }
 
+function heldSessions(events: CompletionEvent[], now: number, timeout?: number): Set<string> {
+  const held = new Set<string>();
+  for (const [sessionId, deadline] of notificationDeadlines(events, timeout)) {
+    if (deadline > now) held.add(sessionId);
+  }
+  return held;
+}
+
 /** Fast-forward: read all deliverable completion events in ledger order. Read-only. */
 export async function listDeliverableCompletionEvents(
   options: DeliveryPolicyOptions = {},
 ): Promise<CompletionEvent[]> {
   const policy = resolvePolicy(options);
   const read = await readCompletionEvents(options);
-  return read.events.filter(event => isCompletionEventDeliverable(event, { ...options, ...policy }));
+  const held = heldSessions(read.events, policy.now, options.consumeTimeoutMs);
+  return read.events.filter(event => !held.has(event.sessionId) && isCompletionEventDeliverable(event, policy));
 }
 
 export interface ClaimDeliveryInput {
@@ -159,6 +167,7 @@ export interface ReportDeliveryInput {
   sessionId: string;
   requestId: string;
   outcome: CompletionEventDeliveryOutcome;
+  delivery?: "queued" | "start_now";
   inputId?: string;
   commandId?: string;
   reason?: string;
@@ -202,6 +211,9 @@ function validateReportInput(input: ReportDeliveryInput): void {
     || !(COMPLETION_EVENT_DELIVERY_OUTCOMES as readonly string[]).includes(input.outcome)) {
     throw deliveryError("DELIVERY_INVALID", "Invalid delivery outcome");
   }
+  if (input.delivery !== undefined && (input.outcome !== "accepted" || !["queued", "start_now"].includes(input.delivery))) {
+    throw deliveryError("DELIVERY_INVALID", "Invalid host delivery mode");
+  }
   if (!validOptionalText(input.inputId, 256)) throw deliveryError("DELIVERY_INVALID", "Invalid delivery inputId");
   if (!validOptionalText(input.commandId, 256)) throw deliveryError("DELIVERY_INVALID", "Invalid delivery commandId");
   if (!validOptionalText(input.reason, 500)) throw deliveryError("DELIVERY_INVALID", "Invalid delivery reason");
@@ -221,6 +233,8 @@ export async function claimCompletionEventDeliveries(
   const paths = waitServicePaths(resolveWaitServiceStateDir(options));
   return withCompletionEventStoreLock(options, async () => {
     const read = await readCompletionEvents(options);
+    const sessionEvents = read.events.filter(event => event.sessionId === input.sessionId);
+    const held = heldSessions(sessionEvents, policy.now, options.consumeTimeoutMs);
     const eventsById = new Map(read.events.map(event => [event.eventId, event]));
     const invalidFiles = new Set(read.issues.map(issue => issue.file));
     const selected: CompletionEvent[] = [];
@@ -235,17 +249,21 @@ export async function claimCompletionEventDeliveries(
       if (event.sessionId !== input.sessionId) {
         throw deliveryError("EVENT_SESSION_MISMATCH", `Completion event ${eventId} belongs to a different session`);
       }
-      if (!isCompletionEventDeliverable(event, { ...options, ...policy })) {
+      if (held.has(event.sessionId) || !isCompletionEventDeliverable(event, policy)) {
         throw deliveryError("EVENT_NOT_DELIVERABLE", `Completion event ${eventId} is not deliverable`);
       }
       selected.push(event);
     }
+    // Settle only after validating the entire batch. An inaccessible receipt
+    // in another session must not prevent this extension from sending.
+    await settleNotificationsLocked(sessionEvents, { ...options, now: policy.now });
     const attemptIso = new Date(policy.now).toISOString();
     const claimed: CompletionEvent[] = [];
     for (const event of selected) {
       const delivery: CompletionEventDelivery = {
         status: "pending",
         attempts: event.delivery.attempts + 1,
+        windowStartedAt: event.delivery.windowStartedAt,
         requestId: input.requestId,
         attemptAt: attemptIso,
         lastAttemptAt: attemptIso,
@@ -289,6 +307,10 @@ function nextDeliveryForReport(
       && (input.commandId === undefined || input.commandId === current.commandId)) {
       return undefined;
     }
+    if (current.status === "delivered") {
+      // A late receipt can enrich identifiers, but must never restart the notification.
+      return { ...current, inputId: input.inputId ?? current.inputId, commandId: input.commandId ?? current.commandId };
+    }
     const inputId = input.inputId ?? current.inputId;
     const commandId = input.commandId ?? current.commandId;
     return {
@@ -297,7 +319,9 @@ function nextDeliveryForReport(
       ...(current.requestId !== undefined ? { requestId: current.requestId } : {}),
       ...(current.attemptAt !== undefined ? { attemptAt: current.attemptAt } : {}),
       ...(current.lastAttemptAt !== undefined ? { lastAttemptAt: current.lastAttemptAt } : {}),
-      deliveredAt: current.deliveredAt ?? receiptIso,
+      windowStartedAt: current.windowStartedAt,
+      deliveredAt: receiptIso,
+      ...(input.delivery === "queued" ? { queuedAt: receiptIso } : { startedAt: receiptIso }),
       ...(inputId !== undefined ? { inputId } : {}),
       ...(commandId !== undefined ? { commandId } : {}),
       outcome: "accepted",
@@ -306,7 +330,7 @@ function nextDeliveryForReport(
   // Never downgrade a delivered/confirmed event with a late failure/unknown receipt.
   if (current.status === "delivered" || current.status === "confirmed") return undefined;
   // A repeated report for the same persisted attempt is idempotent (claim clears outcome).
-  if (current.outcome === input.outcome) return undefined;
+  if (current.outcome === "unknown" || current.outcome === input.outcome) return undefined;
 
   const fallbackReason = input.outcome === "unknown"
     ? "Delivery outcome is unknown; recovery required"
@@ -314,6 +338,7 @@ function nextDeliveryForReport(
   const lastError = boundedReason(input.reason ?? fallbackReason, fallbackReason);
   const base = {
     attempts,
+    windowStartedAt: current.windowStartedAt,
     ...(current.requestId !== undefined ? { requestId: current.requestId } : {}),
     ...(current.attemptAt !== undefined ? { attemptAt: current.attemptAt } : {}),
     ...(current.lastAttemptAt !== undefined ? { lastAttemptAt: current.lastAttemptAt } : {}),
@@ -326,8 +351,7 @@ function nextDeliveryForReport(
   if (input.outcome === "unknown") {
     return { status: "deferred", ...base };
   }
-  const completedMs = Date.parse(event.completedAt);
-  const deadlineBase = Number.isFinite(completedMs) ? completedMs : Date.parse(event.createdAt);
+  const deadlineBase = deliveryWindowStart(event);
   const exhausted = attempts >= policy.maxAttempts
     || (Number.isFinite(deadlineBase) && policy.now >= deadlineBase + policy.deliveryWindowMs);
   if (exhausted) {
@@ -361,6 +385,9 @@ export async function reportCompletionEventDelivery(
         throw deliveryError("EVENT_SESSION_MISMATCH", `Delivery request ${input.requestId} belongs to a different session`);
       }
     }
+    if (input.outcome !== "accepted" && matching.some(isCompletionEventDeliveryUnresolved)) {
+      await refreshWaitingWindowsLocked(read.events, new Set([input.sessionId]), { ...options, now: policy.now });
+    }
     let updated = 0;
     for (const event of matching) {
       const nextDelivery = nextDeliveryForReport(event, input, policy);
@@ -393,7 +420,7 @@ export async function markCompletionEventAttemptsUnknown(
       }
     }
   }
-  resolvePolicy(options);
+  const policy = resolvePolicy(options);
   const paths = waitServicePaths(resolveWaitServiceStateDir(options));
   const lastError = boundedReason(
     reason,
@@ -402,10 +429,12 @@ export async function markCompletionEventAttemptsUnknown(
   const filter = eventIds !== undefined ? new Set(eventIds) : undefined;
   return withCompletionEventStoreLock(options, async () => {
     const read = await readCompletionEvents(options);
+    const unresolved = read.events.filter(event =>
+      (!filter || filter.has(event.eventId)) && isCompletionEventDeliveryUnresolved(event));
+    const releasing = new Set(unresolved.map(event => event.sessionId));
+    await refreshWaitingWindowsLocked(read.events, releasing, { ...options, now: policy.now });
     const updatedIds: string[] = [];
-    for (const event of read.events) {
-      if (filter !== undefined && !filter.has(event.eventId)) continue;
-      if (!isCompletionEventDeliveryUnresolved(event)) continue;
+    for (const event of unresolved) {
       const current = event.delivery;
       const nextDelivery: CompletionEventDelivery = {
         status: "deferred",

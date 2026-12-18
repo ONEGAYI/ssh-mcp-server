@@ -452,6 +452,11 @@ export class WaitServiceClient {
     );
   }
 
+  /** Hook-only: a turn ended, not an acknowledgement of task results. */
+  sessionStopped(sessionId: string): Promise<{ ok: true }> {
+    return this.request("sessionStopped", { sessionId });
+  }
+
   /** Extension-only: report the host sendToSession receipt for a persisted attempt. */
   reportDelivery(input: WaitServiceDeliveryReportParams, timeoutMs?: number): Promise<WaitServiceDeliveryReportResult> {
     const params: Record<string, unknown> = {
@@ -459,6 +464,7 @@ export class WaitServiceClient {
       requestId: input.requestId,
       outcome: input.outcome,
     };
+    if (input.delivery !== undefined) params.delivery = input.delivery;
     if (input.inputId !== undefined) params.inputId = input.inputId;
     if (input.commandId !== undefined) params.commandId = input.commandId;
     if (input.reason !== undefined) params.reason = input.reason;

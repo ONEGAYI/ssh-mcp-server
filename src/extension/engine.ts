@@ -450,10 +450,7 @@ export class ExtensionWakeEngine {
         await client.reportDelivery({
           sessionId: batch.sessionId,
           requestId: batch.requestId,
-          outcome: receipt.outcome,
-          ...(receipt.inputId !== undefined ? { inputId: receipt.inputId } : {}),
-          ...(receipt.commandId !== undefined ? { commandId: receipt.commandId } : {}),
-          ...(receipt.reason !== undefined ? { reason: receipt.reason } : {}),
+          ...receipt,
         });
       } catch (error) {
         this.log("warn", `Could not report delivery result for session ${batch.sessionId}: ${describeError(error)}`);

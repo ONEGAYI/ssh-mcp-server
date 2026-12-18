@@ -74,6 +74,7 @@ import {
   CompletionEventStoreError,
   readCompletionEvents,
   summarizeCompletionEvent,
+  recordSessionStop,
 } from "./wait-service-events.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 import { ToolError } from "../utils/tool-error.js";
@@ -146,6 +147,7 @@ export interface WaitServiceOptions {
   retryBaseMs?: number;
   retryMaxMs?: number;
   deliveryWindowMs?: number;
+  consumeTimeoutMs?: number;
   /** #65 wake delivery policy (bounded retries before deferring for recovery). */
   maxDeliveryAttempts?: number;
   deliveryRetryBaseMs?: number;
@@ -290,6 +292,7 @@ export class WaitService {
       ...(options.retryBaseMs !== undefined ? { retryBaseMs: options.retryBaseMs } : {}),
       ...(options.retryMaxMs !== undefined ? { retryMaxMs: options.retryMaxMs } : {}),
       ...(options.deliveryWindowMs !== undefined ? { deliveryWindowMs: options.deliveryWindowMs } : {}),
+      ...(options.consumeTimeoutMs !== undefined ? { consumeTimeoutMs: options.consumeTimeoutMs } : {}),
       ...options.observation,
       sharedRuntime: profilePath => this.runtimeCache.get(profilePath),
       stateDir: this.paths.stateDir,
@@ -833,11 +836,12 @@ export class WaitService {
       await this.writeErrorResponse(session.socket, envelope.request.id, params.error);
       return;
     }
+    const stoppingTurn = session.hello?.clientType === "hook" && envelope.request.method === "sessionStopped";
     const delivering = session.hello?.clientType === "extension" && (
       envelope.request.method === "listDeliverableEvents" || envelope.request.method === "beginDelivery"
       || envelope.request.method === "reportDelivery");
     if (this.state === "stopped" || (this.state === "stopping" &&
-        !(this.draining && !this.forceRequested && delivering))) {
+        !(this.draining && !this.forceRequested && (delivering || stoppingTurn)))) {
       if (this.state === "stopping" && envelope.request.method === "stop" && params.stop?.force) {
         await this.handleStopRequest(session, envelope.request.id, params.stop);
         return;
@@ -954,6 +958,10 @@ export class WaitService {
         this.assertCliClient(session);
         result = await this.taskOperation(session, envelope.request.method, params.taskRef!);
         if (envelope.request.method !== "taskStatus") this.touchActivity();
+      } else if (envelope.request.method === "sessionStopped") {
+        if (!stoppingTurn) throw new WaitServiceError("SERVICE_FORBIDDEN", "Only hook clients may signal a session Stop");
+        if (await recordSessionStop(params.stoppedSessionId!, this.deliveryOptions())) await this.observer.reloadLedger();
+        result = { ok: true };
       } else if (envelope.request.method === "listDeliverableEvents"
         || envelope.request.method === "beginDelivery"
         || envelope.request.method === "reportDelivery") {
@@ -1746,6 +1754,7 @@ export class WaitService {
       stateDir: this.paths.stateDir,
       now,
       deliveryWindowMs: this.deliveryPolicy.deliveryWindowMs,
+      consumeTimeoutMs: this.observer.consumeTimeoutMs,
       maxAttempts: this.deliveryPolicy.maxAttempts,
       retryBaseMs: this.deliveryPolicy.retryBaseMs,
       retryMaxMs: this.deliveryPolicy.retryMaxMs,

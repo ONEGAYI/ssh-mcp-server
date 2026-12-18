@@ -2,6 +2,12 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [Unreleased]
+
+### 修复
+
+- ZCode 忙碌时，同一会话不再每隔一个合并窗口就排一条完成通知。后续任务先记入账本，整批确认、Stop 推断上一条处理结束或 5 分钟超时后，再合并补投。无需新增授权。升级时请同步更新插件、共享服务和 CLI，旧版无法识别新增的投递时间字段。
+
 ## [4.0.0] - 2026-12-15
 
 ZCode 现在由插件全局提供工作区工具和恢复钩子。新项目不再写入项目级 ZCode MCP 或 hook，**只导入 setup 服务不能获得日常工具**。Windows x64 离线包带便携 Node，预构建插件不含 Node，不需要用户安装依赖。详见 [PR #71](https://github.com/ONEGAYI/ssh-mcp-server/pull/71)。

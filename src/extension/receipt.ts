@@ -8,6 +8,7 @@ import type { CompletionEventDeliveryOutcome } from "../services/wait-service-ev
  */
 export interface DeliveryReceipt {
   outcome: CompletionEventDeliveryOutcome;
+  delivery?: "queued" | "start_now";
   inputId?: string;
   commandId?: string;
   reason?: string;
@@ -47,6 +48,7 @@ export function classifySendResult(result: unknown): DeliveryReceipt {
     const inputId = explicitInputId ?? commandId;
     return {
       outcome: "accepted",
+      ...(result.delivery === "queued" || result.delivery === "start_now" ? { delivery: result.delivery } : {}),
       ...(inputId !== undefined ? { inputId } : {}),
       ...(commandId !== undefined ? { commandId } : {}),
     };
