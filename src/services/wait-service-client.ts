@@ -39,6 +39,7 @@ import {
   type WaitServiceWaitTaskResult,
 } from "./wait-service-protocol.js";
 import type { WakeProgress } from "./wait-service-events.js";
+import type { TaskOrigin } from "./task-origin.js";
 import type { TransferOutcome } from "./transfer-service.js";
 import type { TaskObservationRegistration } from "./wait-service-inbox.js";
 
@@ -456,8 +457,8 @@ export class WaitServiceClient {
     );
   }
 
-  promptCovered(sessionId: string, eventIds: string[]): Promise<{ ok: true }> {
-    return this.request("promptCovered", { sessionId, eventIds });
+  promptCovered(sessionId: string, eventIds: string[], origin?: TaskOrigin): Promise<{ ok: true }> {
+    return this.request("promptCovered", { sessionId, eventIds, origin });
   }
 
   wakeProgress(input: WakeProgress): Promise<{ ok: true }> {

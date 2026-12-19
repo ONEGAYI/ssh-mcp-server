@@ -6,6 +6,7 @@ import { loadWorkspaceConfig, identityStateDirectory } from '../build/config/wor
 import { getWaitServiceStatus } from '../build/services/wait-service-admin.js';
 import { runUserPromptSubmitInput } from '../build/cli/plugin-hook.js';
 import { taskOriginFor } from '../build/services/task-origin.js';
+import { TaskService } from '../build/services/task-service.js';
 import {
   countServiceHosts,
   exists,
@@ -111,6 +112,41 @@ it('dual transfer recovery: ZCode repairs only its own scoped registration on a 
     for (const row of [other, legacy]) {
       assert.ok(!context.includes(row.transferId));
       assert.equal(await exists(path(row)), false);
+    }
+  });
+});
+
+it('Codex prompt restores scoped transfers across bindings within the same global task and transfer budget', async () => {
+  await withRoot('codex', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    env.CODEX_HOME = root;
+    for (const name of ['a', 'b']) {
+      const path = await writeProfile(root, '.ssh-mcp-workspace.' + name + '.json', {
+        workspaceId: 'ws-' + name, clients: ['codex', 'zcode'], codexIntegration: 'plugin',
+      });
+      const config = await loadWorkspaceConfig(path);
+      const origin = await taskOriginFor(config, 'codex', root);
+      await seedPendingTransfer(path, { transferId: 'f'.repeat(31) + name, origin: await taskOriginFor(config, 'zcode') });
+      await seedPendingTransfer(path, { transferId: 'e'.repeat(31) + name });
+      for (let i = 0; i < 6; i++) await seedPendingTransfer(path, { transferId: name.repeat(31) + i, origin });
+      if (name === 'b') {
+        const tasks = new TaskService({ call: async () => ({ jobId: 'own-job' }) }, config.localStateDir, config.identity);
+        await tasks.start({ origin, sessionId: 'session-own', command: 'echo hello', cwd: '/work' });
+      }
+    }
+    const output = await runUserPromptSubmitInput(promptInput(root), {
+      host: 'codex', env, ensureService: async () => ({ running: false }), getServiceStatus: async () => ({ running: false }),
+    });
+    const text = output.hookSpecificOutput.additionalContext;
+    assert.match(text, /own-job/);
+    assert.equal(text.match(/"transferId":/g)?.length, 9);
+    assert.match(text, /其余 3 个传输.*remote_transfer_pending/);
+    assert.ok(Buffer.byteLength(text) <= 8192);
+    for (const name of ['a', 'b']) {
+      assert.ok(text.includes(name.repeat(31)));
+      const file = id => join(stateDir, 'transfers', id + '.json');
+      assert.equal(JSON.parse(await readFile(file(name.repeat(31) + '5'))).origin.host, 'codex');
+      for (const foreign of ['e', 'f']) assert.equal(await exists(file(foreign.repeat(31) + name)), false);
     }
   });
 });

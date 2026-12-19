@@ -81,7 +81,9 @@ async function main() {
   const profile = values.workspace ?? await findProfile(cwd);
   if (!profile) { console.log("{}"); return; }
   const config = await loadWorkspaceConfig(profile);
-  if (!config.clients.includes(client)) { console.log("{}"); return; }
+  if (!config.clients.includes(client) || (client === "codex" && config.codexIntegration === "plugin")) {
+    console.log("{}"); return;
+  }
   const within = client === "agy"
     ? relative(...await Promise.all([canonicalOrResolve(config.localRoot), canonicalOrResolve(cwd)]))
     : relative(config.localRoot, resolve(cwd));

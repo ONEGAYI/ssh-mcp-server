@@ -40,8 +40,8 @@ function unavailable() {
   return new RemoteAgentError("CODEX_IDENTITY_UNAVAILABLE", "Check your private Codex home permissions and retry in a new turn.");
 }
 
-export async function trustedCodexHome(): Promise<string> {
-  const home = process.env.CODEX_HOME ?? join(homedir(), ".codex");
+export async function trustedCodexHome(env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  const home = env.CODEX_HOME ?? join(homedir(), ".codex");
   if (!absolute(home)) throw unavailable();
   return realpath(home);
 }
@@ -54,8 +54,7 @@ async function directory(path: string) {
   return { root, id: String(dev) + ":" + String(ino) };
 }
 
-async function privateDir() {
-  const home = await trustedCodexHome();
+async function privateDir(home: string, create = true) {
   let owner = String(process.getuid?.());
   const run = promisify(execFile);
   const opts = { windowsHide: true, timeout: 1500 };
@@ -69,10 +68,15 @@ async function privateDir() {
     owner = sid;
   }
   const dir = join(home, "ssh-mcp-pretool-v1-" + owner);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const info = await lstat(dir);
+  if (create) await mkdir(dir, { recursive: true, mode: 0o700 });
+  const info = await lstat(dir).catch(error => {
+    if (!create && error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!info) return dir;
   if (!info.isDirectory() || info.isSymbolicLink()) throw unavailable();
   if (system) {
+    if (!create) return dir;
     // chmod does not protect Windows files. Remove inherited access before writing.
     await run(join(system, "icacls.exe"), [dir, "/inheritance:r", "/grant:r", "*" + owner + ":(OI)(CI)F"], opts);
   } else if (info.uid !== process.getuid!() || (info.mode & 0o077)) {
@@ -132,7 +136,7 @@ async function transact<T>(key: Key, action: (args: {
   save: () => Promise<void>; remember: () => Promise<void>;
 }) => Promise<T>) {
   try {
-    const dir = await privateDir();
+    const dir = await privateDir(await trustedCodexHome());
     const release = await lock(dir);
     try {
       const path = join(dir, "calls.json");
@@ -156,6 +160,23 @@ async function transact<T>(key: Key, action: (args: {
     if (error instanceof RemoteAgentError) throw error;
     throw unavailable();
   }
+}
+
+function checkPin(prior: string, current: Awaited<ReturnType<typeof directory>>) {
+  const original = JSON.parse(prior);
+  if (original.directory !== current.id || relative(original.root, current.root)) throw conflict();
+}
+
+/** SessionStart and Prompt may check an existing pin, but cannot establish
+ * one or register/consume a tool call. No writes for unbound projects. */
+export async function codexHookIdentity(input: unknown, env?: NodeJS.ProcessEnv) {
+  const event = hook.pick({ session_id: true, cwd: true }).parse(input);
+  const home = await trustedCodexHome(env);
+  const current = await directory(event.cwd);
+  const pin = join(await privateDir(home, false), digest(event.session_id) + ".root");
+  const prior = await read(pin);
+  if (prior !== undefined) checkPin(prior, current);
+  return { cwd: current.root, home };
 }
 
 export async function registerCodexCall(input: unknown): Promise<void> {
@@ -212,8 +233,7 @@ export async function claimCodexCall(tool: string, meta: unknown) {
     if (prior === undefined) {
       await writeFile(pin, pinValue, { flag: "wx", mode: 0o600 });
     } else {
-      const original = JSON.parse(prior);
-      if (original.directory !== current.id || relative(original.root, current.root)) throw conflict();
+      checkPin(prior, current);
     }
     return { workspaceRoot: current.root, sessionId: threadId };
   });
