@@ -180,12 +180,12 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
       create: z.boolean().optional(), overwrite: z.boolean().optional().describe("Explicit whole-file replacement intent; must pair with expectedVersion"),
       expectedVersion: z.string().optional().describe("Version from a metadataOnly read; required with overwrite"),
     }), { error: issue => issue.code === "unrecognized_keys"
-      ? `Unsupported MCP transfer arguments: ${issue.keys.join(", ")}; use CLI --chunk-size/--budget for advanced tuning.` : undefined }), async ({ input, sessionId: owner, context }) => {
+      ? `Unsupported MCP transfer arguments: ${issue.keys.join(", ")}; use CLI --chunk-size/--budget for advanced tuning.` : undefined }), async ({ input, sessionId: owner, context, signal }) => {
       if (input.action === "cancel" || input.action === "ack") {
         if (!input.transferId) throw new RemoteAgentError("INVALID_REQUEST", input.action + " requires the transferId returned by start");
         return input.action === "cancel"
           ? context.transfers.cancel(owner, input.transferId)
-          : context.transfers.acknowledge(owner, input.transferId);
+          : context.transfers.acknowledge(owner, input.transferId, signal);
       }
       if (input.action === "start") {
         if (!input.localPath || !input.path) throw new RemoteAgentError("INVALID_REQUEST", "start requires localPath and path");
@@ -205,12 +205,12 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
       create: z.boolean().optional(), overwrite: z.boolean().optional().describe("Explicit whole-file replacement intent for the local target; must pair with expectedVersion"),
       expectedVersion: z.string().optional().describe("Version reported for the existing local target; required with overwrite"),
     }), { error: issue => issue.code === "unrecognized_keys"
-      ? `Unsupported MCP transfer arguments: ${issue.keys.join(", ")}; use CLI --chunk-size/--budget for advanced tuning.` : undefined }), async ({ input, sessionId: owner, context }) => {
+      ? `Unsupported MCP transfer arguments: ${issue.keys.join(", ")}; use CLI --chunk-size/--budget for advanced tuning.` : undefined }), async ({ input, sessionId: owner, context, signal }) => {
       if (input.action === "cancel" || input.action === "ack") {
         if (!input.transferId) throw new RemoteAgentError("INVALID_REQUEST", input.action + " requires the transferId returned by start");
         return input.action === "cancel"
           ? context.transfers.cancel(owner, input.transferId)
-          : context.transfers.acknowledge(owner, input.transferId);
+          : context.transfers.acknowledge(owner, input.transferId, signal);
       }
       if (input.action === "start") {
         if (!input.path || !input.localPath) throw new RemoteAgentError("INVALID_REQUEST", "start requires path and localPath");

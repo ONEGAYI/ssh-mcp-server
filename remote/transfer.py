@@ -1042,6 +1042,8 @@ def acknowledge(root, request):
     with acquire_slots(root, [transfer_id]):
         record = _load_record(root, transfer_id)
         _require_session(record, request)
+        if record['state'] == 'unknown':
+            raise AgentError('TRANSFER_STATE_UNKNOWN', 'An unverified transfer cannot be acknowledged')
         if record['state'] not in TERMINAL_STATES:
             raise AgentError('TRANSFER_NOT_FINISHED',
                              'Only a terminal transfer result can be acknowledged (state: {})'.format(record['state']))

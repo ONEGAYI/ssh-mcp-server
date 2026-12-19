@@ -12,7 +12,7 @@ import { TransferService } from '../build/services/transfer-service.js';
 import { WaitService } from '../build/services/wait-service-server.js';
 import { readFile } from 'node:fs/promises';
 
-async function fixture(terminal = false, retriable = true) {
+async function fixture(terminal = false, retriable = true, preloadSetup = '') {
   const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-transfer-recovery-'));
   const profile = join(root, 'workspace.json');
   await writeFile(join(root, 'ssh.json'), JSON.stringify({ offline: {
@@ -37,7 +37,8 @@ RemoteAgentClient.prototype.call = async function () { throw new Error('Unexpect
 RemoteAgentClient.prototype.exchange = async function (action) {
   if (${terminal}) return { state: 'completed', confirmedOffset: 1024, transferId: '${'a'.repeat(32)}', acknowledged: action === 'transfer_ack' };
   throw Object.assign(new Error('Injected transport break'), { code: 'PROBE_TRANSPORT_BREAK', retriable: ${retriable}, transferId: '${'a'.repeat(32)}' });
-};`);
+};
+${preloadSetup}`);
   const stateDir = join(root, 'service');
   const env = {
     ...process.env,
@@ -88,6 +89,39 @@ it('terminal MCP results require explicit acknowledgement and advertise the next
     const ack = await f.client.callTool({ name: body.nextAction.tool, arguments: body.nextAction.arguments });
     assert.equal(ack.isError, undefined, ack.content[0].text);
     assert.equal((await pending()).length, 0);
+  } finally { await f.close(); }
+});
+
+it('MCP transfer ack returns uncertainty within the common deadline and keeps late receipts', async () => {
+  const f = await fixture(true, true, `
+const deadline = new AbortController();
+const timeout = AbortSignal.timeout;
+AbortSignal.timeout = ms => ms === 25_000 ? deadline.signal : timeout(ms);
+const exchange = RemoteAgentClient.prototype.exchange;
+RemoteAgentClient.prototype.exchange = async function (...args) {
+  if (args[0] === 'transfer_ack') {
+    deadline.abort();
+    await new Promise(resolve => setTimeout(resolve, 75));
+  }
+  return exchange.apply(this, args);
+};
+`);
+  try {
+    const transferId = 'a'.repeat(32), sessionId = 'session-own';
+    await f.seed(transferId, sessionId);
+    const response = await f.client.callTool({ name: 'remote_upload', arguments: { action: 'ack', sessionId, transferId } },
+      undefined, { timeout: 2000 });
+    const error = JSON.parse(response.content[0].text);
+    assert.equal(error.code, 'ACK_OUTCOME_UNKNOWN');
+    assert.equal(error.transferId, transferId);
+    assert.equal(error.retriable, true);
+    assert.match(error.message, /remote_transfer_pending/);
+    for (let n = 0; n < 100; ++n) {
+      const pending = await f.client.callTool({ name: 'remote_transfer_pending', arguments: { sessionId } });
+      if (!JSON.parse(pending.content[0].text).transfers.length) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail('late confirmation was not persisted');
   } finally { await f.close(); }
 });
 

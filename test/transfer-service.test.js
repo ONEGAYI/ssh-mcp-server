@@ -133,7 +133,7 @@ class FakeRemote {
 
   async registerUpload(request) {
     if (request.direction !== 'upload') { const error = new Error('direction'); error.code = 'INVALID_REQUEST'; throw error; }
-    const transferId = String(++this.counter).padStart(32, '0');
+    const transferId = request.transferId ?? String(++this.counter).padStart(32, '0');
     const target = request.targetPath.replace(/^\//, '');
     const record = { schemaVersion: 1, transferId, direction: 'upload', sessionId: request.sessionId,
       targetPath: target, chunkSize: request.chunkSize, totalBytes: request.totalBytes,
@@ -159,7 +159,7 @@ class FakeRemote {
   }
 
   async registerDownload(request) {
-    const transferId = String(++this.counter).padStart(32, '0');
+    const transferId = request.transferId ?? String(++this.counter).padStart(32, '0');
     const source = this.sourceFile({ sourcePath: request.sourcePath });
     let content;
     try { content = await readFile(source); }
@@ -382,6 +382,7 @@ async function buildHarness(limitBytes = 10 * 1024 ** 3) {
     + Buffer.from(JSON.stringify(ok ? { ok: true, result: payload } : { ok: false, error: payload })).toString('base64') + '\n';
   const transport = {
     async executeInputCommand(command, input, name, options = {}) {
+      options.beforeSend?.();
       fake.exchanges.push({ command, input, options, action: parseAction(command) });
       if (command.includes(' -c ')) return { stdout: 'installed\n', stderr: '', exitCode: 0 };
       try {
@@ -1031,6 +1032,40 @@ it('download resume and status are session-scoped and unknown ids are refused', 
   } finally { await fake.cleanup(); }
 });
 
+for (const direction of ['upload', 'download']) {
+  it('continuous background ' + direction + ' does not recover the prefix on each time slice', async t => {
+    const { fake, transfers } = await buildHarness();
+    try {
+      const data = Buffer.alloc(CHUNK * 4, 0x75);
+      await writeSource(fake.workspace, 'source.bin', data);
+      const transfer = await transfers.start('session-a', direction, {
+        path: direction === 'upload' ? 'target.bin' : 'source.bin',
+        localPath: direction === 'upload' ? 'source.bin' : 'target.bin',
+        chunkSize: CHUNK,
+      });
+      const block = direction === 'upload' ? 'transfer_block' : 'transfer_fetch';
+      // Advance only at confirmed block boundaries, crossing 55 s four times.
+      const now = Date.now;
+      let elapsed = 0;
+      t.mock.method(Date, 'now', () => now() + elapsed);
+      const handle = fake.handle.bind(fake);
+      fake.handle = async (action, input) => {
+        const result = await handle(action, input);
+        if (action === block) elapsed += 56_000;
+        return result;
+      };
+      await transfers.runBackground('session-a', transfer.transferId, 'driver');
+      assert.equal((await transfers.status('session-a', transfer.transferId)).state, 'completed');
+      assert.ok((await readFile(join(fake.workspace, 'target.bin'))).equals(data));
+      const count = action => fake.exchanges.filter(x => x.action === action).length;
+      assert.equal(count(block), 4);
+      assert.equal(count('transfer_verify'), 1);
+      assert.equal(count('transfer_commit'), 1);
+      assert.equal(count('transfer_resume'), 0);
+    } finally { await fake.cleanup(); }
+  });
+}
+
 // --- issue #15: cancellation, acknowledgement and pending discovery ---------
 
 function localTransfersDir(fake) {
@@ -1267,6 +1302,59 @@ it('ack reconciles a published background download when the host stopped during 
     assert.equal(fake.load(id).state, 'completed');
     assert.ok(!fake.exchanges.slice(before).some(e => e.action === 'transfer_fetch'));
     assert.equal((await transfers.acknowledge('session-a', id)).acknowledged, true);
+  } finally { await fake.cleanup(); }
+});
+
+it('upload acknowledgement uses the locked remote result in one exchange and checks its identity', async () => {
+  const { fake, transfers } = await buildHarness();
+  try {
+    const source = await writeSource(fake.workspace, 'local.bin', Buffer.from('hello'));
+    const { transferId } = await transfers.upload('session-a', { localPath: source.target, path: 'remote.bin' });
+    const ack = fake.ackAction.bind(fake);
+    fake.ackAction = async request => ({ ...await ack(request), transferId: 'wrong' });
+    await assert.rejects(transfers.acknowledge('session-a', transferId), { code: 'INVALID_HELPER_RESPONSE' });
+    assert.equal((await transfers.pending('session-a')).length, 1);
+    fake.ackAction = ack;
+    const before = fake.exchanges.length;
+    const result = await transfers.acknowledge('session-a', transferId);
+    assert.deepEqual(result, { acknowledged: true, state: 'completed', transferId });
+    assert.deepEqual(fake.exchanges.slice(before).map(e => e.action), ['transfer_ack']);
+  } finally { await fake.cleanup(); }
+});
+
+it('only a dispatched transfer ack turns transport failure into an uncertain outcome', async () => {
+  const { fake, transfers } = await buildHarness();
+  try {
+    const source = await writeSource(fake.workspace, 'source.bin', Buffer.from('test'));
+    const { transferId } = await transfers.upload('session-a', { localPath: source.target, path: 'target.bin' });
+    const signal = new AbortController().signal;
+    const failure = Object.assign(new Error('connection failed'), { retriable: true, code: 'CONNECTION_ERROR' });
+    const exchange = transfers.remote.exchange.bind(transfers.remote);
+    transfers.remote.exchange = async () => { throw failure; };
+    await assert.rejects(transfers.acknowledge('session-a', transferId, signal), { code: 'CONNECTION_ERROR' });
+    transfers.remote.exchange = exchange;
+    fake.ackAction = async () => { throw failure; };
+    await assert.rejects(transfers.acknowledge('session-a', transferId, signal), { code: 'ACK_OUTCOME_UNKNOWN' });
+    assert.equal((await transfers.pending('session-a')).length, 1);
+  } finally { await fake.cleanup(); }
+});
+
+it('ack cancellation blocks download commit replay after the first exchange', async () => {
+  const { fake, transfers } = await buildHarness();
+  try {
+    await writeSource(fake.workspace, 'remote.bin', Buffer.from('hello'));
+    const { transferId } = await transfers.download('session-a', { localPath: 'local.bin', path: 'remote.bin' });
+    fake.load(transferId).state = 'verifying';
+    const controller = new AbortController();
+    const ack = fake.ackAction.bind(fake);
+    fake.ackAction = request => { controller.abort(); return ack(request); };
+    const before = fake.exchanges.length;
+    await assert.rejects(transfers.acknowledge('session-a', transferId, controller.signal),
+      { code: 'ACK_OUTCOME_UNKNOWN' });
+    assert.deepEqual(fake.exchanges.slice(before).map(e => e.action), ['transfer_ack']);
+    assert.equal((await transfers.pending('session-a')).length, 1);
+    fake.ackAction = ack;
+    assert.equal((await transfers.acknowledge('session-a', transferId)).state, 'completed');
   } finally { await fake.cleanup(); }
 });
 
