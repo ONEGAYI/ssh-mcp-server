@@ -20,7 +20,9 @@ async function prepareService(event: NonNullable<Awaited<ReturnType<typeof regis
     // No binding, conflicting pin or ambiguous selector: let the MCP report it.
     return;
   }
-  await ensureWaitService({ startTimeoutMs: 3000 }).catch(() => {
+  // The 5s hook budget includes identity checks and the first connection,
+  // hello and status request, which run before the service startup deadline.
+  await ensureWaitService({ connectTimeoutMs: 150, requestTimeoutMs: 300, startTimeoutMs: 3000 }).catch(() => {
     process.stderr.write("SSH MCP: background service unavailable. Check service status and use remote_pending.\n");
   });
 }

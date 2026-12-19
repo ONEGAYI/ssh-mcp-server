@@ -67,6 +67,42 @@ async function fixture(t) {
   return { a, b, home, plugin, env, register, connect };
 }
 
+test('Codex PreToolUse still returns within its hook budget if the service accepts but never answers hello', async t => {
+  const { a, env, plugin } = await fixture(t);
+  const { createServer } = await import('node:net');
+  const { execFile } = await import('node:child_process');
+  const { once } = await import('node:events');
+  const { ensureWaitServiceToken, waitServicePaths } = await import('../build/services/wait-service-common.js');
+  const { hooks } = JSON.parse(await readFile(join(plugin, 'hooks/hooks.json'), 'utf8'));
+  const timeout = hooks.PreToolUse[0].hooks[0].timeout * 1000;
+  assert.equal(timeout, 5000);
+  await profile(a);
+  env.SSH_MCP_SERVICE_STATE_DIR = join(env.HOME, 'service');
+  const paths = waitServicePaths(env.SSH_MCP_SERVICE_STATE_DIR);
+  await ensureWaitServiceToken(paths);
+  let sawHello = false;
+  const endpoint = createServer(socket => {
+    socket.on('error', () => {});
+    socket.on('data', () => { sawHello = true; });
+  });
+  endpoint.listen(paths.endpoint);
+  await once(endpoint, 'listening');
+  try {
+    const event = hook(a, 'cold', 'turn', 'remote_bash');
+    const result = await new Promise((resolve, reject) => {
+      const child = execFile(process.execPath, [join(plugin, 'build/cli/codex-pretool.js')], {
+        env: { ...process.env, ...env }, cwd: a, timeout, windowsHide: true,
+      }, (err, stdout, stderr) => err ? reject(err) : resolve({ stdout, stderr }));
+      child.stdin.end(JSON.stringify(event));
+    });
+    assert.equal(sawHello, true);
+    assert.equal(result.stdout.trim(), '{}');
+    assert.match(result.stderr, /background service unavailable/);
+  } finally {
+    await new Promise(resolve => endpoint.close(resolve));
+  }
+});
+
 test('bundled Codex PreToolUse ensures a cold service only for eligible work under the pinned project', async t => {
   const { a, b, env, register, connect } = await fixture(t);
   const { getWaitServiceStatus, stopWaitService } = await import('../build/services/wait-service-admin.js');
