@@ -23,6 +23,7 @@
 - [v4.0.0](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.0) 已发布（[PR #71](https://github.com/ONEGAYI/ssh-mcp-server/pull/71)，#62–#70）：ZCode 全局工作区 MCP、插件级钩子、扩展唤醒与每用户共享等待服务；新项目不写 ZCode 项目级 MCP 和 hook，旧项目可预览迁移。Windows x64 支持预构建离线市场、便携 Node 与连接库引导。AGY 工作区公开名限 17 位，保留 v3 目录和钩子命名空间。Node 661 项通过、21 项环境跳过、0 失败，WSL Python 222 项通过，过滤 ssh2 测试夹具后打包与 AGY 回归 3 项通过。工作区和全局 AGY 插件严格校验零错误零警告。Windows x64 离线包与原生插件 ZIP 已核验，Git 市场使用同版预构建 ZIP，ZCode 4.2.1 CLI 隔离安装及双 MCP 握手通过。真实 ZCode 桌面授权、冷唤醒和 CentOS 7 待人工验收。详见 `docs/design/plugin-wake-service-acceptance.md` 和 `docs/design/agy-adapter.md`。
 - [v4.0.1](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.1) 已发布（功能 PR #73、发布准备 PR #74）：ZCode 同会话唤醒合并，整批确认、Stop 推断消费或 5 分钟兜底后再合并补投，无需新增授权。Node 全量 670 项通过、21 项跳过、1 项下载时序失败（单项复测通过），WSL Python 222 项通过。离线包与市场 ZIP 已核验，ZCode 4.2.1 CLI 隔离安装及双 MCP 握手通过。升级须同步更新插件、服务和 CLI。真实桌面队列、Stop 时序及 CentOS 7 仍待人工验收。
 - [v4.0.2](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.2) 已发布（PR #76、#77，发布准备 #78）：修复远端续传清单替换；ZCode 只在空闲时主动提醒，按宿主操作追踪唯一在途输入，全局 Prompt 跨绑定合计最多 10 条、8 KiB。Node 全量 683 通过、21 跳过、1 项下载时序失败（单项复测通过），WSL Python 223 项通过。Windows x64 离线包、公开市场 ZIP 与 ZCode 4.2.1 CLI 隔离安装已核验。真实桌面队列、冷唤醒与 CentOS 7 待人工验收。
+- v4.0.3 发布准备（PR #101、#102）：远端并行批量确认，按需读取与轻量等待，任务启动保护及未启动登记取消，异步维护、搜索时限、状态索引和连续传输优化。升级前须停止共用状态目录的旧进程。发布回归和资产待核验，真实 ZCode 桌面与 CentOS 7 待人工验收。
 - 保留边界：用户已人工验收通过（2026-09-14，覆盖 v2.0.0 全部功能）；审查记档项在 issues #23–#26 跟踪；远端 Windows 适配在 #4 跟踪；无 root 与旧 glibc 约束不变。
 - 需求、术语和调查记录统一放在 `docs/design/`；已确认且难以逆转的架构决策放在 `docs/adr/`，按需创建。
 - 未确认的建议必须标明待定；客户端支持、远端环境未经实测不得写成既成事实。
