@@ -21,7 +21,7 @@ test('one installed-root Codex entry serves static tools in either era and fails
     const { mcpServers } = await read(join(plugin, manifest.mcpServers));
     assert.deepEqual(Object.keys(mcpServers), ['ssh-mcp-workspace']);
     const config = mcpServers['ssh-mcp-workspace'];
-    assert.deepEqual(config, { command: 'node', args: ['build/core/codex-server.js'], cwd: '.' });
+    assert.deepEqual(config, { command: 'node', args: ['build/core/codex-server.js'], cwd: '.', env_vars: ['CODEX_HOME'] });
     for (const legacy of [false, true]) {
       const wire = new StdioClientTransport({ command: process.execPath, args: config.args, cwd: plugin,
         env: { HOME: root, USERPROFILE: root, CODEX_HOME: root }, stderr: 'pipe' });

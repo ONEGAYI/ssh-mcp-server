@@ -19,12 +19,17 @@ export async function buildCodexCandidate(output) {
   const put = (file, data) => writeFile(join(output, file), JSON.stringify(data, null, 2) + '\n');
   await put('.codex-plugin/plugin.json', { ...manifest, version });
   await put('package.json', { name: manifest.name, type: 'module', private: true, version });
+  await mkdir(join(output, 'hooks'));
+  await put('hooks/hooks.json', { hooks: { PreToolUse: [{
+    matcher: '^mcp__ssh_mcp_workspace__remote_[a-z_]+$',
+    hooks: [{ type: 'command', command: 'node "${PLUGIN_ROOT}/build/cli/codex-pretool.js"', timeout: 5 }],
+  }] } });
   await put('.mcp.json', { mcpServers: {
-    'ssh-mcp-workspace': { command: 'node', args: ['build/core/codex-server.js'], cwd: '.' },
+    'ssh-mcp-workspace': { command: 'node', args: ['build/core/codex-server.js'], cwd: '.', env_vars: ['CODEX_HOME'] },
   } });
   await build({
     absWorkingDir: repo,
-    entryPoints: { 'core/codex-server': 'src/core/codex-server.ts' },
+    entryPoints: { 'core/codex-server': 'src/core/codex-server.ts', 'cli/codex-pretool': 'src/cli/codex-pretool.ts' },
     outdir: join(output, 'build'), platform: 'node', format: 'esm', target: 'node20',
     bundle: true, splitting: true, chunkNames: 'chunks/[name]-[hash]',
     // Match build-zcode-plugin: ssh2 catches these optional native imports.

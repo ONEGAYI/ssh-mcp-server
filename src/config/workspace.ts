@@ -38,6 +38,7 @@ export const profileSchema = z.object({
   // Ticket #8's quota reads limits.localWorkspaceBytes from this resolved policy.
   policy: policySectionSchema.optional(),
   clients: clientsSchema.optional(),
+  codexIntegration: z.enum(["plugin", "project"]).optional(),
   sessionStart: sessionStartSchema.optional(),
 }).strict();
 
@@ -84,6 +85,7 @@ export interface WorkspaceConfig {
   pythonPath: string;
   policy: WorkspacePolicy;
   clients: WorkspaceClient[];
+  codexIntegration?: "plugin" | "project";
   sessionStart: SessionStartConfig;
 }
 
@@ -95,7 +97,8 @@ export function canWakeZcode(config: WorkspaceConfig, item: { wakeEligible?: boo
 
 export async function loadWorkspaceConfig(profilePath: string): Promise<WorkspaceConfig>;
 export async function loadWorkspaceConfig(profilePath: string, client: WorkspaceClient): Promise<WorkspaceConfig | undefined>;
-export async function loadWorkspaceConfig(profilePath: string, client?: WorkspaceClient): Promise<WorkspaceConfig | undefined> {
+export async function loadWorkspaceConfig(profilePath: string, client: "codex", mode: "plugin"): Promise<WorkspaceConfig | undefined>;
+export async function loadWorkspaceConfig(profilePath: string, client?: WorkspaceClient, mode?: "plugin"): Promise<WorkspaceConfig | undefined> {
   const absolute = resolve(profilePath);
   const profile = profileSchema.parse(JSON.parse(await readFile(absolute, "utf8")));
   // Legacy named profiles may rely solely on the file name. IPC, hooks and
@@ -104,6 +107,7 @@ export async function loadWorkspaceConfig(profilePath: string, client?: Workspac
   if (suffix && bindingNamePattern.test(suffix) && !profile.bindingName) profile.bindingName = suffix;
   const clients = profile.clients ?? ["zcode"];
   if (client && !clients.includes(client)) return undefined;
+  if (mode && profile.codexIntegration !== mode) return undefined;
   const sshConfigFile = resolve(dirname(absolute), profile.sshConfigFile);
   const { configs } = CommandLineParser.parseArgs(["--config-file", sshConfigFile]);
   const connection = configs[profile.connectionName];

@@ -3,6 +3,7 @@ import {
   InitializeRequestSchema, CallToolRequestSchema, ListToolsRequestSchema,
   isJSONRPCRequest, isJSONRPCResultResponse, isJSONRPCErrorResponse,
   CancelledNotificationSchema, type JSONRPCMessage, type Implementation, type RequestId,
+  type CallToolRequest, type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
 
 const VERSION = "2026-07-28";
@@ -23,6 +24,9 @@ export class CodexMcpTransport implements Transport {
     private readonly wire: Transport,
     private readonly serverInfo: Implementation,
     private readonly toolNames: ReadonlySet<string>,
+    private readonly authorize?: (
+      params: CallToolRequest["params"], dispatch: () => void,
+    ) => Promise<CallToolResult | void>,
   ) {}
 
   start() {
@@ -86,9 +90,29 @@ export class CodexMcpTransport implements Transport {
     // so that 0, "0" and "" remain distinct and truthy at the SDK boundary.
     const internalId = JSON.stringify(id);
     if (this.pending.has(internalId)) return reject(-32600, "Duplicate pending request ID");
+    const call = method === "tools/call" ? CallToolRequestSchema.safeParse(message) : undefined;
     const dispatch = (modern: boolean) => {
-      this.pending.set(internalId, { id, modern, method });
-      this.onmessage?.({ ...message, id: internalId });
+      const request = { id, modern, method };
+      this.pending.set(internalId, request);
+      const current = () => this.pending.get(internalId) === request;
+      const forward = () => {
+        if (current()) this.onmessage?.({ ...message, id: internalId });
+      };
+      // The SDK rejects bad tool arguments before calling the registered
+      // handler. Spend the ticket first, even on that failure path.
+      if (this.authorize && call?.success && this.toolNames.has(call.data.params.name)) {
+        void this.authorize(call.data.params, forward).then(result => {
+          if (result && current()) return this.send({ jsonrpc: "2.0", id: internalId, result });
+        }).catch(error => {
+          if (current()) {
+            this.pending.delete(internalId);
+            reject(-32603, "Authorization failed");
+          }
+          this.onerror?.(error);
+        });
+        return;
+      }
+      forward();
     };
 
     const version = params?._meta?.[PROTOCOL];
@@ -117,8 +141,7 @@ export class CodexMcpTransport implements Transport {
     }
     // SDK 1.x reports envelope parse failures as internal errors and unknown
     // tools as execution failures. Reject both before handler dispatch.
-    if (method === "tools/call") {
-      const call = CallToolRequestSchema.safeParse(message);
+    if (call) {
       if (!call.success) return reject(-32602, "Invalid tools/call parameters");
       if (!this.toolNames.has(call.data.params.name)) return reject(-32602, "Unknown tool");
     }
