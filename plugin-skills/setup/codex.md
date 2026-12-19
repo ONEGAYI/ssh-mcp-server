@@ -11,4 +11,20 @@ description: 在 Codex 中配置 SSH MCP 远端开发。用于首次接入、管
 4. 按[工作区与绑定](references/workspace.md)调用 `remote_setup`，省略 `localRoot`。默认仅 Codex；用户同意双端共享才传 `"clients":["codex","zcode"]`。按 `needs_input.questions` 追问缺项，复用已确认值。更新或移除前先 `inspect`，只用当前 revision，解绑须明确授权。
 5. 本机配置成功后再查 `remote_bindings`。多个目标时指定 `binding`。只有用户同意连接才用 `remote_workspace` 验证，首次可能上传辅助脚本和创建远端状态目录。未验证时明确说明。
 
-按需查看[配额与边界](references/advanced.md)和[会话上下文](references/session-context.md)。会话规则和自动通知是独立设置，开启规则不代表授权主动通知。日常工作用 `remote_help`。
+按需查看[配额与边界](references/advanced.md)和[会话上下文](references/session-context.md)。日常工作用 `remote_help`。
+
+## 用户想在任务结束时自动继续
+
+先用 `remote_setup` 的 `inspect` 查看选中绑定的 `codexWake`。通知默认关闭，与会话规则无关。只向用户说明下列步骤，不代为运行授权命令、输入确认码或修改钩子信任。
+
+开启后，实验接口会向原线程排入一条用户角色消息，可能消耗模型额度，可能延迟到再次打开线程才执行。为核对通知是否处理完毕，等待服务会在本机读取原线程的回合摘要，可能接触同页其他消息正文，不保存、记录或外发正文。通知不批准任何操作。关闭后停止新投递，已入队消息不能保证撤回。
+
+用户在与 Codex 相同的本机账户和 `CODEX_HOME` 下，进入离线包根目录，按需在 PowerShell 执行一条命令。将占位符替换为 `inspect` 返回的 `profilePath` 和本人核实过的项目外 Codex 可执行文件路径：
+
+```powershell
+.\runtime\node.exe build/cli/codex-wake.js status  --profile "<绑定文件绝对路径>"
+.\runtime\node.exe build/cli/codex-wake.js enable  --profile "<绑定文件绝对路径>" --cli "<可信 codex.exe 绝对路径>"
+.\runtime\node.exe build/cli/codex-wake.js disable --profile "<绑定文件绝对路径>"
+```
+
+每个绑定单独确认。核对终端显示的服务器、用户、远端目录、Codex 家目录和 CLI 后再输入随机码；不符就取消。授权检查仅在隔离目录导出 CLI 协议定义，不会试发消息。切换机器、环境、重新创建或更新绑定文件、连接库或 CLI 后，先查状态，失效时需重新授权。缺少可信 CLI、线程身份不明或通知未到时，回原线程用 `remote_pending` 找回任务，核对 `remote_status` 和 `remote_output`，处理后再 `remote_ack`，不要重跑命令。
