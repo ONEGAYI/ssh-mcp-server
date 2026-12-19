@@ -3,6 +3,8 @@ import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises
 import { isAbsolute, join } from "node:path";
 import { identityStateDirectory } from "../config/workspace.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
+import { mapStateFiles, StateFileIndex } from "./local-state-index.js";
+import { boundedCommandPreview } from "./wait-service-events.js";
 
 interface RemoteCaller {
   call<T = Record<string, unknown>>(action: string, request: Record<string, unknown>,
@@ -58,6 +60,10 @@ export interface TaskRecord extends TaskRequest {
   workspaceId: string;
   createdAt: string;
 }
+
+type PendingSummary = Pick<TaskRecord, "jobId" | "createdAt" | "sessionId" | "wakeEligible" | "cwd"> & {
+  commandPreview: string;
+};
 
 interface OutputChunk {
   data: string;
@@ -145,6 +151,7 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
 export class TaskService {
   private readonly directory: string;
   readonly registryIssues: Array<{ jobId: string; code: string }> = [];
+  private readonly summaries = new StateFileIndex<PendingSummary>();
 
   constructor(private readonly remote: RemoteCaller, stateDirectory: string, private readonly workspaceId: string) {
     if (!isAbsolute(stateDirectory)) throw new RemoteAgentError("INVALID_CONFIG", "Local state directory must be absolute");
@@ -283,40 +290,61 @@ export class TaskService {
   }
 
   async pending(sessionId: string): Promise<TaskRecord[]> {
-    return this.unacknowledged(record => record.sessionId === sessionId);
+    return this.unacknowledged(sessionId, id => this.record(id));
   }
 
   /** Binding-level (every session) unacknowledged registrations. The remove
    * action uses this so another conversation's unfinished work blocks removal. */
   async pendingAcross(): Promise<TaskRecord[]> {
-    return this.unacknowledged(undefined);
+    return this.unacknowledged(null, id => this.record(id));
   }
 
-  private async unacknowledged(match: ((record: TaskRecord) => boolean) | undefined): Promise<TaskRecord[]> {
-    this.registryIssues.length = 0;
+  /** Only cache the display projection; never retain credentials, env or full commands. */
+  async pendingSummaries(sessionId: string) {
+    const acknowledgements = new Map<string, boolean>();
+    const issues: typeof this.registryIssues = [];
+    const records = await this.unacknowledged(sessionId, jobId => {
+      const path = join(this.taskPath(jobId), "record.json");
+      return this.summaries.read(path, async () => {
+        const { createdAt, sessionId, wakeEligible, command, cwd } = await this.record(jobId);
+        return { jobId, createdAt, sessionId, wakeEligible, cwd, commandPreview: boundedCommandPreview(command) };
+      });
+    }, issues, acknowledgements);
+    return { records, acknowledgements, registryIssueCount: issues.length };
+  }
+
+  private async unacknowledged<T extends Pick<TaskRecord, "sessionId" | "createdAt">>(
+    sessionId: string | null, load: (id: string) => Promise<T>,
+    issues = this.registryIssues, acknowledgements?: Map<string, boolean>,
+  ): Promise<T[]> {
+    issues.length = 0;
     let entries;
     try { entries = await readdir(this.directory, { withFileTypes: true }); }
     catch (error) { if (isMissing(error)) return []; throw error; }
-    const records: TaskRecord[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      let record: TaskRecord;
-      try { record = await this.record(entry.name); }
+    const names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name);
+    if (acknowledgements) this.summaries.retain(names.map(id => join(this.directory, id, "record.json")));
+    const records = await mapStateFiles(names, async jobId => {
+      let record: T;
+      try { record = await load(jobId); }
       catch (error) {
         // A registration directory can be visible before its atomic record appears.
-        this.registryIssues.push({ jobId: entry.name, code: (error as RemoteAgentError).code ?? "REGISTRY_CORRUPT" });
-        continue;
+        const code = isMissing(error) ? "JOB_NOT_FOUND" : (error as RemoteAgentError).code ?? "REGISTRY_CORRUPT";
+        issues.push({ jobId, code });
+        return;
       }
-      if (match && !match(record)) continue;
+      if (sessionId !== null && record.sessionId !== sessionId) return;
       try {
-        const ack = JSON.parse(await readFile(join(this.taskPath(entry.name), "ack.json"), "utf8"));
-        if (ack.jobId !== entry.name || typeof ack.acknowledgedAt !== "string") throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid result acknowledgement");
+        const ack = JSON.parse(await readFile(join(this.taskPath(jobId), "ack.json"), "utf8"));
+        if (ack.jobId !== jobId || typeof ack.acknowledgedAt !== "string") throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid result acknowledgement");
+        acknowledgements?.set(jobId, true);
       } catch (error) {
-        if (!isMissing(error)) this.registryIssues.push({ jobId: entry.name, code: "INVALID_ACKNOWLEDGEMENT" });
-        records.push(record);
+        if (!isMissing(error)) issues.push({ jobId, code: "INVALID_ACKNOWLEDGEMENT" });
+        acknowledgements?.set(jobId, false);
+        return record;
       }
-    }
-    return records.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    });
+    return records.filter((record): record is T => record !== undefined)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
   async acknowledge(jobId: string, sessionId: string, signal?: AbortSignal): Promise<void> {

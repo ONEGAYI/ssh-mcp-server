@@ -3,7 +3,8 @@ import { z } from "zod";
 import { join, relative } from "node:path";
 import { canWakeZcode, identityStateDirectory } from "../config/workspace.js";
 import { FileService } from "../services/file-service.js";
-import { boundedCommandPreview, listCompletionEvents } from "../services/wait-service-events.js";
+import { listCompletionEvents, type CompletionEvent } from "../services/wait-service-events.js";
+import { StateFileIndex } from "../services/local-state-index.js";
 import { readAckFile } from "../services/wait-service-observation.js";
 import { MaintenanceService } from "../services/maintenance.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
@@ -240,23 +241,26 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
       throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another conversation or host");
     }
   };
+  const pendingEvents = new StateFileIndex<CompletionEvent>();
   register("remote_pending", "List this conversation's registered tasks whose results have not been acknowledged. No SSH required. Query nextOffset for more.",
     scope({ sessionId, offset: z.number().int().nonnegative().default(0) }), async ({ input, sessionId: owner, context }) => {
       const { config, tasks } = context.runtime;
       const rows = new Map<string, Record<string, unknown>>();
-      for (const record of await tasks.pending(owner)) {
+      const { records, acknowledgements, registryIssueCount } = await tasks.pendingSummaries(owner);
+      for (const record of records) {
         if (options.bindingSchema && !canWakeZcode(config, record)) continue;
-        const { jobId, createdAt, command, cwd } = record;
-        rows.set(jobId, { jobId, createdAt, commandPreview: boundedCommandPreview(command), cwd });
+        const { jobId, createdAt, commandPreview, cwd } = record;
+        rows.set(jobId, { jobId, createdAt, commandPreview, cwd });
       }
       if (options.bindingSchema) {
         const events = await listCompletionEvents({ sessionId: owner, workspaceId: config.workspaceId,
-          binding: config.bindingName ?? config.workspaceId });
+          binding: config.bindingName ?? config.workspaceId }, {}, pendingEvents);
         const base = identityStateDirectory(config.localStateDir, config.identity);
         for (const event of events) {
           if (relative(config.profilePath, event.profilePath) || !canWakeZcode(config, event)) continue;
           if (event.delivery.status === "confirmed" ||
-              (await readAckFile(join(base, "tasks", event.jobId), event.jobId)).state === "valid") {
+              (acknowledgements.get(event.jobId) ??
+                (await readAckFile(join(base, "tasks", event.jobId), event.jobId)).state === "valid")) {
             rows.delete(event.jobId);
             continue;
           }
@@ -267,7 +271,7 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
       }
       const pending = [...rows.values()];
       return { tasks: pending.slice(input.offset, input.offset + 50),
-        nextOffset: pending.length > input.offset + 50 ? input.offset + 50 : null, registryIssueCount: context.runtime.tasks.registryIssues.length };
+        nextOffset: pending.length > input.offset + 50 ? input.offset + 50 : null, registryIssueCount };
     }, false);
   register("remote_status", "Observe an owned task without restarting it.", job(), async ({ input, sessionId: owner, context }) => {
     await own(context, owner, input.jobId);
