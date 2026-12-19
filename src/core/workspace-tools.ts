@@ -1,4 +1,4 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { join, relative } from "node:path";
 import { canWakeZcode, identityStateDirectory } from "../config/workspace.js";
@@ -30,6 +30,16 @@ export interface WorkspaceToolContext {
 export interface WorkspaceToolRequestExtra {
   signal?: AbortSignal;
   _meta?: Record<string, unknown>;
+  identity?: { workspaceRoot: string; sessionId: string };
+}
+
+/** The registration surface used by both the SDK and the host-scoped adapter. */
+export interface ToolRegistrar {
+  registerTool(name: string, config: {
+    description: string;
+    inputSchema: z.ZodRawShape | z.ZodObject<any>;
+    annotations?: ToolAnnotations;
+  }, handler: (input: Record<string, any>, extra: WorkspaceToolRequestExtra) => Promise<CallToolResult>): void;
 }
 
 export interface WorkspaceToolActionArgs {
@@ -43,8 +53,8 @@ export interface WorkspaceToolActionArgs {
 
 export interface WorkspaceToolsetOptions {
   guide: string;
-  /** Required in legacy --workspace mode, optional (metadata inferred) in plugin mode. */
-  sessionIdSchema: z.ZodTypeAny;
+  /** Omitted for host-only identity; legacy callers keep their existing schema. */
+  sessionIdSchema?: z.ZodTypeAny;
   /** Optional binding selector merged into every binding-aware tool schema. */
   bindingSchema?: z.ZodTypeAny;
   /** Select the binding/runtime for this call (legacy returns its fixed runtime). */
@@ -87,7 +97,7 @@ export function toolFailure(error: unknown, input: Record<string, any> = {}) {
 }
 
 /** Shared workspace tool wiring for the legacy single-profile server and the plugin-global server. */
-export function registerWorkspaceToolset(server: McpServer, options: WorkspaceToolsetOptions): void {
+export function registerWorkspaceToolset(server: ToolRegistrar, options: WorkspaceToolsetOptions): void {
   if (options.registerHelp !== false) {
     server.registerTool("remote_help", {
       description: options.helpDescription ?? "Binding usage guide: files, command tasks, transfers and recovery. Read when workflow rules are unclear. Local-only, including while SSH is down.",
@@ -96,12 +106,14 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
     }, async () => toolSuccess({ guide: options.guide }));
   }
 
-  const sessionId = options.sessionIdSchema;
   const path = z.string().min(1).describe("Remote POSIX path, relative to remoteRoot; outside-root access requires unrestricted scope.");
   const readToken = z.string().optional().describe("Omit for the latest credential for this file and session; copy explicit tokens verbatim. Invalid explicit credentials never fall back.");
   const count = z.number().int().min(1).max(1000).optional();
-  const scope = (shape: z.ZodRawShape): z.ZodRawShape =>
-    options.bindingSchema ? { ...shape, binding: options.bindingSchema } : shape;
+  const scope = (shape: z.ZodRawShape): z.ZodRawShape => ({
+    ...(options.sessionIdSchema && { sessionId: options.sessionIdSchema }),
+    ...shape,
+    ...(options.bindingSchema && { binding: options.bindingSchema }),
+  });
 
   const register = (name: string, description: string, schema: z.ZodRawShape | z.ZodObject<any>,
     action: (args: WorkspaceToolActionArgs) => Promise<unknown>, online = true) => {
@@ -121,7 +133,7 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
             && ["completed", "failed", "cancelled", "interrupted"].includes(transfer.state as string);
           result = { ...transfer, acknowledgementRequired,
             nextAction: acknowledgementRequired ? { tool: name, arguments: {
-              action: "ack", sessionId: session, transferId: transfer.transferId ?? input.transferId,
+              action: "ack", ...(options.sessionIdSchema && { sessionId: session }), transferId: transfer.transferId ?? input.transferId,
               ...(rawInput.binding !== undefined ? { binding: rawInput.binding } : {}),
             } } : undefined };
         }
@@ -136,35 +148,35 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
   };
 
   register("remote_workspace", "Inspect remote runtime, file boundaries and rule locations; read applicable rules before development. includeStorage returns a bounded two-end space summary instead; unreachable remote usage is unknown.",
-    scope({ sessionId, includeStorage: z.boolean().optional().describe("Opt in to the bounded two-end storage summary; defaults to false with zero extra work") }),
+    scope({ includeStorage: z.boolean().optional().describe("Opt in to the bounded two-end storage summary; defaults to false with zero extra work") }),
     async ({ input, sessionId: owner, context }) => {
       if (input.includeStorage) return buildStorageReport(context.runtime.config, context.files, owner);
       return context.files.call("file_workspace", owner);
     });
   register("remote_read", "Read paged UTF-8 lines/bytes or base64. Only delivered ranges authorize edits. metadataOnly returns version/existence without edit coverage. Follow continuation fields; pass expectedVersion to reject changed files. Details: remote_help.",
-    scope({ sessionId, path, fromLine: z.number().int().positive().optional(), toLine: z.number().int().positive().optional(), offset: z.number().int().nonnegative().optional(), maxBytes: z.number().int().min(1).max(1048576).optional(), encoding: z.enum(["utf8", "base64"]).optional(), metadataOnly: z.boolean().optional(), expectedVersion: z.string().optional().describe("Version the cursor was issued under; refuse with FILE_CONFLICT if the file changed since") }),
+    scope({ path, fromLine: z.number().int().positive().optional(), toLine: z.number().int().positive().optional(), offset: z.number().int().nonnegative().optional(), maxBytes: z.number().int().min(1).max(1048576).optional(), encoding: z.enum(["utf8", "base64"]).optional(), metadataOnly: z.boolean().optional(), expectedVersion: z.string().optional().describe("Version the cursor was issued under; refuse with FILE_CONFLICT if the file changed since") }),
     async ({ input, sessionId: owner, context }) => context.files.call("file_read", owner, input));
   for (const [name, action, description] of [
     ["remote_list", "file_list", "List immediate entries with stable query-scoped pagination."],
     ["remote_find", "file_find", "Recursive path glob against basename or relative path. Defaults: hidden included, gitignore ignored, .git excluded. Budget-stopped pages give a reason and nextCursor; no edit coverage. Details: remote_help."],
     ["remote_search", "file_search", "Literal case-sensitive UTF-8 content search. Defaults: hidden included, gitignore ignored, .git excluded. Partial pages give a reason and nextCursor; binary/undecodable files count as skippedFiles. No edit coverage. Details: remote_help."],
-  ]) register(name, description, scope({ sessionId, path: path.optional(), pattern: z.string().optional(),
+  ]) register(name, description, scope({ path: path.optional(), pattern: z.string().optional(),
     ...(name === "remote_search" ? { filePattern: z.string().optional() } : {}), limit: count, cursor: z.string().optional(),
     ...(name !== "remote_list" ? { includeHidden: z.boolean().optional(), respectGitignore: z.boolean().optional() } : {}) }),
     ({ input, sessionId: owner, context }) => context.files.call(action, owner, input));
   register("remote_edit", "Apply atomic exact replacements. Omit readToken for the latest file/session credential; invalid explicit tokens never fall back. Default requires a unique whole-file match; replace_all affects only non-overlapping token-covered matches. Same-session disjoint edits may rebase; conflicts require rereading. rereadRequired=true means committed: reread, do not replay. Details: remote_help.",
-    scope({ sessionId, path, readToken, edits: z.array(z.object({ oldText: z.string().min(1), newText: z.string(),
+    scope({ path, readToken, edits: z.array(z.object({ oldText: z.string().min(1), newText: z.string(),
       replace_all: z.boolean().default(false).describe("Replace all non-overlapping matches wholly within this token's read ranges; false requires a unique whole-file match") })).min(1).max(100) }),
     ({ input, sessionId: owner, context }) => context.files.call("file_edit", owner, input));
   register("remote_write", "Create an absent file, or replace with overwrite=true and metadataOnly expectedVersion; readToken is not accepted. Supply exactly one of UTF-8 text or base64 data. Inline content is request-bounded; use uploads for large content.",
-    scope({ sessionId, path, create: z.boolean().optional(), overwrite: z.boolean().optional().describe("Explicit whole-file replacement intent; must pair with expectedVersion"), expectedVersion: z.string().optional().describe("Version from a metadataOnly read of the current target; required with overwrite"),
+    scope({ path, create: z.boolean().optional(), overwrite: z.boolean().optional().describe("Explicit whole-file replacement intent; must pair with expectedVersion"), expectedVersion: z.string().optional().describe("Version from a metadataOnly read of the current target; required with overwrite"),
       // Coarse schema-level guard (character count) so oversized strings are
       // rejected before entering the request pipeline; the exact 16 MiB byte
       // gate stays with the remote helper (remote/files.py) as the authority.
       text: z.string().max(64 * 1024 * 1024).optional(), data: z.string().max(64 * 1024 * 1024).optional() }),
     ({ input, sessionId: owner, context }) => context.files.call("file_write", owner, input));
   register("remote_upload", options.uploadDescription,
-    z.strictObject(scope({ sessionId,
+    z.strictObject(scope({
       action: z.enum(["start", "status", "resume", "cancel", "ack"]).default("start").describe("Transfer operation; start also registers, resume continues an existing transferId"),
       transferId: z.string().optional().describe("Durable transfer identifier returned by a previous start"),
       localPath: z.string().optional().describe("Local source file (start only)"),
@@ -189,7 +201,7 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
       return resumeWorkspaceTransfer(context, owner, input.transferId);
     }, false);
   register("remote_download", options.downloadDescription,
-    z.strictObject(scope({ sessionId,
+    z.strictObject(scope({
       action: z.enum(["start", "status", "resume", "cancel", "ack"]).default("start").describe("Transfer operation; start also registers, resume continues an existing transferId"),
       transferId: z.string().optional().describe("Durable transfer identifier returned by a previous start"),
       path: path.optional().describe("Remote source path (start only)"),
@@ -214,7 +226,7 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
       return resumeWorkspaceTransfer(context, owner, input.transferId);
     }, false);
   register("remote_transfer_pending", "List this session's unacknowledged transfers offline; recover lost transferId here. Entries are registration snapshots, not remote progress. Use nextOffset to continue.",
-    scope({ sessionId, offset: z.number().int().nonnegative().default(0) }), async ({ input, sessionId: owner, context }) => {
+    scope({ offset: z.number().int().nonnegative().default(0) }), async ({ input, sessionId: owner, context }) => {
       const pending = await context.transfers.pending(owner);
       return { transfers: pending.slice(input.offset, input.offset + 50),
         nextOffset: pending.length > input.offset + 50 ? input.offset + 50 : null,
@@ -225,7 +237,7 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
   // (execute tasks); those shell paths never had the file tools' readToken
   // protection, and retiring the tools does not authorize future deletions.
   const jobId = z.string().min(1).max(80);
-  const job = (): z.ZodRawShape => scope({ sessionId, jobId });
+  const job = (): z.ZodRawShape => scope({ jobId });
   const own = async (context: WorkspaceToolContext, owner: string, job: string) => {
     const record = await context.runtime.tasks.record(job);
     if (record.sessionId !== owner || (options.bindingSchema && !canWakeZcode(context.runtime.config, record))) {
@@ -233,7 +245,7 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
     }
   };
   register("remote_pending", "List this conversation's registered tasks whose results have not been acknowledged. No SSH required. Query nextOffset for more.",
-    scope({ sessionId, offset: z.number().int().nonnegative().default(0) }), async ({ input, sessionId: owner, context }) => {
+    scope({ offset: z.number().int().nonnegative().default(0) }), async ({ input, sessionId: owner, context }) => {
       const { config, tasks } = context.runtime;
       const rows = new Map<string, Record<string, unknown>>();
       for (const record of await tasks.pending(owner)) {
@@ -282,7 +294,7 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
     return context.runtime.tasks.cancel(input.jobId);
   });
   register("remote_ack", "Acknowledge terminal results only after handling them. Use either jobId or jobIds. Batches return acknowledged, failed and unattempted jobs.",
-    z.object(scope({ sessionId, jobId: jobId.optional(), jobIds: z.array(jobId).min(1).max(50).optional() }))
+    z.object(scope({ jobId: jobId.optional(), jobIds: z.array(jobId).min(1).max(50).optional() }))
       .refine(input => (input.jobId === undefined) !== (input.jobIds === undefined), "Supply exactly one of jobId or jobIds"),
     async ({ input, sessionId: owner, context, signal: requestSignal }) => {
       if (input.jobId !== undefined) {

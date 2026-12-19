@@ -11,6 +11,7 @@ import { migrateZcodeProject, setupWorkspaceIntegration, removeWorkspaceBinding,
 import { bindingNamePattern, profileSchema, clientsSchema, sessionStartSchema, sessionStartDefaults } from "../config/workspace.js";
 import { policyPatchSchema, policySectionSchema, resolvePolicy, StoredPolicy } from "../config/policy.js";
 import { SERVER_CONFIG } from "../config/server.js";
+import type { ToolRegistrar } from "./workspace-tools.js";
 
 const optionalPath = z.string().min(1).optional();
 const inputSchema = {
@@ -37,6 +38,7 @@ const inputSchema = {
 };
 const setupSchema = z.object(inputSchema);
 type SetupInput = z.infer<typeof setupSchema>;
+type PluginHost = "zcode" | "codex";
 
 // Any explicit SSH field switches the whole call to explicit settings; the
 // preset library is never field-merged with per-call credentials.
@@ -84,7 +86,7 @@ async function resolveProfilePath(input: SetupInput): Promise<string> {
 }
 
 /** Locates and validates the existing profile an inspect/update call addresses. */
-async function loadProfileForAction(input: SetupInput): Promise<{ profilePath: string; content: string; raw: Record<string, unknown> }> {
+async function loadProfileForAction(input: SetupInput, host?: PluginHost): Promise<{ profilePath: string; content: string; raw: Record<string, unknown> }> {
   const profilePath = await resolveProfilePath(input);
   let content: string;
   try { content = await readFile(profilePath, "utf8"); }
@@ -99,6 +101,9 @@ async function loadProfileForAction(input: SetupInput): Promise<{ profilePath: s
   catch { throw new RemoteAgentError("SETUP_INVALID_CONFIG", "The existing profile is not valid JSON; it was left untouched"); }
   const validated = profileSchema.safeParse(raw);
   if (!validated.success) throw new RemoteAgentError("SETUP_INVALID_CONFIG", `The existing profile is invalid (${firstIssue(validated.error)}); it was left untouched`);
+  if (host && !(validated.data.clients ?? ["zcode"]).includes(host)) {
+    throw new RemoteAgentError("SETUP_PROFILE_NOT_FOUND", "No matching binding for this plugin; check remote_bindings");
+  }
   return { profilePath, content, raw: raw as Record<string, unknown> };
 }
 
@@ -108,10 +113,10 @@ function checkBindingName(input: SetupInput) {
   }
 }
 
-async function inspectFromTool(input: SetupInput) {
+async function inspectFromTool(input: SetupInput, host?: PluginHost) {
   checkBindingName(input);
   if (!input.localRoot) return askLocalRoot;
-  const { profilePath, content, raw } = await loadProfileForAction(input);
+  const { profilePath, content, raw } = await loadProfileForAction(input, host);
   const profile = profileSchema.parse(raw);
   return {
     status: "inspected", profilePath, revision: revisionOf(content),
@@ -141,11 +146,11 @@ async function inspectFromTool(input: SetupInput) {
   };
 }
 
-async function updateFromTool(input: SetupInput) {
+async function updateFromTool(input: SetupInput, host?: PluginHost) {
   checkBindingName(input);
   if (!input.localRoot) return askLocalRoot;
   if (!input.revision) throw new RemoteAgentError("SETUP_REVISION_REQUIRED", "Update requires the revision returned by a previous inspect of this binding; inspect first, then retry with that revision");
-  const { profilePath, content, raw } = await loadProfileForAction(input);
+  const { profilePath, content, raw } = await loadProfileForAction(input, host);
   if (revisionOf(content) !== input.revision) {
     throw new RemoteAgentError("SETUP_CONFLICT", "The profile changed since it was inspected (stale revision); inspect again for the current revision and retry");
   }
@@ -260,11 +265,12 @@ async function migrateZcodeFromTool(input: SetupInput) {
 
 /** Decommissions one binding (issue #28). The core owns validation; this
  * wrapper only resolves the addressed profile and enforces the revision. */
-async function removeFromTool(input: SetupInput) {
+async function removeFromTool(input: SetupInput, host?: PluginHost) {
   checkBindingName(input);
   if (!input.localRoot) return askLocalRoot;
   if (!input.revision) throw new RemoteAgentError("SETUP_REVISION_REQUIRED", "Remove requires the revision returned by a previous inspect of this binding; inspect first, then retry with that revision");
-  return removeWorkspaceBinding(await resolveProfilePath(input), input.revision);
+  const profilePath = host ? (await loadProfileForAction(input, host)).profilePath : await resolveProfilePath(input);
+  return removeWorkspaceBinding(profilePath, input.revision);
 }
 
 /** One library entry as setup may reveal it: the connection name plus the
@@ -333,12 +339,12 @@ async function listConnectionsFromTool(input: SetupInput, defaultSshConfigFile?:
   };
 }
 /** Single entry the MCP tool calls; dispatches on the optional action field. */
-export async function setupFromTool(input: SetupInput, defaultSshConfigFile?: string, defaultsPath: string = setupDefaultsPath()) {
+export async function setupFromTool(input: SetupInput, defaultSshConfigFile?: string, defaultsPath: string = setupDefaultsPath(), host?: PluginHost) {
   const action = input.action ?? "configure";
   if (action === "list_connections") return listConnectionsFromTool(input, defaultSshConfigFile, defaultsPath);
-  if (action === "inspect") return inspectFromTool(input);
-  if (action === "update") return updateFromTool(input);
-  if (action === "remove") return removeFromTool(input);
+  if (action === "inspect") return inspectFromTool(input, host);
+  if (action === "update") return updateFromTool(input, host);
+  if (action === "remove") return removeFromTool(input, host);
   if (action === "migrate_zcode") return migrateZcodeFromTool(input);
   return configureFromTool(input, defaultSshConfigFile, defaultsPath);
 }
@@ -434,15 +440,16 @@ export async function configureFromTool(input: SetupInput, defaultSshConfigFile?
 }
 
 export interface SetupToolOptions {
+  host?: PluginHost;
   defaultSshConfigFile?: string;
   defaultsPath?: string;
 }
 
 /** The embedding entry point owns the server, transport and shutdown handlers. */
-export function registerSetupTool(server: McpServer, { defaultSshConfigFile, defaultsPath }: SetupToolOptions = {}): void {
+export function registerSetupTool(server: ToolRegistrar, { defaultSshConfigFile, defaultsPath, host }: SetupToolOptions = {}): void {
   server.registerTool("remote_setup", { description: "Configure/manage a project SSH binding without SSH. ZCode tools are plugin-provided: setup writes binding/connection config, no project .zcode/config.json hooks/MCP. Missing fields return questions; ask the user, never guess credentials or paths. list_connections lists JSON-library names and descriptions. inspect returns sanitized config and revision for update/remove. update accepts only policy, directoryScope, pythonPath, clients, sessionStart. remove needs explicit user request and no unacknowledged tasks/transfers. migrate_zcode previews and, with its revision, removes old setup-written project ZCode entries; no SSH. A new target needs a new bindingName.",
     inputSchema, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } }, async input => {
-    try { return { content: [{ type: "text" as const, text: JSON.stringify(await setupFromTool(input, defaultSshConfigFile, defaultsPath)) }] }; }
+    try { return { content: [{ type: "text" as const, text: JSON.stringify(await setupFromTool(input, defaultSshConfigFile, defaultsPath, host)) }] }; }
     catch (error) {
       const known = error instanceof RemoteAgentError;
       return { isError: true, content: [{ type: "text" as const, text: JSON.stringify({ code: known ? error.code : "SETUP_FAILED",
