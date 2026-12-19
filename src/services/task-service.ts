@@ -1,4 +1,4 @@
-import { isTaskOrigin, sameOrigin, type TaskOrigin } from "./task-origin.js";
+import { isTaskOrigin, matchesTaskOrigin, sameOrigin, type LegacyZcodeCheck, type TaskOrigin } from "./task-origin.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
@@ -318,7 +318,7 @@ export class TaskService {
 
   /** One SSH dispatch. Only validated, owned registrations may leave the client. */
   async acknowledgeBatch(jobIds: string[], sessionId: string, signal: AbortSignal,
-    eligible?: (record: TaskRecord) => boolean, origin?: TaskOrigin) {
+    eligible?: (record: TaskRecord) => boolean, origin?: TaskOrigin, legacyZcode?: LegacyZcodeCheck) {
     const ids = [...new Set(jobIds)];
     // Absent = not yet dispatched. Unknown = sent but no durable local receipt.
     const outcomes = new Map<string, true | AckFailure>();
@@ -346,7 +346,7 @@ export class TaskService {
       const candidates = await Promise.all(ids.map(async jobId => {
         try {
           const record = await this.record(jobId);
-          if (record.sessionId !== sessionId || !sameOrigin(record.origin, origin) || (eligible && !eligible(record))) {
+          if (record.sessionId !== sessionId || !await matchesTaskOrigin(record, origin, legacyZcode) || (eligible && !eligible(record))) {
             throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another conversation or host");
           }
           const rejected = await this.rejection(jobId);

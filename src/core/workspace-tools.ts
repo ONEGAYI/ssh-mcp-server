@@ -3,7 +3,8 @@ import { z } from "zod";
 import { join, relative } from "node:path";
 import { canWakeZcode, identityStateDirectory } from "../config/workspace.js";
 import { FileService } from "../services/file-service.js";
-import { boundedCommandPreview, listCompletionEvents } from "../services/wait-service-events.js";
+import { boundedCommandPreview, listCompletionEvents, type CompletionEvent } from "../services/wait-service-events.js";
+import { listTaskObservationRegistrations } from "../services/wait-service-inbox.js";
 import { readAckFile } from "../services/wait-service-observation.js";
 import { MaintenanceService } from "../services/maintenance.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
@@ -18,8 +19,11 @@ import {
   writeTransferServiceRegistration,
 } from "../services/wait-service-transfer-registry.js";
 import type { WorkspaceRuntime } from "../services/workspace-runtime.js";
+import { matchesTaskOrigin, type LegacyZcodeCheck, type TaskOrigin } from "../services/task-origin.js";
 
 export interface WorkspaceToolContext {
+  /** Trusted call scope; never part of the cached runtime or model arguments. */
+  origin?: TaskOrigin;
   runtime: WorkspaceRuntime;
   files: FileService;
   transfers: TransferService;
@@ -238,27 +242,53 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
   // protection, and retiring the tools does not authorize future deletions.
   const jobId = z.string().min(1).max(80);
   const job = (): z.ZodRawShape => scope({ jobId });
-  const own = async (context: WorkspaceToolContext, owner: string, job: string) => {
+  // V4 records have target identity, but no project directory. For a V5
+  // ZCode caller also require evidence from the original inbox or ledger.
+  // Load once per call, only when a legacy row actually needs checking.
+  const legacyZcode = (context: WorkspaceToolContext, owner: string, events?: CompletionEvent[]): LegacyZcodeCheck | undefined => {
+    if (!options.bindingSchema || context.origin?.host === "codex") return;
+    const { config } = context.runtime;
+    let proof: Promise<Set<string>> | undefined;
+    const collect = async () => {
+      const inbox = await listTaskObservationRegistrations();
+      const ledger = events ?? await listCompletionEvents({ workspaceId: config.workspaceId, sessionId: owner });
+      return new Set([...inbox, ...ledger].filter(row => !row.origin && row.sessionId === owner
+        && row.workspaceId === config.workspaceId && !relative(config.profilePath, row.profilePath)
+        && row.bindingName === config.bindingName).map(row => row.jobId));
+    };
+    return async item => canWakeZcode(config, item)
+      && (!context.origin || (await (proof ??= collect())).has(item.jobId));
+  };
+  const own = async (context: WorkspaceToolContext, owner: string, job: string, maintain = true) => {
     const record = await context.runtime.tasks.record(job);
-    if (record.sessionId !== owner || (options.bindingSchema && !canWakeZcode(context.runtime.config, record))) {
+    if (record.sessionId !== owner || !await matchesTaskOrigin(record, context.origin, legacyZcode(context, owner))) {
       throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another conversation or host");
     }
+    // Only an authorized task call may initiate SSH maintenance. Short waits
+    // cannot absorb an additional connection timeout ahead of their deadline.
+    if (maintain) await context.maintain();
+    return record;
   };
   register("remote_pending", "List this conversation's registered tasks whose results have not been acknowledged. No SSH required. Query nextOffset for more.",
     scope({ offset: z.number().int().nonnegative().default(0) }), async ({ input, sessionId: owner, context }) => {
       const { config, tasks } = context.runtime;
       const rows = new Map<string, Record<string, unknown>>();
-      for (const record of await tasks.pending(owner)) {
-        if (options.bindingSchema && !canWakeZcode(config, record)) continue;
+      const pendingRecords = context.origin?.host === "zcode"
+        ? await tasks.pendingForZcode(owner, context.origin) : await tasks.pending(owner, context.origin);
+      const events = options.bindingSchema ? await listCompletionEvents({
+        workspaceId: config.workspaceId, binding: config.bindingName ?? config.workspaceId,
+      }) : [];
+      const legacy = legacyZcode(context, owner, events);
+      for (const record of pendingRecords) {
+        if (!await matchesTaskOrigin(record, context.origin, legacy)) continue;
         const { jobId, createdAt, command, cwd } = record;
         rows.set(jobId, { jobId, createdAt, commandPreview: boundedCommandPreview(command), cwd });
       }
-      if (options.bindingSchema) {
-        const events = await listCompletionEvents({ sessionId: owner, workspaceId: config.workspaceId,
-          binding: config.bindingName ?? config.workspaceId });
+      if (events.length) {
         const base = identityStateDirectory(config.localStateDir, config.identity);
         for (const event of events) {
-          if (relative(config.profilePath, event.profilePath) || !canWakeZcode(config, event)) continue;
+          if (event.sessionId !== owner || relative(config.profilePath, event.profilePath)
+            || !await matchesTaskOrigin(event, context.origin, legacy)) continue;
           if (event.delivery.status === "confirmed" ||
               (await readAckFile(join(base, "tasks", event.jobId), event.jobId)).state === "valid") {
             rows.delete(event.jobId);
@@ -276,38 +306,39 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
   register("remote_status", "Observe an owned task without restarting it.", job(), async ({ input, sessionId: owner, context }) => {
     await own(context, owner, input.jobId);
     return context.runtime.tasks.status(input.jobId);
-  });
+  }, false);
   register("remote_output", "Read task stdout/stderr as separate base64 chunks with byte cursors, or tail=true for the end of each log.",
     { ...job(), stdoutOffset: z.number().int().nonnegative().optional(), stderrOffset: z.number().int().nonnegative().optional(), tail: z.boolean().optional(), maxBytes: z.number().int().min(1).max(16000).default(16000) },
     async ({ input, sessionId: owner, context }) => {
       await own(context, owner, input.jobId);
-      return context.runtime.remote.call("output", input);
-    });
+      const { sessionId: _owner, ...request } = input;
+      const result = await context.runtime.remote.call("output", request);
+      if (result?.jobId !== input.jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
+      return result;
+    }, false);
   register("remote_wait", options.waitDescription,
     { ...job(), waitTimeoutMs: z.number().int().min(0).max(10000).default(1000) },
-    async ({ input, sessionId: owner, context }) => {
-      await own(context, owner, input.jobId);
-      return context.runtime.tasks.wait(input.jobId, { waitTimeoutMs: input.waitTimeoutMs });
-    });
+    async ({ input, sessionId: owner, context, signal }) => {
+      await own(context, owner, input.jobId, false);
+      return context.runtime.tasks.wait(input.jobId, { waitTimeoutMs: input.waitTimeoutMs, signal });
+    }, false);
   register("remote_cancel", "Request command-task cancellation by jobId; verify state. Transfers use upload/download action=cancel with transferId. ack never cancels.", job(), async ({ input, sessionId: owner, context }) => {
     await own(context, owner, input.jobId);
     return context.runtime.tasks.cancel(input.jobId);
-  });
+  }, false);
   register("remote_ack", "Acknowledge terminal results only after handling them. Use either jobId or jobIds. Batches return acknowledged, failed and unattempted jobs.",
     z.object(scope({ jobId: jobId.optional(), jobIds: z.array(jobId).min(1).max(50).optional() }))
       .refine(input => (input.jobId === undefined) !== (input.jobIds === undefined), "Supply exactly one of jobId or jobIds"),
     async ({ input, sessionId: owner, context, signal: requestSignal }) => {
       if (input.jobId !== undefined) {
-        await context.maintain();
-        await own(context, owner, input.jobId);
-        await context.runtime.tasks.acknowledge(input.jobId, owner);
+        const record = await own(context, owner, input.jobId);
+        await context.runtime.tasks.acknowledge(input.jobId, owner, requestSignal, record.origin);
         return { acknowledged: true, jobId: input.jobId };
       }
       // Leave five seconds for the reply under a 30s host deadline. Batch
       // confirmation never waits for routine maintenance or per-job status.
       const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(25_000)]);
-      return context.runtime.tasks.acknowledgeBatch(input.jobIds, owner, signal,
-        options.bindingSchema ? record => canWakeZcode(context.runtime.config, record) : undefined);
+      return context.runtime.tasks.acknowledgeBatch(input.jobIds, owner, signal, undefined, context.origin, legacyZcode(context, owner));
     }, false);
 }
 
