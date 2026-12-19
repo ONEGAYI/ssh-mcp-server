@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { dirname, posix, resolve as resolvePath } from "node:path";
+import { dirname, posix, relative, resolve as resolvePath } from "node:path";
 import { stat } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
@@ -156,7 +156,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
   discoverBindings: discover = extra => discoverWorkspaceBindings(resolveWorkspaceRoot(extra?._meta)),
   resolveSessionId = (input, extra) => resolvePluginSessionId(input.sessionId, extra?._meta),
   resolveOrigin,
-  loadBindingConfig = binding => loadWorkspaceConfig(binding.profilePath, "zcode"),
+  loadBindingConfig = binding => loadWorkspaceConfig(binding.profilePath, "zcode", "plugin"),
 }: PluginWorkspaceToolOptions = {}): { close(): Promise<void> } {
   const pool = new PluginRuntimePool();
   const discoverBindings = async (extra: WorkspaceToolRequestExtra) => {
@@ -166,7 +166,8 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
   };
   const configFor = async (binding: WorkspaceBindingSummary) => {
     const config = await loadBindingConfig(binding);
-    if (!config || config.workspaceId !== binding.workspaceId || config.remoteRoot !== binding.remoteRoot
+    if (!config || relative(config.profilePath, binding.profilePath) || relative(config.localRoot, dirname(binding.profilePath))
+        || config.workspaceId !== binding.workspaceId || config.remoteRoot !== binding.remoteRoot
         || config.connectionName !== binding.connectionName || (config.bindingName ?? null) !== binding.bindingName) {
       throw new RemoteAgentError("BINDING_CHANGED", "Binding changed during selection; check remote_bindings");
     }

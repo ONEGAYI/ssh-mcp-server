@@ -3,9 +3,9 @@ import { createServer } from "node:net";
 import { z } from "zod";
 import { codexMigrationStore } from "./codex-identity.js";
 import { sameOrigin, taskOriginFor } from "./task-origin.js";
-import { readFile, readdir, realpath, stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { loadWorkspaceConfig, bindingNamePattern, profileSchema, serverNameForWorkspaceId } from "../config/workspace.js";
+import { readdir, realpath, stat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { loadWorkspaceConfig, checkProjectRoot, readProjectFile, bindingNamePattern, profileSchema, serverNameForWorkspaceId } from "../config/workspace.js";
 import { hookArgv, ownsProfile } from "./client-hooks.js";
 import { generatedCodexBlock, inspectCodexBlock, parseCodexConfig, parseCodexHooks } from "./codex-integration.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
@@ -19,9 +19,9 @@ type Entry = { kind: "mcp"; serverIndex?: number; reason: string }
 async function readSnapshot(root: string, path: string) {
   await checkIntegrationPath(root, path);
   try {
-    const bytes = await readFile(path);
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    return await readProjectFile(path);
   } catch (error) {
+    if (error instanceof RemoteAgentError) throw error;
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw new RemoteAgentError("SETUP_INVALID_CONFIG", "Check that the project configuration is readable UTF-8");
   }
@@ -105,10 +105,7 @@ async function inspectMigration(root: string, bindingName?: string) {
   const [content, original, originalHooks] = await Promise.all(
     [profilePath, configPath, hooksPath].map(path => readSnapshot(root, path)));
   const profile = parseProfile(content, bindingName);
-  if (profile?.localRoot) {
-    const declared = await realpath(resolve(root, profile.localRoot)).catch(() => undefined);
-    if (!declared || relative(root, declared)) throw new RemoteAgentError("WORKSPACE_MISMATCH", "The binding points to another project");
-  }
+  await checkProjectRoot(root, profile?.localRoot);
   const currentMode = profile?.clients?.includes("codex") ? profile.codexIntegration ?? "project" : null;
   const modeChange = currentMode === "project" ? { from: "project", to: "plugin" } as const : null;
   const serverName = profile && serverNameForWorkspaceId(profile.workspaceId);
@@ -210,8 +207,8 @@ async function postimage(plan: Plan): Promise<Image> {
   return [config, hooks, JSON.stringify({ ...JSON.parse(profile), codexIntegration: "plugin" }, null, 2) + "\n"];
 }
 
-async function checkContinuity(profilePath: string) {
-  const config = await loadWorkspaceConfig(profilePath);
+async function checkContinuity(profilePath: string, expected: string) {
+  const config = await loadWorkspaceConfig(profilePath, undefined, "setup", expected);
   const { tasks, transfers, pendingTasks, pendingTransfers } = await bindingPending(config);
   // ZCode's scoped records still route to exactly the same host, binding
   // and session. Legacy Codex records have no trusted origin; never adopt
@@ -322,7 +319,7 @@ async function changeFiles(plan: Plan, migration: "apply" | "rollback") {
     if (!prior || prior.phase === "restored") return conflict("No active migration backup in this CODEX_HOME for the selected binding.");
     const current = preimage(plan);
     if (!canRestore(current, prior)) return manual();
-    await checkContinuity(profilePath);
+    await checkContinuity(profilePath, current[2]);
     await verify(current);
     await restore(prior);
     return { status: "migration_rolled_back", profilePath };
@@ -331,13 +328,13 @@ async function changeFiles(plan: Plan, migration: "apply" | "rollback") {
   if (prior && prior.phase !== "restored") {
     return conflict("A migration backup is active. Preview again, then request rollback with its current revision before retrying.");
   }
-  await checkContinuity(profilePath);
+  await checkContinuity(profilePath, preimage(plan)[2]);
   const record: Journal = { version: 1, profilePath, phase: "prepared", before: preimage(plan), after: await postimage(plan) };
   await verify(record.before);
   await save(record);
   try {
     await replace(record.before, record.after);
-    await checkContinuity(profilePath);
+    await checkContinuity(profilePath, record.after[2]);
     const { preview: next } = await inspectMigration(root, preview.bindingName ?? undefined);
     await verify(record.after);
     await save({ ...record, phase: "committed" });

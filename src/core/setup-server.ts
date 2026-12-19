@@ -9,7 +9,7 @@ import { CommandLineParser } from "../cli/command-line-parser.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
 import { codexWakeStatus } from "../services/codex-wake.js";
 import { checkIntegrationPath, migrateZcodeProject, setupWorkspaceIntegration, removeWorkspaceBinding, revisionOf, writeAtomic } from "../services/workspace-setup.js";
-import { bindingNamePattern, profileSchema, clientsSchema, sessionStartSchema, sessionStartDefaults } from "../config/workspace.js";
+import { checkProjectRoot, readProjectFile, bindingNamePattern, profileSchema, clientsSchema, sessionStartSchema, sessionStartDefaults } from "../config/workspace.js";
 import { policyPatchSchema, policySectionSchema, resolvePolicy, StoredPolicy } from "../config/policy.js";
 import { SERVER_CONFIG } from "../config/server.js";
 import { migrateCodexProject } from "../services/codex-migration.js";
@@ -95,9 +95,8 @@ async function resolveProfilePath(input: SetupInput): Promise<string> {
 /** Locates and validates the existing profile an inspect/update call addresses. */
 async function loadProfileForAction(input: SetupInput, host?: PluginHost): Promise<{ profilePath: string; content: string; raw: Record<string, unknown> }> {
   const profilePath = await resolveProfilePath(input);
-  if (host) await checkIntegrationPath(dirname(profilePath), profilePath);
   let content: string;
-  try { content = await readFile(profilePath, "utf8"); }
+  try { content = host ? await readProjectFile(profilePath) : await readFile(profilePath, "utf8"); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       throw new RemoteAgentError("SETUP_PROFILE_NOT_FOUND", `No workspace profile ${input.bindingName ? `for binding '${input.bindingName}' ` : "for this project "}at ${profilePath}; call remote_setup without an action to create it`);
@@ -113,13 +112,7 @@ async function loadProfileForAction(input: SetupInput, host?: PluginHost): Promi
     || (host === "codex" && validated.data.codexIntegration !== "plugin"))) {
     throw new RemoteAgentError("SETUP_PROFILE_NOT_FOUND", "No matching binding for this plugin; check remote_bindings");
   }
-  if (host && validated.data.localRoot) {
-    const root = dirname(profilePath);
-    const declared = await realpath(resolve(root, validated.data.localRoot)).catch(() => undefined);
-    if (!declared || relative(root, declared)) {
-      throw new RemoteAgentError("WORKSPACE_MISMATCH", "This profile belongs to another workspace; check the selected project");
-    }
-  }
+  if (host) await checkProjectRoot(dirname(profilePath), validated.data.localRoot);
   return { profilePath, content, raw: raw as Record<string, unknown> };
 }
 
@@ -300,7 +293,7 @@ async function removeFromTool(input: SetupInput, host?: PluginHost) {
   if (!input.localRoot) return askLocalRoot;
   if (!input.revision) throw new RemoteAgentError("SETUP_REVISION_REQUIRED", "Remove requires the revision returned by a previous inspect of this binding; inspect first, then retry with that revision");
   const profilePath = host ? (await loadProfileForAction(input, host)).profilePath : await resolveProfilePath(input);
-  return removeWorkspaceBinding(profilePath, input.revision);
+  return removeWorkspaceBinding(profilePath, input.revision, !!host);
 }
 
 /** One library entry as setup may reveal it: the connection name plus the
@@ -457,7 +450,7 @@ export async function configureFromTool(input: SetupInput, defaultSshConfigFile?
   const content = JSON.stringify(profile, null, 2) + "\n";
   await checkIntegrationPath(localRoot, profilePath);
   let old: string | undefined;
-  try { old = await readFile(profilePath, "utf8"); }
+  try { old = host ? await readProjectFile(profilePath) : await readFile(profilePath, "utf8"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   if (old !== undefined && old !== content) throw new RemoteAgentError("SETUP_CONFLICT", "This project already has a different workspace profile. Use remote_setup action='inspect'/'update' for this binding's adjustable fields, or choose an empty local project for a new target");
   let connectionWrite;
