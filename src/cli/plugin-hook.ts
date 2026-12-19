@@ -156,7 +156,15 @@ async function parseHookInput(raw: unknown, expected: string, deps: PluginHookDe
   const sessionId = pickHookString(raw, "session_id", "sessionId");
   if (eventName !== expected || !sessionId?.trim() || sessionId.length > 256 || sessionId.includes("\0")) return undefined;
   if (typeof raw.cwd !== "string" || !isAbsolute(raw.cwd)) return undefined;
-  return { host: "zcode", sessionId, cwd: raw.cwd, raw };
+  try {
+    // Even local discovery reads profiles and connection libraries. Check
+    // existing ownership first without creating pins for unbound projects.
+    const project = await zcodeProject(raw.cwd);
+    await pinZcodeProject(sessionId, project, deps.env, "check");
+    return { host: "zcode", sessionId, cwd: project.root, raw };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Do not pin unrelated projects. Once bound, every hook must agree with

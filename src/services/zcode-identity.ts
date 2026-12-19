@@ -29,13 +29,18 @@ export async function zcodeProject(path: string) {
  * or create its directory. Persist neither session text nor workspace paths. */
 export async function pinZcodeProject(
   sessionId: string, project: Awaited<ReturnType<typeof zcodeProject>>, env: NodeJS.ProcessEnv = process.env,
+  mode: "claim" | "check" = "claim",
 ) {
   try {
     const home = (process.platform === "win32" && env.USERPROFILE) || env.HOME || homedir();
     if (!isAbsolute(home)) throw new Error();
     const dir = join(home, ".ssh-mcp-zcode-v1");
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const info = await lstat(dir);
+    if (mode === "claim") await mkdir(dir, { recursive: true, mode: 0o700 });
+    const info = await lstat(dir).catch(error => {
+      if (mode === "check" && error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!info) return;
     if (!info.isDirectory() || info.isSymbolicLink()
         || (process.getuid && (info.uid !== process.getuid() || (info.mode & 0o077)))) throw new Error();
     const file = join(dir, digest(normalized(resolveWaitServiceStateDir({ env })), sessionId));
@@ -49,6 +54,7 @@ export async function pinZcodeProject(
       key = await existing();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (mode === "check") return;
       // Atomic publish without replacement. Concurrent hooks/servers always
       // compare against the same complete value; rename would replace a rival.
       const temp = join(dir, randomUUID());

@@ -8,7 +8,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 import { parseHookOutput, runHook, writeInbox } from './fixtures/plugin-hooks.mjs';
-import { runPluginSessionStartInput, runStopHookInput } from '../build/cli/plugin-hook.js';
+import { CommandLineParser } from '../build/cli/command-line-parser.js';
+import { runPluginSessionStartInput, runStopHookInput, runUserPromptSubmitInput } from '../build/cli/plugin-hook.js';
 
 const entry = fileURLToPath(new URL('../build/core/plugin-zcode.js', import.meta.url));
 const namespace = 'com.zcode/request-context';
@@ -233,4 +234,29 @@ it('a ZCode pin is opaque, is shared by concurrent same-root callers and fails c
   assert.deepEqual(prompt(a, ctx.session_id), {});
   assert.equal(await readFile(pin, 'utf8'), 'broken');
   assert.equal(await readFile(log, 'utf8'), '');
+});
+
+it('ZCode rejects mismatched or damaged pins before any hook reads a connection library', async t => {
+  const { call, home, a, b, bind, env } = await fixture(t);
+  const session_id = 'preflight';
+  await bind(b, 'beta', ['zcode']);
+  body(await call('remote_bindings', meta(a, session_id)));
+  const parse = t.mock.method(CommandLineParser, 'parseArgs');
+  const deps = { env, getServiceStatus: async () => ({ running: false }) };
+  const rejectBeforeDiscovery = async cwd => {
+    const event = { session_id, cwd };
+    assert.deepEqual(await runPluginSessionStartInput({ ...event, hook_event_name: 'SessionStart' }, deps), {});
+    assert.deepEqual(await runUserPromptSubmitInput({ ...event, hook_event_name: 'UserPromptSubmit' }, deps), {});
+    assert.deepEqual(await runStopHookInput({ ...event, hook_event_name: 'Stop' }, deps), { workFound: false, ensured: false });
+    assert.equal(parse.mock.callCount(), 0);
+  };
+  await rejectBeforeDiscovery(b);
+  const good = await runUserPromptSubmitInput({ session_id, cwd: a, hook_event_name: 'UserPromptSubmit' }, deps);
+  assert.match(good.hookSpecificOutput.additionalContext, /alpha/);
+  assert.ok(parse.mock.callCount() > 0, 'positive control: valid root reads its connection library');
+  parse.mock.resetCalls();
+  const dir = join(home, '.ssh-mcp-zcode-v1');
+  const [file] = await readdir(dir);
+  await writeFile(join(dir, file), 'damaged');
+  await rejectBeforeDiscovery(a);
 });
