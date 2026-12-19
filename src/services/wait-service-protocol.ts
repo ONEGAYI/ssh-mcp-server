@@ -1,7 +1,9 @@
+import { isTaskOrigin, type TaskOrigin } from "./task-origin.js";
 import type { Socket } from "node:net";
 import { isAbsolute } from "node:path";
 import {
   WAIT_SERVICE_CLIENT_TYPES,
+  WaitServiceError,
   WaitServiceClientType,
   waitServiceTokenMatches,
 } from "./wait-service-common.js";
@@ -83,9 +85,21 @@ export interface WaitServiceHelloError {
 }
 
 export interface WaitServiceScope {
+  origin?: TaskOrigin;
   workspaceId?: string;
   binding?: string;
   sessionId?: string;
+}
+
+/** MCPs and hooks derive the trusted scope before IPC. Require it even when
+ * falling back to the offline ledger; only administrative queries can omit it. */
+export function assertListScope(clientType: WaitServiceClientType, scope: WaitServiceScope): void {
+  if ((clientType === "mcp" || clientType === "hook") && (!scope.workspaceId || !scope.binding || !scope.sessionId)) {
+    throw new WaitServiceError(
+      "SERVICE_FORBIDDEN",
+      "MCP and hook list requests require a complete workspaceId, binding and sessionId scope",
+    );
+  }
 }
 
 export interface WaitServiceStopParams {
@@ -95,6 +109,7 @@ export interface WaitServiceStopParams {
 }
 
 export interface WaitServiceIssueSummary {
+  origin?: TaskOrigin;
   source: "inbox" | "ledger" | "observation";
   code: string;
   message?: string;
@@ -118,6 +133,7 @@ export interface WaitServiceRegisterTaskResult {
 }
 
 export interface WaitServiceStatus {
+  codexHomeMatches?: boolean;
   serviceId: string;
   pid: number;
   processStartTime: string;
@@ -184,6 +200,7 @@ export interface WaitServiceDeliveryReportResult {
 }
 
 export interface WaitServiceStartTaskParams {
+  origin?: TaskOrigin;
   profilePath: string;
   sessionId: string;
   command: string;
@@ -195,6 +212,7 @@ export interface WaitServiceStartTaskParams {
 }
 
 export interface WaitServiceWaitTaskParams {
+  origin?: TaskOrigin;
   profilePath: string;
   sessionId: string;
   jobId: string;
@@ -203,6 +221,7 @@ export interface WaitServiceWaitTaskParams {
 }
 
 export interface WaitServiceTaskRefParams {
+  origin?: TaskOrigin;
   profilePath: string;
   sessionId: string;
   jobId: string;
@@ -246,6 +265,7 @@ export interface WaitServiceTaskAckResult {
 }
 
 export interface WaitServiceTransferStartParams {
+  origin?: TaskOrigin;
   profilePath: string;
   sessionId: string;
   direction: "upload" | "download";
@@ -260,6 +280,7 @@ export interface WaitServiceTransferStartParams {
 }
 
 export interface WaitServiceTransferRefParams {
+  origin?: TaskOrigin;
   profilePath: string;
   sessionId: string;
   transferId: string;
@@ -320,8 +341,9 @@ export type ParamsValidation =
   | {
     ok: true;
     scope?: WaitServiceScope;
+    codexEnvironmentId?: string;
     stop?: WaitServiceStopParams;
-    promptCovered?: { sessionId: string; eventIds: string[] };
+    promptCovered?: { sessionId: string; eventIds: string[]; origin?: TaskOrigin };
     wakeProgress?: WakeProgress;
     registration?: TaskObservationRegistration;
     deliveryClaim?: WaitServiceDeliveryClaimParams;
@@ -525,9 +547,9 @@ function validateTaskRef(
   method: string,
   params: Record<string, unknown>,
   allowed: readonly string[],
-): { ok: true; profilePath: string; sessionId: string; jobId: string } | { ok: false; error: WaitServiceRequestError } {
+): { ok: true; profilePath: string; sessionId: string; origin?: TaskOrigin; jobId: string } | { ok: false; error: WaitServiceRequestError } {
   for (const key of Object.keys(params)) {
-    if (!allowed.includes(key)) {
+    if (key !== "origin" && !allowed.includes(key)) {
       return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message: `Unknown ${method} parameter: ${key}` } };
     }
   }
@@ -537,7 +559,10 @@ function validateTaskRef(
   if (!sessionId) return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message: `Invalid ${method} sessionId` } };
   const jobId = parseTaskJobId(params.jobId);
   if (!jobId) return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message: `Invalid ${method} jobId` } };
-  return { ok: true, profilePath, sessionId, jobId };
+  if (params.origin !== undefined && !isTaskOrigin(params.origin)) {
+    return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message: "Invalid task origin" } };
+  }
+  return { ok: true, profilePath, sessionId, origin: params.origin, jobId };
 }
 
 const TRANSFER_ID_FIELD_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
@@ -576,14 +601,14 @@ function validateTransferRef(
   method: string,
   params: Record<string, unknown>,
   allowed: readonly string[],
-): { ok: true; profilePath: string; sessionId: string; transferId: string }
+): { ok: true; profilePath: string; sessionId: string; origin?: TaskOrigin; transferId: string }
   | { ok: false; error: WaitServiceRequestError } {
   const reject = (message: string): { ok: false; error: WaitServiceRequestError } => ({
     ok: false,
     error: { code: "SERVICE_INVALID_PARAMS", message },
   });
   for (const key of Object.keys(params)) {
-    if (!allowed.includes(key)) return reject(`Unknown ${method} parameter: ${key}`);
+    if (key !== "origin" && !allowed.includes(key)) return reject(`Unknown ${method} parameter: ${key}`);
   }
   const profilePath = parseTaskProfilePath(params.profilePath);
   if (!profilePath) return reject(`Invalid ${method} profilePath`);
@@ -591,18 +616,29 @@ function validateTransferRef(
   if (!sessionId) return reject(`Invalid ${method} sessionId`);
   const transferId = parseTransferTransferId(params.transferId);
   if (!transferId) return reject(`Invalid ${method} transferId`);
-  return { ok: true, profilePath, sessionId, transferId };
+  if (params.origin !== undefined && !isTaskOrigin(params.origin)) return reject(`Invalid ${method} origin`);
+  return { ok: true, profilePath, sessionId, transferId, origin: params.origin };
 }
 
 export function validateWaitServiceParams(method: WaitServiceMethod, params: Record<string, unknown>): ParamsValidation {
   if (method === "status") {
     const keys = Object.keys(params);
+    if (keys.length === 1 && keys[0] === "codexEnvironmentId") {
+      const id = params.codexEnvironmentId;
+      return typeof id === "string" && /^[0-9a-f]{64}$/.test(id)
+        ? { ok: true, codexEnvironmentId: id } : invalidParams("Invalid Codex environment identifier");
+    }
     if (keys.length > 0) return invalidParams(`Unknown status parameter: ${keys[0]}`);
     return { ok: true };
   }
   if (method === "list") {
     const scope: WaitServiceScope = {};
     for (const key of Object.keys(params)) {
+      if (key === "origin") {
+        if (!isTaskOrigin(params.origin)) return invalidParams("Invalid origin filter");
+        scope.origin = params.origin;
+        continue;
+      }
       if (key !== "workspaceId" && key !== "binding" && key !== "sessionId") {
         return invalidParams(`Unknown list parameter: ${key}`);
       }
@@ -656,11 +692,13 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
     };
   }
   if (method === "promptCovered") {
-    const { sessionId, eventIds } = params;
-    if (Object.keys(params).length !== 2 || typeof sessionId !== "string" || !IDENTITY_FIELD_PATTERN.test(sessionId)
+    const { sessionId, eventIds, origin } = params;
+    if (Object.keys(params).length !== (origin === undefined ? 2 : 3)
+      || (origin !== undefined && !isTaskOrigin(origin))
+      || typeof sessionId !== "string" || !IDENTITY_FIELD_PATTERN.test(sessionId)
       || !Array.isArray(eventIds) || !eventIds.length || eventIds.length > 1024
       || !eventIds.every(id => typeof id === "string" && /^[0-9a-f]{64}$/.test(id))) return invalidParams("Invalid prompt snapshot");
-    return { ok: true, promptCovered: { sessionId, eventIds } };
+    return { ok: true, promptCovered: { sessionId, eventIds, origin } };
   }
   if (method === "wakeProgress") {
     const { sessionId, requestId, commandId, status } = params;
@@ -717,7 +755,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
   }
   if (method === "startTask") {
     const allowed = [
-      "profilePath", "sessionId", "command", "cwd", "env",
+      "profilePath", "sessionId", "origin", "command", "cwd", "env",
       "executionTimeoutMs", "maxOutputBytes", "intent",
     ];
     for (const key of Object.keys(params)) {
@@ -727,6 +765,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
     if (!profilePath) return invalidParams("Invalid startTask profilePath");
     const sessionId = parseTaskIdentity(params.sessionId);
     if (!sessionId) return invalidParams("Invalid startTask sessionId");
+    if (params.origin !== undefined && !isTaskOrigin(params.origin)) return invalidParams("Invalid startTask origin");
     if (typeof params.command !== "string" || params.command.length === 0
       || params.command.length > MAX_COMMAND_LENGTH || params.command.includes("\0")) {
       return invalidParams("Invalid startTask command");
@@ -752,6 +791,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
       startTask: {
         profilePath,
         sessionId,
+        ...(params.origin ? { origin: params.origin } : {}),
         command: params.command,
         ...(cwd !== undefined ? { cwd } : {}),
         ...(env !== undefined ? { env } : {}),
@@ -775,6 +815,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
       waitTask: {
         profilePath: parsed.profilePath,
         sessionId: parsed.sessionId,
+        ...(parsed.origin ? { origin: parsed.origin } : {}),
         jobId: parsed.jobId,
         ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
         ...(intent !== undefined ? { intent } : {}),
@@ -789,13 +830,14 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
       taskRef: {
         profilePath: parsed.profilePath,
         sessionId: parsed.sessionId,
+        ...(parsed.origin ? { origin: parsed.origin } : {}),
         jobId: parsed.jobId,
       },
     };
   }
   if (method === "transferStart") {
     const allowed = [
-      "profilePath", "sessionId", "direction", "localPath", "path",
+      "profilePath", "sessionId", "origin", "direction", "localPath", "path",
       "create", "overwrite", "expectedVersion", "chunkSize", "budgetMs", "background",
     ];
     for (const key of Object.keys(params)) {
@@ -805,6 +847,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
     if (!profilePath) return invalidParams("Invalid transferStart profilePath");
     const sessionId = parseTaskIdentity(params.sessionId);
     if (!sessionId) return invalidParams("Invalid transferStart sessionId");
+    if (params.origin !== undefined && !isTaskOrigin(params.origin)) return invalidParams("Invalid transferStart origin");
     if (params.direction !== "upload" && params.direction !== "download") {
       return invalidParams("Invalid transferStart direction");
     }
@@ -829,6 +872,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
       transferStart: {
         profilePath,
         sessionId,
+        ...(params.origin && { origin: params.origin }),
         direction: params.direction,
         localPath,
         path: remotePath,
@@ -856,6 +900,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
         profilePath: parsed.profilePath,
         sessionId: parsed.sessionId,
         transferId: parsed.transferId,
+        ...(parsed.origin && { origin: parsed.origin }),
         ...(budgetMs !== undefined ? { budgetMs } : {}),
         ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
       },
@@ -874,6 +919,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
         profilePath: parsed.profilePath,
         sessionId: parsed.sessionId,
         transferId: parsed.transferId,
+        ...(parsed.origin && { origin: parsed.origin }),
         ...(budgetMs !== undefined ? { budgetMs } : {}),
       },
     };
@@ -887,6 +933,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
         profilePath: parsed.profilePath,
         sessionId: parsed.sessionId,
         transferId: parsed.transferId,
+        ...(parsed.origin && { origin: parsed.origin }),
       },
     };
   }
@@ -903,6 +950,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
         profilePath: parsed.profilePath,
         sessionId: parsed.sessionId,
         transferId: parsed.transferId,
+        ...(parsed.origin && { origin: parsed.origin }),
         ...(cancel.value !== undefined ? { cancel: cancel.value } : {}),
       },
     };

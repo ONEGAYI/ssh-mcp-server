@@ -20,6 +20,7 @@ import {
   markCompletionEventDelivered,
   parseCompletionEvent,
   readCompletionEvents,
+  readWakeLedger,
   summarizeCompletionEvent,
   updateCompletionEventDelivery,
   writeCompletionEvent,
@@ -180,6 +181,29 @@ it('writes events atomically and idempotently without clobbering delivery progre
       error => error.code === 'EVENT_NOT_FOUND',
     );
   });
+});
+
+it('never resets a damaged in-flight receipt to a fresh pending event on re-observation', async () => {
+  await withRoot(async ({ stateDir }) => {
+    const event = createCompletionEvent(baseInput());
+    const { path } = await writeCompletionEvent(event, { stateDir });
+    await writeFile(path, '{"delivery":{"wakePending":true');
+    await assert.rejects(writeCompletionEvent(event, { stateDir }), { code: 'EVENT_INVALID' });
+    await assert.rejects(readWakeLedger({ stateDir }), { code: 'INVALID_JSON' });
+    assert.equal(await readFile(path, 'utf8'), '{"delivery":{"wakePending":true');
+  });
+});
+
+it('Codex rows cannot acquire ZCode receipt fields or be downgraded into legacy rows', () => {
+  const origin = { host: 'codex', environmentId: 'a'.repeat(64), bindingKey: 'b'.repeat(64) };
+  const event = createCompletionEvent(baseInput({ origin, wakeEligible: false }));
+  assert.equal(event.schemaVersion, 2);
+  assert.deepEqual(event.origin, origin);
+  for (const patch of [{ origin: undefined }, { schemaVersion: 1 }, { wakeEligible: true },
+    { origin: { ...origin, host: 'other' } }, { origin: { ...origin, extra: true } },
+    { delivery: { status: 'pending', attempts: 1, requestId: 'other', wakePending: true } }]) {
+    assert.equal(parseCompletionEvent({ ...event, ...patch }), undefined);
+  }
 });
 
 it('reports corrupt event files as issues without losing valid events', async () => {

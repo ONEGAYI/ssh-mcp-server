@@ -80,8 +80,38 @@ async function fixture(t) {
     for (const key of Object.keys(counts)) counts[key] = 0;
     return snapshot;
   };
-  return { pending, engine, taskDir, eventPaths, ids, meta, sample, stateDir };
+  return { tasks, pending, engine, taskDir, eventPaths, ids, meta, sample, stateDir };
 }
+
+it('reuses the task summary index without borrowing another origin or its receipts', async t => {
+  const { tasks, taskDir, eventPaths, ids, pending } = await fixture(t);
+  const origin = { host: 'codex', environmentId: 'a'.repeat(64), bindingKey: 'b'.repeat(64) };
+  const path = join(taskDir(ids[0]), 'record.json');
+  const task = JSON.parse(await fs.readFile(path));
+  await fs.unlink(eventPaths[0]);
+  await fs.writeFile(path, JSON.stringify({ ...task, schemaVersion: 2, protocol: 2, origin, wakeEligible: false }));
+  const own = await tasks.pendingSummaries('own', origin);
+  assert.deepEqual(own.records.map(row => row.jobId), [ids[0]]);
+  assert.deepEqual([...own.acknowledgements.keys()], [ids[0]]);
+  assert.equal((await tasks.pendingSummaries('own')).acknowledgements.has(ids[0]), false);
+  assert.equal((await pending()).tasks[0].jobId, ids[1]);
+  assert.equal((await tasks.pendingSummaries('own', { ...origin, environmentId: 'c'.repeat(64) })).records.length, 0);
+});
+
+it('does not discard a scoped inbox row or join it to a legacy event with the same ids', async t => {
+  const { engine, meta, stateDir, ids } = await fixture(t);
+  const origin = { host: 'codex', environmentId: 'a'.repeat(64), bindingKey: 'b'.repeat(64) };
+  await writeTaskObservationRegistration(createTaskObservationRegistration({ ...meta, jobId: ids[0], origin }), { stateDir });
+  try {
+    await engine.start();
+    const { tasks } = await engine.list();
+    assert.equal(tasks.length, 1);
+    assert.equal(tasks[0].eventId, null);
+    assert.deepEqual(tasks[0].origin, origin);
+  } finally {
+    await engine.stop({ force: true });
+  }
+});
 
 it('remote_pending reuses validated pages, checks acknowledgements once and keeps external changes live', async t => {
   const { pending, taskDir, eventPaths, ids, sample, stateDir, meta } = await fixture(t);

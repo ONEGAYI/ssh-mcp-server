@@ -1,19 +1,26 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WaitService } from '../build/services/wait-service-server.js';
 import { connectWaitService } from '../build/services/wait-service-client.js';
+import { ensureWaitService, listWaitService, stopWaitService } from '../build/services/wait-service-admin.js';
 import { WaitServiceError } from '../build/services/wait-service-common.js';
 import { loadWorkspaceConfig, identityStateDirectory } from '../build/config/workspace.js';
+import { runUserPromptSubmitInput } from '../build/cli/plugin-hook.js';
 import { TaskService } from '../build/services/task-service.js';
+import { taskOriginFor } from '../build/services/task-origin.js';
 import {
   getCompletionEvent,
   readCompletionEvents,
 } from '../build/services/wait-service-events.js';
 import {
   createTaskObservationRegistration,
+  parseTaskObservationRegistration,
+  readTaskObservations,
   writeTaskObservationRegistration,
 } from '../build/services/wait-service-inbox.js';
 import {
@@ -217,6 +224,337 @@ const startParams = (profilePath, overrides = {}) => ({
   sessionId: 'sess-1',
   command: 'npm test',
   ...overrides,
+});
+
+async function withCodexWake(name, run, mergeMs = 120) {
+  const thread = randomUUID(), targetId = randomUUID(), calls = [];
+  let enabled = true, result = 'pending', beforeSend;
+  const codexWake = {
+    mergeMs, pollMs: 25,
+    resolve: async config => enabled && config.bindingName !== 'off'
+      ? { targetId, executable: 'stub', codexHome: 'isolated' } : undefined,
+    exchange: async (target, request, authorize) => {
+      if (request.kind === 'enqueue') await beforeSend?.();
+      if (!await authorize()) return 'revoked';
+      calls.push(request);
+      if (request.kind === 'enqueue') return 'queued';
+      if (result === 'error') throw new Error('private-dialog-body');
+      return result;
+    },
+  };
+  await withTaskService(name, async ({ root, remote, connect, stateDir }) => {
+    const home = join(root, 'codex');
+    await mkdir(home);
+    const cli = await connect();
+    const extension = await connect('extension');
+    const hook = await connect('hook');
+    async function launch(binding = 'alpha', sessionId = thread) {
+      const profilePath = await writeWorkspace(root, {
+        fileName: '.ssh-mcp-workspace.' + binding + '.json',
+        profile: { clients: ['codex'], codexIntegration: 'plugin', workspaceId: binding, bindingName: binding },
+      });
+      const config = await loadWorkspaceConfig(profilePath);
+      const origin = await taskOriginFor(config, 'codex', home);
+      const { jobId } = await cli.startTask(startParams(profilePath, { sessionId, origin }));
+      remote.complete(jobId);
+      return { jobId, profilePath, sessionId, origin };
+    }
+    const events = async () => (await readCompletionEvents({ stateDir })).events;
+    await run({ cli, extension, hook, stateDir, codexWake, thread, launch, events, calls,
+      sent: () => calls.filter(c => c.kind === 'enqueue'),
+      revoke: () => { enabled = false; }, outcome: value => { result = value; },
+      before: callback => { beforeSend = callback; } });
+  }, { observation: { codexWake } });
+}
+
+it('Codex groups enabled bindings, holds across ack and restart and releases only on exact receipt', async () => {
+  await withCodexWake('two-batches', async ({ launch, thread, events, cli, extension, sent, calls, outcome, stateDir, codexWake }) => {
+    const first = await launch();
+    const second = await launch('beta');
+    await launch('off');
+    await waitUntil(() => sent().length === 1);
+    const anchor = (await events()).find(e => e.codexWake?.clientId);
+    assert.equal(anchor.codexWake.clientId, sent()[0].clientId);
+    assert.equal(anchor.codexWake.eventIds.length, 2);
+    assert.equal(sent()[0].threadId, thread);
+    assert.deepEqual((await extension.listDeliverableEvents()).events, []);
+    await cli.taskAck(first);
+    await cli.taskAck(second);
+    await launch('later');
+    await waitUntil(() => calls.filter(c => c.kind === 'receipt').length >= 2);
+    const { CodexWakeDriver } = await import('../build/services/wait-service-codex.js');
+    const recovery = new CodexWakeDriver(stateDir, codexWake);
+    await recovery.tick(await events());
+    assert.equal(sent().length, 1);
+    outcome('completed');
+    await waitUntil(() => sent().length === 2);
+    assert.notEqual(sent()[0].clientId, sent()[1].clientId);
+    await waitUntil(async () => (await events()).filter(e => e.codexWake?.state === 'completed').length === 2);
+    assert.ok(!(await events()).find(e => e.bindingName === 'off').codexWake);
+    assert.ok(!JSON.stringify(await cli.list()).includes(sent()[0].clientId));
+  });
+});
+
+it('Codex rechecks permission after reservation before sending, and never replays', async () => {
+  await withCodexWake('revoked', async ({ launch, events, before, revoke, sent }) => {
+    before(async () => { assert.ok((await events()).some(e => e.codexWake?.state === 'reserved')); revoke(); });
+    await launch();
+    await waitUntil(async () => (await events()).some(e => e.codexWake?.reason === 'revoked'));
+    assert.equal(sent().length, 0);
+  });
+});
+
+it('Codex prompt wins before claim, query failures pause only that thread without raw errors', async () => {
+  await withCodexWake('pause', async ({ launch, events, hook, cli, sent, outcome, thread }) => {
+    const first = await launch();
+    await waitUntil(async () => (await events()).length === 1);
+    await hook.promptCovered(thread, [(await events())[0].eventId], first.origin);
+    await realDelay(190);
+    assert.equal(sent().length, 0);
+    outcome('error');
+    await launch('fail');
+    await waitUntil(async () => (await events()).some(e => e.codexWake?.state === 'paused'));
+    await launch('blocked');
+    await launch('independent', randomUUID());
+    await waitUntil(() => sent().length === 2);
+    assert.notEqual(sent()[0].threadId, sent()[1].threadId);
+    assert.ok(!JSON.stringify([await cli.list(), await events()]).includes('private-dialog-body'));
+  });
+});
+
+it('prompt between Codex reservation and enqueue suppresses that notification without wedging the next', async () => {
+  await withCodexWake('prompt-race', async ({ launch, before, events, sent, thread, hook }) => {
+    const first = launch();
+    let reservation;
+    before(async () => {
+      before(undefined);
+      [reservation] = await events();
+      await hook.promptCovered(thread, [reservation.eventId], (await first).origin);
+    });
+    await first;
+    // Coverage is visible before the driver's final authorization check. Starting
+    // another fixture rewrites the shared ssh.json, so wait for that check to finish.
+    await waitUntil(async () => (await events()).some(e => e.delivery.coveredAt && e.codexWake.state !== 'reserved'));
+    assert.equal(reservation.codexWake.state, 'reserved');
+    assert.equal((await events())[0].codexWake.state, 'waiting');
+    assert.equal(sent().length, 0);
+    await launch('next');
+    await waitUntil(() => sent().length === 1);
+    const [one, two] = await events();
+    assert.ok(one.delivery.coveredAt);
+    assert.deepEqual(two.codexWake.eventIds, [two.eventId]);
+  }, 0);
+});
+
+it('two processes claim once; losing the sender before recording its reply leaves a read-only reservation', async () => {
+  await withCodexWake('claim-race', async ({ launch, events, stateDir, codexWake }) => {
+    await launch();
+    await waitUntil(async () => (await events()).length === 1);
+    const claim = () => promisify(execFile)(process.execPath, [
+      '--input-type=module', '-e', `
+        import { CodexWakeDriver } from './build/services/wait-service-codex.js';
+        import { readCompletionEvents } from './build/services/wait-service-events.js';
+        const stateDir = process.argv[1];
+        const {events} = await readCompletionEvents({stateDir});
+        const driver = new CodexWakeDriver(stateDir, {
+          mergeMs: 0,
+          resolve: async () => ({targetId: events[0].codexWake.targetId, executable:'stub', codexHome:'temp'}),
+          exchange: async (_, request, authorize) => {
+            if (!await authorize()) throw Error('not authorized');
+            if (request.kind === 'enqueue') {
+              process.stdout.write('submitted', () => process.exit(0));
+              await new Promise(() => {});
+            }
+            return 'pending';
+          },
+        });
+        await driver.tick(events);
+      `, stateDir,
+    ], { cwd: new URL('../', import.meta.url), windowsHide: true, timeout: 10000 });
+    const results = await Promise.all([claim(), claim()]);
+    assert.deepEqual(results.map(r => r.stdout).sort(), ['', 'submitted']);
+    const [anchor] = await events();
+    assert.equal(anchor.codexWake.state, 'reserved');
+    const requests = [];
+    const { CodexWakeDriver } = await import('../build/services/wait-service-codex.js');
+    const restart = new CodexWakeDriver(stateDir, { ...codexWake, exchange: async (_, request) => {
+      requests.push(request);
+      return 'completed';
+    } });
+    await restart.tick(await events());
+    assert.deepEqual(requests, [{ kind: 'receipt', clientId: anchor.codexWake.clientId, threadId: anchor.sessionId }]);
+    assert.equal((await events())[0].codexWake.state, 'completed');
+  }, 60000);
+});
+
+it('wait protocol rejects a v1 writer before task registration', async () => {
+  await withTaskService('old-writer', async ({ connect }) => {
+    await assert.rejects(connect('cli', { protocolVersion: 1 }), { code: 'SERVICE_VERSION_INCOMPATIBLE' });
+  });
+});
+
+it('a concurrent offline registration cannot replace a different origin or downgrade it to legacy', async () => {
+  await withRoot('inbox-conflict', async ({ root }) => {
+    const profilePath = await writeWorkspace(root, { profile: { clients: ['codex', 'zcode'] } });
+    const config = await loadWorkspaceConfig(profilePath);
+    const options = { stateDir: join(root, 'service') };
+    const input = { profilePath, workspaceId: config.workspaceId, bindingName: config.bindingName,
+      sessionId: 'same', intent: 'same', jobId: 'same-job' };
+    const z = createTaskObservationRegistration({ ...input, origin: await taskOriginFor(config, 'zcode') });
+    const c = createTaskObservationRegistration({ ...input, origin: await taskOriginFor(config, 'codex', root) });
+    for (const origin of [undefined, {}, { ...c.origin, extra: 'field' }, { ...c.origin, environmentId: '' }]) {
+      assert.equal(parseTaskObservationRegistration({ ...c, origin }), undefined);
+    }
+    const attempts = await Promise.allSettled([z, c].map(r => writeTaskObservationRegistration(r, options)));
+    assert.equal(attempts.filter(r => r.status === 'fulfilled').length, 1);
+    const winner = attempts.find(r => r.status === 'fulfilled').value.registration;
+    await assert.rejects(writeTaskObservationRegistration(createTaskObservationRegistration(input), options));
+    assert.deepEqual((await readTaskObservations(options)).registrations, [winner]);
+  });
+});
+
+it('a replacement process keeps the v1 in-flight input and v2 ownership without re-executing', async () => {
+  await withTaskService('mixed-restart', async ({ profilePath, root, service, connect, remote, stateDir }) => {
+    const cli = await connect();
+    const extension = await connect('extension');
+    const old = await cli.startTask(startParams(profilePath));
+    remote.complete(old.jobId);
+    await waitUntil(async () => (await extension.listDeliverableEvents()).events.length === 1);
+    const [first] = (await extension.listDeliverableEvents()).events;
+    const watch = { sessionId: old.sessionId, requestId: 'legacy', commandId: 'op-legacy' };
+    await extension.beginDelivery({ sessionId: old.sessionId, requestId: watch.requestId, eventIds: [first.eventId] });
+    await extension.reportDelivery({ ...watch, outcome: 'accepted', delivery: 'queued' });
+    const profile = JSON.parse(await readFile(profilePath, 'utf8'));
+    await writeFile(profilePath, JSON.stringify({ ...profile, clients: ['zcode', 'codex'] }));
+    const config = await loadWorkspaceConfig(profilePath);
+    const z = await taskOriginFor(config, 'zcode');
+    const c = await taskOriginFor(config, 'codex', root);
+    const second = await cli.startTask(startParams(profilePath, { origin: z }));
+    const third = await cli.startTask(startParams(profilePath, { origin: c }));
+    remote.complete(second.jobId);
+    remote.complete(third.jobId);
+    await waitUntil(async () => (await cli.list()).events.length === 3);
+    await service.stop({ force: true });
+    const replacement = await ensureWaitService({ stateDir });
+    try {
+      assert.notEqual(replacement.service.pid, process.pid);
+      const resumed = await connect('extension');
+      assert.deepEqual(await resumed.listDeliverableEvents(), { watches: [watch], events: [] });
+      const rows = await listWaitService({ stateDir, clientType: 'mcp',
+        scope: { workspaceId: config.workspaceId, binding: config.bindingName, sessionId: old.sessionId, origin: c } });
+      assert.deepEqual(rows.events.map(e => e.jobId), [third.jobId]);
+      await resumed.wakeProgress({ ...watch, status: 'completed' });
+      assert.deepEqual((await resumed.listDeliverableEvents()).events.map(e => e.jobId), [second.jobId]);
+      assert.equal((await getCompletionEvent(first.eventId, { stateDir })).delivery.commandId, watch.commandId);
+      assert.equal(remote.actions().filter(a => a === 'task_start').length, 3);
+    } finally {
+      await stopWaitService({ stateDir, force: true });
+    }
+  });
+});
+
+it('same session string cannot read, cancel or acknowledge another host or Codex environment', async () => {
+  await withTaskService('origin', async ({ root, profilePath, remote, connect, stateDir, service }) => {
+    const profile = JSON.parse(await readFile(profilePath, 'utf8'));
+    await writeFile(profilePath, JSON.stringify({ ...profile, clients: ['zcode', 'codex'] }));
+    const config = await loadWorkspaceConfig(profilePath);
+    const cli = await connect();
+    const mcp = await connect('mcp');
+    const extension = await connect('extension');
+    const hook = await connect('hook');
+    const tasks = new TaskService(remote, config.localStateDir, config.identity);
+    const base = { sessionId: 'sess-1', workspaceId: profile.workspaceId, binding: profile.bindingName };
+    const homes = [join(root, 'home-a'), join(root, 'home-b')];
+    for (const home of homes) await mkdir(home);
+    const origins = [await taskOriginFor(config, 'zcode'),
+      ...await Promise.all(homes.map(home => taskOriginFor(config, 'codex', home)))];
+    assert.notDeepEqual(origins[1], origins[2]);
+    const refs = [];
+    for (const origin of origins) {
+      const { jobId } = await cli.startTask(startParams(profilePath, { origin }));
+      refs.push({ profilePath, jobId, sessionId: base.sessionId, origin });
+      const record = await tasks.record(jobId);
+      assert.equal(record.schemaVersion, 2);
+      assert.deepEqual(record.origin, origin);
+      assert.equal(remote.calls.find(c => c.action === 'task_register').request.origin, undefined);
+    }
+    const prompt = await runUserPromptSubmitInput({ hook_event_name: 'UserPromptSubmit', session_id: base.sessionId, cwd: root },
+      { env: { HOME: root, USERPROFILE: root, SSH_MCP_SERVICE_STATE_DIR: stateDir }, ensureService: async () => ({ running: false }),
+        getServiceStatus: async () => ({ running: false }) });
+    const context = prompt.hookSpecificOutput.additionalContext;
+    assert.ok(context.includes(refs[0].jobId));
+    assert.ok(!context.includes(refs[1].jobId) && !context.includes(refs[2].jobId));
+    for (const ref of refs) {
+      const scope = { ...base, origin: ref.origin };
+      assert.deepEqual((await mcp.list(scope)).tasks.map(t => t.jobId), [ref.jobId]);
+      assert.deepEqual((await tasks.pending(ref.sessionId, ref.origin)).map(t => t.jobId), [ref.jobId]);
+      for (const other of [...origins, undefined]) {
+        if (other === ref.origin) continue;
+        const wrong = { ...ref, origin: other };
+        for (const op of ['taskStatus', 'taskCancel', 'taskAck', 'waitTask']) {
+          await assert.rejects(cli[op](wrong), { code: 'TASK_SCOPE_MISMATCH' });
+        }
+      }
+      remote.complete(ref.jobId);
+    }
+    await waitUntil(async () => (await cli.list()).events.length === refs.length);
+    assert.deepEqual((await mcp.list(base)).events, []);
+    const events = [];
+    for (const ref of refs) {
+      const { events: rows } = await mcp.list({ ...base, origin: ref.origin });
+      assert.deepEqual(rows.map(row => row.jobId), [ref.jobId]);
+      events.push(rows[0]);
+      const record = await tasks.record(ref.jobId);
+      const registration = createTaskObservationRegistration({ ...ref, workspaceId: profile.workspaceId,
+        bindingName: profile.bindingName, createdAt: record.createdAt, intent: 'repeat' });
+      await assert.rejects(mcp.registerTask({ ...registration, origin: origins[(refs.indexOf(ref) + 1) % 3] }),
+        { code: 'TASK_SCOPE_MISMATCH' });
+      assert.equal((await mcp.registerTask(registration)).status, 'existing-event');
+    }
+    assert.equal((await cli.list()).events.length, 3);
+    assert.deepEqual((await extension.listDeliverableEvents()).events.map(e => e.jobId), [refs[0].jobId]);
+    await assert.rejects(extension.beginDelivery({ sessionId: base.sessionId,
+      eventIds: [events[1].eventId], requestId: 'wrong-host' }), { code: 'EVENT_NOT_DELIVERABLE' });
+    await assert.rejects(hook.promptCovered(base.sessionId, [events[2].eventId]));
+    assert.equal((await getCompletionEvent(events[2].eventId, { stateDir })).delivery.coveredAt, undefined);
+    await assert.rejects(tasks.acknowledge(refs[1].jobId, base.sessionId), { code: 'TASK_SCOPE_MISMATCH' });
+    await cli.taskAck(refs[1]);
+    assert.equal((await getCompletionEvent(events[1].eventId, { stateDir })).delivery.status, 'confirmed');
+    assert.equal(remote.actions().filter(a => a === 'ack').length, 1);
+    await service.stop({ force: true });
+    const origin = await taskOriginFor(await loadWorkspaceConfig(profilePath), 'codex', homes[1]);
+    await assert.rejects(listWaitService({ stateDir, clientType: 'mcp', scope: { sessionId: base.sessionId } }),
+      { code: 'SERVICE_FORBIDDEN' });
+    const offline = await listWaitService({ stateDir, clientType: 'mcp', scope: { ...base, origin } });
+    assert.equal(offline.running, false);
+    assert.deepEqual(offline.events[0].origin, origin);
+    assert.deepEqual(offline.events.map(e => e.jobId), [refs[2].jobId]);
+    assert.equal(remote.actions().filter(a => a === 'task_start').length, 3);
+  });
+});
+
+it('a changed binding suspends origin-bound wake and cannot consume the old task', async () => {
+  await withTaskService('origin-rebind', async ({ profilePath, remote, connect, stateDir }) => {
+    const profile = JSON.parse(await readFile(profilePath, 'utf8'));
+    const config = await loadWorkspaceConfig(profilePath);
+    const origin = await taskOriginFor(config, 'zcode');
+    const cli = await connect();
+    const extension = await connect('extension');
+    const { jobId } = await cli.startTask(startParams(profilePath, { origin }));
+    remote.complete(jobId);
+    await waitUntil(async () => (await extension.listDeliverableEvents()).events.length === 1);
+    const [event] = (await readCompletionEvents({ stateDir })).events;
+    const claim = { sessionId: event.sessionId, requestId: 'original', eventIds: [event.eventId] };
+    await writeFile(profilePath, JSON.stringify({ ...profile, remoteRoot: '/other' }));
+    const other = await taskOriginFor(await loadWorkspaceConfig(profilePath), 'zcode');
+    const scope = { workspaceId: profile.workspaceId, binding: profile.bindingName, sessionId: event.sessionId };
+    assert.deepEqual((await cli.list({ ...scope, origin: other })).events, []);
+    await assert.rejects(cli.startTask(startParams(profilePath, { origin })), { code: 'TASK_SCOPE_MISMATCH' });
+    await assert.rejects(extension.beginDelivery(claim), { code: 'EVENT_SCOPE_MISMATCH' });
+    assert.equal((await getCompletionEvent(event.eventId, { stateDir })).delivery.attempts, 0);
+    await writeFile(profilePath, JSON.stringify(profile));
+    assert.deepEqual((await extension.beginDelivery(claim)).eventIds, claim.eventIds);
+  });
 });
 
 async function exists(path) {

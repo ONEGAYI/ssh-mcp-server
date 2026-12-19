@@ -5,7 +5,7 @@
 ## 工具没出现
 
 1. 插件根是本技能目录向上两级。预构建版的 `release.json` 中 `pluginVersion` 应匹配 `.zcode-plugin/plugin.json`。检查 `.mcp.json`、`hooks/hooks.json`、`extension/index.js`，以及 `build/` 内的 `index.js`、`core/plugin-workspace-server.js`、`cli/plugin-hook.js`、`cli/service-host.js`、`extension/main.js`、`remote/agent.py`。缺文件从原市场重装，不在缓存编译。仅当确属源码树（无 release.json 且含 src/ 和 scripts/build.js）才读技能目录下的 `development.md`。
-2. 确认 ZCode 已启用插件，注册 `ssh-mcp-setup` 和 `ssh-mcp-workspace`、一个 setup 技能与三个可运行钩子。仅有 `remote_setup` 可能是旧手工 MCP。不要再向项目写入重复服务或钩子。
+2. 确认 ZCode 已启用插件、一个 setup 技能和三个可运行钩子。合并版的 `ssh-mcp-workspace` 同时提供 `remote_setup` 和 `remote_bindings`；旧版另有 `ssh-mcp-setup`。仅有 `remote_setup` 可能是旧手工 MCP。不要再向项目写入重复服务或钩子。
 3. 若进程找不到 `node`，完全退出含托盘的 ZCode，用外层离线包的 `ZCode-Offline.cmd` 打开，让新进程继承便携 Node。不要修改系统 PATH。离线包根运行 `.\runtime\node.exe .\scripts\zcode-offline.mjs` 可检查安装，默认不执行安装。
 4. 新会话用 `remote_bindings` 做本地核对。需要授权时由用户决定；`sessions.write` 用于唤醒，不是创建绑定的前提。
 

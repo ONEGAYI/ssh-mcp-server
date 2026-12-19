@@ -3,18 +3,24 @@
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { loadWorkspaceConfig } from '../build/config/workspace.js';
+import { migrateCodexProject } from '../build/services/codex-migration.js';
 import { migrateZcodeProject, removeWorkspaceBinding, setupWorkspaceIntegration } from '../build/services/workspace-setup.js';
 
 const { values } = parseArgs({ options: {
   workspace: { type: 'string' },
   apply: { type: 'boolean' },
+  rollback: { type: 'boolean' },
   remove: { type: 'boolean' },
   'zcode-migration': { type: 'boolean' },
+  'codex-migration': { type: 'boolean' },
+  'binding-name': { type: 'string' },
   'local-root': { type: 'string' },
   revision: { type: 'string' },
   help: { type: 'boolean' },
 } });
 
+if (values.rollback && !values['codex-migration']) throw new Error('--rollback requires --codex-migration');
+if (values['binding-name'] !== undefined && !values['codex-migration']) throw new Error('--binding-name requires --codex-migration');
 if (values.help) {
   console.log('node scripts/setup-workspace.mjs --workspace <profile.json> [--apply]\n' +
     'Without --apply prints the proposed project integration; with --apply writes it atomically.\n' +
@@ -24,11 +30,30 @@ if (values.help) {
     'Without --revision prints a removal preview including the current revision and pending work;\n' +
     'with --revision removes the binding locally (profile, generated connection file, old ZCode\n' +
     'MCP/hook entries, local state; never any SSH connection).\n\n' +
+    'node scripts/setup-workspace.mjs --codex-migration --local-root <dir> [--binding-name <name>]\n' +
+    'Default: read-only preview. Omit --binding-name for the unnamed binding.\n' +
+    'After approval: --apply --revision <token> (run Codex plugin remote_bindings first).\n' +
+    'Undo or recover: --rollback --revision <current preview token>.\n\n' +
     'node scripts/setup-workspace.mjs --zcode-migration --local-root <dir> [--apply --revision <token>]\n' +
     'Without --revision prints a migration preview for old project .zcode/config.json hook/MCP\n' +
     'entries (current revision, wouldRemove, conflicts/kept). With --revision (optionally with\n' +
     '--apply) removes only owned entries in one atomic write; empty containers, foreign entries,\n' +
     'profiles, task/state files, SSH config and Codex/AGY files stay untouched. Never uses SSH.');
+} else if (values['codex-migration']) {
+  if (!values['local-root'] || values['zcode-migration'] || values.remove || values.workspace !== undefined ||
+      (values.apply && values.rollback)) {
+    throw new Error('Use --codex-migration --local-root <dir> [--binding-name <name>] [--apply|--rollback --revision <token>]');
+  }
+  try {
+    const migration = values.apply ? 'apply' : values.rollback ? 'rollback' : undefined;
+    const outcome = await migrateCodexProject(values['local-root'], values['binding-name'], migration, values.revision);
+    console.log(JSON.stringify(outcome, null, 2));
+  } catch (error) {
+    console.error(JSON.stringify({ code: error?.code ?? 'SETUP_FAILED', message:
+      ['CODEX_PLUGIN_REQUIRED', 'SETUP_CONFLICT', 'SETUP_REVISION_REQUIRED', 'SETUP_PENDING_OPERATIONS',
+        'SETUP_ROLLBACK_INCOMPLETE'].includes(error?.code) ? error.message : 'Check the project path and Codex binding files.' }));
+    process.exitCode = 1;
+  }
 } else if (values['zcode-migration']) {
   if (values.remove) throw new Error('--zcode-migration cannot be combined with --remove');
   if (values.workspace !== undefined) throw new Error('--zcode-migration uses --local-root, not --workspace');

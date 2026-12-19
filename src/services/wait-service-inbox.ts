@@ -1,5 +1,6 @@
+import { isTaskOrigin, type TaskOrigin } from "./task-origin.js";
 import { createHash, randomUUID } from "node:crypto";
-import { open, readFile, readdir, rename, unlink } from "node:fs/promises";
+import { link, open, readFile, readdir, unlink } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   chmodPrivateFile,
@@ -7,6 +8,7 @@ import {
   isMissingError,
   resolveWaitServiceStateDir,
   unlinkIfExists,
+  WaitServiceError,
   waitServicePaths,
   type WaitServicePaths,
   type WaitServiceStateDirOptions,
@@ -21,18 +23,22 @@ export async function observeUnconfirmedStart(
   sessionId: string,
   intent: string,
   options: WaitServiceStateDirOptions = {},
+  origin?: TaskOrigin,
 ): Promise<never> {
   const fault = error as { code?: string; jobId?: string };
   if (fault?.code !== "START_UNCONFIRMED" || !fault.jobId) throw error;
   try {
     const { workspaceId, bindingName, profilePath } = config;
     const registration = createTaskObservationRegistration({
-      profilePath, workspaceId, bindingName, sessionId, jobId: fault.jobId, intent,
+      profilePath, workspaceId, bindingName, sessionId, origin, jobId: fault.jobId, intent,
     });
     await writeTaskObservationRegistration(registration, options);
   } catch {
     // Preserve the original error code and jobId even if the inbox is unavailable.
     if (error instanceof Error) error.message += "; observation registration failed, use wait with the original jobId";
+  }
+  if (origin && error instanceof Error) {
+    error.message += ". Use remote_wait with the original jobId to reconcile, not another remote_bash.";
   }
   throw error;
 }
@@ -68,7 +74,7 @@ export type TaskObservationCompletionEventRule = typeof TASK_OBSERVATION_COMPLET
  * service; #64 consumes these files to attach remote task observation.
  */
 export interface TaskObservationRegistration {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   kind: "task";
   /** Stable sha256(JSON.stringify([workspaceId, jobId])) identifier and filename stem. */
   registrationId: string;
@@ -76,6 +82,7 @@ export interface TaskObservationRegistration {
   profilePath: string;
   workspaceId: string;
   bindingName?: string;
+  origin?: TaskOrigin;
   sessionId: string;
   jobId: string;
   intent: string;
@@ -98,7 +105,7 @@ const REGISTRATION_ID_PATTERN = /^[0-9a-f]{64}$/;
 const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 const REGISTRATION_KEYS = new Set([
   "schemaVersion", "kind", "registrationId", "profilePath", "workspaceId",
-  "bindingName", "sessionId", "jobId", "intent", "createdAt", "completionEventRule",
+  "bindingName", "origin", "sessionId", "jobId", "intent", "createdAt", "completionEventRule",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -119,6 +126,7 @@ export interface CreateTaskObservationRegistrationInput {
   profilePath: string;
   workspaceId: string;
   bindingName?: string;
+  origin?: TaskOrigin;
   sessionId: string;
   jobId: string;
   intent: string;
@@ -129,7 +137,8 @@ export function createTaskObservationRegistration(input: CreateTaskObservationRe
   const createdAt = input.createdAt ?? new Date().toISOString();
   const registrationId = taskObservationRegistrationId(input.workspaceId, input.jobId);
   const registration: TaskObservationRegistration = {
-    schemaVersion: TASK_OBSERVATION_SCHEMA_VERSION,
+    schemaVersion: input.origin ? 2 : TASK_OBSERVATION_SCHEMA_VERSION,
+    ...(input.origin !== undefined ? { origin: input.origin } : {}),
     kind: TASK_OBSERVATION_KIND,
     registrationId,
     profilePath: resolve(input.profilePath),
@@ -152,7 +161,9 @@ export function parseTaskObservationRegistration(value: unknown): TaskObservatio
   for (const key of Object.keys(value)) {
     if (!REGISTRATION_KEYS.has(key)) return undefined;
   }
-  if (value.schemaVersion !== TASK_OBSERVATION_SCHEMA_VERSION || value.kind !== TASK_OBSERVATION_KIND) return undefined;
+  if (value.kind !== TASK_OBSERVATION_KIND) return undefined;
+  if (value.origin !== undefined && !isTaskOrigin(value.origin)) return undefined;
+  if (value.schemaVersion !== (value.origin ? 2 : TASK_OBSERVATION_SCHEMA_VERSION)) return undefined;
   if (!nonEmptyString(value.profilePath) || !isAbsolute(value.profilePath)) return undefined;
   if (!nonEmptyString(value.workspaceId, 128)) return undefined;
   if (value.bindingName !== undefined && !nonEmptyString(value.bindingName, 64)) return undefined;
@@ -167,7 +178,8 @@ export function parseTaskObservationRegistration(value: unknown): TaskObservatio
     || rule.eventIdSource !== TASK_OBSERVATION_COMPLETION_EVENT_RULE.eventIdSource
     || rule.eventIdDerivation !== TASK_OBSERVATION_COMPLETION_EVENT_RULE.eventIdDerivation) return undefined;
   return {
-    schemaVersion: 1,
+    schemaVersion: value.origin ? 2 : 1,
+    ...(value.origin ? { origin: value.origin } : {}),
     kind: "task",
     registrationId: value.registrationId,
     profilePath: value.profilePath,
@@ -198,9 +210,8 @@ export interface WrittenTaskObservation {
 }
 
 /**
- * Atomically publish one task observation registration (0600 file, temp file +
- * rename). Re-writing an identical registration is a no-op; a different record
- * for the same stable id replaces it atomically. Safe before the service runs.
+ * Publish the fully written inode without replacing a concurrent producer's
+ * registration. A stable registration ID cannot change owner on replay.
  */
 export async function writeTaskObservationRegistration(
   registration: TaskObservationRegistration,
@@ -212,14 +223,6 @@ export async function writeTaskObservationRegistration(
   await ensureWaitServiceDirectories(paths);
   const target = taskObservationPath(paths, validated.registrationId);
   const serialized = JSON.stringify(validated);
-  try {
-    if (await readFile(target, "utf8") === serialized) {
-      await chmodPrivateFile(target);
-      return { registration: validated, path: target };
-    }
-  } catch (error) {
-    if (!isMissingError(error)) throw error;
-  }
   const temporary = `${target}.${randomUUID()}.tmp`;
   try {
     const handle = await open(temporary, "wx", 0o600);
@@ -232,16 +235,25 @@ export async function writeTaskObservationRegistration(
     await chmodPrivateFile(temporary);
     for (let attempt = 0; ; attempt++) {
       try {
-        await rename(temporary, target);
+        await link(temporary, target);
         break;
       } catch (error) {
         const fault = error as NodeJS.ErrnoException;
+        if (fault.code === "EEXIST") {
+          try {
+            const existing = parseTaskObservationRegistration(JSON.parse(await readFile(target, "utf8")));
+            if (JSON.stringify(existing) === serialized) break;
+            throw new WaitServiceError("SERVICE_REGISTRATION_CONFLICT", "Registration already exists for this task");
+          } catch (readError) {
+            if (isMissingError(readError) && attempt < 4) continue;
+            throw readError;
+          }
+        }
         if (process.platform !== "win32" || (fault.code !== "EPERM" && fault.code !== "EBUSY")) throw error;
         if (attempt === 4) throw error;
         await new Promise(resolveDelay => setTimeout(resolveDelay, 25 * 2 ** attempt));
       }
     }
-    await chmodPrivateFile(target);
   } finally {
     await unlink(temporary).catch(() => undefined);
   }

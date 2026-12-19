@@ -1,8 +1,8 @@
 import type { Dirent } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { ZodError } from "zod";
-import { bindingNamePattern, loadWorkspaceConfig } from "../config/workspace.js";
+import { bindingNamePattern, loadWorkspaceConfig, type WorkspaceConfig } from "../config/workspace.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 
 const UNNAMED_PROFILE_FILE = ".ssh-mcp-workspace.json";
@@ -173,13 +173,19 @@ async function inspectProfileFile(
   workspaceRoot: string,
   fileName: string,
   suffix: string | undefined,
+  host: "zcode" | "codex",
+  hookConfigs?: Map<string, WorkspaceConfig>,
 ): Promise<{ kind: "valid"; base: ValidBase } | { kind: "invalid"; base: InvalidBase } | undefined> {
   const profilePath = join(workspaceRoot, fileName);
   let config;
   try {
-    config = await loadWorkspaceConfig(profilePath, "zcode");
+    config = await loadWorkspaceConfig(profilePath, host, "plugin");
     if (!config) return undefined;
+    hookConfigs?.set(profilePath, config);
   } catch (error) {
+    // Foreign targets are outside this host's inventory, not broken local
+    // bindings. Do not advertise even their selectors.
+    if (error instanceof RemoteAgentError && ["WORKSPACE_MISMATCH", "SETUP_INVALID_PATH"].includes(error.code)) return;
     return {
       kind: "invalid",
       base: {
@@ -238,10 +244,25 @@ async function inspectProfileFile(
 }
 
 /** Discover `.ssh-mcp-workspace.json` and `.ssh-mcp-workspace.<name>.json` profiles locally. */
-export async function discoverWorkspaceBindings(workspaceRoot: string): Promise<WorkspaceBindingDiscovery> {
-  const root = resolve(workspaceRoot);
+export function discoverWorkspaceBindings(workspaceRoot: string, host: "zcode" | "codex" = "zcode") {
+  return discover(workspaceRoot, host);
+}
+
+/** Keep a single per-invocation snapshot, never expose connection settings in
+ * the serializable MCP discovery result. */
+export async function discoverHookBindings(workspaceRoot: string, host: "zcode" | "codex") {
+  const configs = new Map<string, WorkspaceConfig>();
+  const discovery = await discover(workspaceRoot, host, configs);
+  const bindings = discovery.bindings.map(binding => ({ binding, config: configs.get(binding.profilePath)! }));
+  return { discovery, bindings };
+}
+
+async function discover(workspaceRoot: string, host: "zcode" | "codex",
+  hookConfigs?: Map<string, WorkspaceConfig>): Promise<WorkspaceBindingDiscovery> {
+  let root = resolve(workspaceRoot);
   let entries: Dirent[];
   try {
+    root = await realpath(root);
     entries = await readdir(root, { withFileTypes: true });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -249,14 +270,14 @@ export async function discoverWorkspaceBindings(workspaceRoot: string): Promise<
     else throw new RemoteAgentError("WORKSPACE_UNREADABLE", "Could not read the workspace directory");
   }
   const profileFiles = entries
-    .filter(entry => entry.isFile() || entry.isSymbolicLink())
+    .filter(entry => entry.isFile())
     .map(entry => ({ name: entry.name, match: matchProfileFile(entry.name) }))
     .filter((entry): entry is { name: string; match: { named: boolean; suffix?: string } } => entry.match !== undefined)
     .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
 
   const items: Array<{ kind: "valid"; base: ValidBase } | { kind: "invalid"; base: InvalidBase }> = [];
   for (const entry of profileFiles) {
-    const item = await inspectProfileFile(root, entry.name, entry.match.named ? entry.match.suffix : undefined);
+    const item = await inspectProfileFile(root, entry.name, entry.match.named ? entry.match.suffix : undefined, host, hookConfigs);
     if (item) items.push(item);
   }
 

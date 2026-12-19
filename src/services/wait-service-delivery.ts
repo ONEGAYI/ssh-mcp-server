@@ -8,6 +8,7 @@ import {
   COMPLETION_EVENT_REQUEST_ID_PATTERN,
   DEFAULT_COMPLETION_EVENT_DELIVERY_WINDOW_MS,
   CompletionEventStoreError,
+  assertCompletionOwner,
   completionEventPath,
   parseCompletionEvent,
   deliveryWindowStart,
@@ -263,6 +264,7 @@ export async function claimCompletionEventDeliveries(
       if (held || !isCompletionEventDeliverable(event, policy)) {
         throw deliveryError("EVENT_NOT_DELIVERABLE", `Completion event ${eventId} is not deliverable`);
       }
+      await assertCompletionOwner(event);
       selected.push(event);
     }
     // Persist overflow once, in the same write as the first claim. A receipt

@@ -71,6 +71,22 @@ it('can stop a delayed batch immediately before SSH stdin is sent, without block
   assert.equal(inputs.length, 1, 'only the helper installation may write');
 });
 
+it('checks file cancellation again when the shared SSH channel becomes writable', async () => {
+  const abort = new AbortController();
+  let writes = 0;
+  const client = new RemoteAgentClient({
+    async executeInputCommand(command, _input, _connection, options) {
+      if (command.includes(' -c ')) return { exitCode: 0, stdout: 'installed' };
+      abort.abort(new Error('cancelled while opening channel'));
+      options.beforeSend?.();
+      writes++;
+      return { exitCode: 0, stdout: 'SSH_MCP_V1 eyJvayI6dHJ1ZX0=' };
+    },
+  }, { remoteStateDir: '/state' });
+  await assert.rejects(client.call('file_write', {}, { signal: abort.signal }), /cancelled while opening channel/);
+  assert.equal(writes, 0);
+});
+
 it('classifies ordinary channel errors as retriable transport failures', async () => {
   const manager = SSHConnectionManager.getInstance();
   const original = manager.ensureConnected;

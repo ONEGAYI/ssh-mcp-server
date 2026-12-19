@@ -39,6 +39,7 @@ import {
   type WaitServiceWaitTaskResult,
 } from "./wait-service-protocol.js";
 import type { WakeProgress } from "./wait-service-events.js";
+import type { TaskOrigin } from "./task-origin.js";
 import type { TransferOutcome } from "./transfer-service.js";
 import type { TaskObservationRegistration } from "./wait-service-inbox.js";
 
@@ -66,6 +67,7 @@ function taskRefParams(input: WaitServiceTaskRefParams): Record<string, unknown>
   return {
     profilePath: input.profilePath,
     sessionId: input.sessionId,
+    origin: input.origin,
     jobId: input.jobId,
   };
 }
@@ -364,8 +366,8 @@ export class WaitServiceClient {
     });
   }
 
-  status(): Promise<WaitServiceStatus> {
-    return this.request<WaitServiceStatus>("status", {});
+  status(codexEnvironmentId?: string): Promise<WaitServiceStatus> {
+    return this.request<WaitServiceStatus>("status", codexEnvironmentId ? { codexEnvironmentId } : {});
   }
 
   list(scope: WaitServiceScope = {}): Promise<WaitServiceListResult> {
@@ -393,6 +395,7 @@ export class WaitServiceClient {
     const params: Record<string, unknown> = {
       profilePath: input.profilePath,
       sessionId: input.sessionId,
+      origin: input.origin,
       command: input.command,
     };
     if (input.cwd !== undefined) params.cwd = input.cwd;
@@ -408,6 +411,7 @@ export class WaitServiceClient {
     const params: Record<string, unknown> = {
       profilePath: input.profilePath,
       sessionId: input.sessionId,
+      origin: input.origin,
       jobId: input.jobId,
     };
     if (input.waitTimeoutMs !== undefined) params.waitTimeoutMs = input.waitTimeoutMs;
@@ -453,8 +457,8 @@ export class WaitServiceClient {
     );
   }
 
-  promptCovered(sessionId: string, eventIds: string[]): Promise<{ ok: true }> {
-    return this.request("promptCovered", { sessionId, eventIds });
+  promptCovered(sessionId: string, eventIds: string[], origin?: TaskOrigin): Promise<{ ok: true }> {
+    return this.request("promptCovered", { sessionId, eventIds, origin });
   }
 
   wakeProgress(input: WakeProgress): Promise<{ ok: true }> {
@@ -479,6 +483,7 @@ export class WaitServiceClient {
     return {
       profilePath: input.profilePath,
       sessionId: input.sessionId,
+      ...(input.origin && { origin: input.origin }),
       transferId: input.transferId,
     };
   }
@@ -488,6 +493,7 @@ export class WaitServiceClient {
     const params: Record<string, unknown> = {
       profilePath: input.profilePath,
       sessionId: input.sessionId,
+      origin: input.origin,
       direction: input.direction,
       localPath: input.localPath,
       path: input.path,

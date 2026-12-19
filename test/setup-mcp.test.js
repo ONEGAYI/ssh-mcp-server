@@ -10,8 +10,9 @@ import { spawnSync } from 'node:child_process';
 import { legacyV1, legacyV2, legacyV3 } from './legacy-doc-generations.mjs';
 import { loadWorkspaceConfig } from '../build/config/workspace.js';
 import { TaskService } from '../build/services/task-service.js';
+import { taskOriginFor } from '../build/services/task-origin.js';
 import { discoverWorkspaceBindings } from '../build/services/plugin-bindings.js';
-import { homeEnv, stopService } from './fixtures/plugin-hooks.mjs';
+import { homeEnv, removeRoot, stopService } from './fixtures/plugin-hooks.mjs';
 // Namespace import keeps the whole suite runnable while inspect/update land (ticket #18).
 import * as setupServer from '../build/core/setup-server.js';
 const { configureFromTool, setupFromTool } = setupServer;
@@ -112,8 +113,8 @@ it('named bindings coexist as discoverable profiles and plugin recovery sees onl
   const { env, stateDir } = homeEnv(root);
   try {
     const auth = join(root, 'ssh.json');
-    await writeFile(auth, JSON.stringify({ eda: { host: '127.0.0.1', port: 22, username: 'test', password: 'test' },
-      other: { host: '127.0.0.2', port: 22, username: 'test', password: 'test' } }));
+    await writeFile(auth, JSON.stringify({ eda: { host: '127.0.0.1', port: 1, username: 'test', password: 'test' },
+      other: { host: '127.0.0.2', port: 1, username: 'test', password: 'test' } }));
     const common = { localRoot: root, sshConfigFile: auth, remoteStateDir: '/state', localStateDir: join(root, 'state') };
     const inputs = [
       { ...common, connectionName: 'eda', remoteRoot: '/legacy' },
@@ -135,6 +136,7 @@ it('named bindings coexist as discoverable profiles and plugin recovery sees onl
     await assert.rejects(access(join(root, '.zcode')), { code: 'ENOENT' });
     await assert.rejects(configureFromTool({ ...inputs[1], remoteRoot: '/changed' }), { code: 'SETUP_CONFLICT' });
     const jobs = [];
+    const unprovenJobs = [];
     const workspaceIds = [];
     for (const result of results) {
       const config = await loadWorkspaceConfig(result.profilePath);
@@ -144,8 +146,11 @@ it('named bindings coexist as discoverable profiles and plugin recovery sees onl
         if (action === 'task_register') return { jobId: config.workspaceId + '-job-' + (++assigned), state: 'prepared' };
         return { jobId: r.jobId, state: 'running' };
       } }, config.localStateDir, config.identity);
-      jobs.push((await tasks.start({ sessionId: 'owner', cwd: config.remoteRoot, command: 'build-' + jobs.length })).jobId);
-      await tasks.start({ sessionId: 'someone-else', cwd: config.remoteRoot, command: 'private-other-session' });
+      const origin = await taskOriginFor(config, 'zcode');
+      jobs.push((await tasks.start({ origin, sessionId: 'owner', cwd: config.remoteRoot, command: 'build-' + jobs.length })).jobId);
+      await tasks.start({ origin, sessionId: 'someone-else', cwd: config.remoteRoot, command: 'private-other-session' });
+      // An unregistered v1 record shares the session and SSH target, but has no proof of the owning project.
+      unprovenJobs.push((await tasks.start({ sessionId: 'owner', cwd: config.remoteRoot, command: 'unproven-legacy' })).jobId);
     }
     const hookRun = spawnSync(process.execPath, [fileURLToPath(new URL('../hooks/entry.mjs', import.meta.url)), 'user-prompt-submit'], {
       cwd: root, encoding: 'utf8', timeout: 15000,
@@ -155,6 +160,8 @@ it('named bindings coexist as discoverable profiles and plugin recovery sees onl
     const hookOutput = JSON.parse(hookRun.stdout.trim().split('\n').at(-1));
     const context = hookOutput.hookSpecificOutput.additionalContext;
     for (const job of jobs) assert.ok(context.includes(job), 'plugin recovery lists every binding task for this session');
+    for (const job of unprovenJobs) assert.ok(!context.includes(job), 'legacy recovery needs proof of the same profile path');
+    assert.doesNotMatch(context, /unproven-legacy/);
     for (const result of results) {
       assert.ok(context.includes(JSON.stringify(result.profilePath).slice(1, -1)), 'plugin recovery lists each discovered binding profile');
     }
@@ -167,7 +174,7 @@ it('named bindings coexist as discoverable profiles and plugin recovery sees onl
     }
   } finally {
     await stopService(stateDir);
-    await rm(root, { recursive: true, force: true });
+    await removeRoot(root);
   }
 });
 

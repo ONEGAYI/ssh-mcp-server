@@ -8,9 +8,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { WaitService } from '../build/services/wait-service-server.js';
+import { connectWaitService } from '../build/services/wait-service-client.js';
 import { loadWorkspaceConfig, identityStateDirectory } from '../build/config/workspace.js';
 import { FileService } from '../build/services/file-service.js';
 import { TransferService } from '../build/services/transfer-service.js';
+import { taskOriginFor } from '../build/services/task-origin.js';
+import { TaskService } from '../build/services/task-service.js';
 import { createTransferServiceRegistration, writeTransferServiceRegistration, readTransferServiceRegistrations } from '../build/services/wait-service-transfer-registry.js';
 import { createFakeTransferRemote, readRemoteAudit } from './fixtures/fake-transfer-remote.mjs';
 
@@ -363,6 +366,204 @@ it('plugin-global MCP uses the same durable service-hosted transfer path', async
       assert.equal(JSON.parse(ackReply.content[0].text).acknowledged, true);
     } finally { await client.close(); }
   } finally { await h.close(); }
+});
+
+async function dualHarness(t, options) {
+  const h = await createHarness('dual', options);
+  t.after(() => h.close());
+  await writeFile(h.profilePath, JSON.stringify({
+    ...JSON.parse(await readFile(h.profilePath, 'utf8')), clients: ['zcode', 'codex'], codexIntegration: 'plugin',
+  }));
+  const config = await loadWorkspaceConfig(h.profilePath);
+  const connect = async (host, home = h.root, session = 'shared', root = h.root) => {
+    const client = new Client({ name: 'transfer-test', version: '1' });
+    const entry = fileURLToPath(new URL('./fixtures/plugin-transfer.mjs', import.meta.url));
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, stderr: 'pipe', env: h.env,
+      args: ['--import', pathToFileURL(h.preload).href, entry, host, root, home, session],
+    }));
+    t.after(() => client.close());
+    return client;
+  };
+  return { ...h, config, connect };
+}
+
+it('plugin transfers keep paused and cancelling follow-ups in-session; legacy can attach CLI wait', async t => {
+  const h = await dualHarness(t);
+  const remote = createFakeTransferRemote(h.root, {});
+  const legacy = new TransferService(remote, h.config, new FileService(remote, h.config), { driverRequest: async () => true });
+  const plugin = legacy.forOrigin(await taskOriginFor(h.config, 'codex', h.root));
+  for (const service of [legacy, plugin]) {
+    const started = await service.start('shared', 'download', { path: 'source', localPath: 'target' });
+    const { transferId } = started;
+    await writeFile(join(h.transferDir(transferId), 'driver.json'), JSON.stringify({ error: { phase: 'transfer-state' } }));
+    const resumed = await service.resume('shared', transferId);
+    const cancelled = await service.cancel('shared', transferId);
+    assert.equal(resumed.state, 'paused');
+    assert.equal(resumed.resumeAttempted, true);
+    assert.equal(cancelled.state, 'cancelling');
+    for (const { message } of [started, resumed, cancelled]) {
+      if (service === legacy) assert.match(message, /transfer wait/);
+      else {
+        assert.doesNotMatch(message, /transfer wait/);
+        assert.match(message, /remote_download action=status/);
+      }
+    }
+  }
+});
+
+it('dual transfer: identical sessions cannot borrow host, home, project or legacy authority', async t => {
+  const h = await dualHarness(t);
+  const other = join(h.root, 'other');
+  await mkdir(other);
+  await writeFile(join(other, '.ssh-mcp-workspace.json'), JSON.stringify({
+    ...JSON.parse(await readFile(h.profilePath, 'utf8')), localStateDir: '../state', sshConfigFile: '../ssh.json',
+  }));
+  const owner = await h.connect('codex');
+  const { transferId } = await callTool(owner, 'remote_download', { path: 'source', localPath: 'out.bin' });
+  await owner.close();
+  const legacy = await h.connectLegacy();
+  t.after(() => legacy.close());
+  const others = await Promise.all([
+    h.connect('zcode'), h.connect('codex', other), h.connect('codex', h.root, 'different'),
+    h.connect('codex', h.root, 'shared', other), legacy,
+  ]);
+  for (const client of others) {
+    const args = client === legacy ? { sessionId: 'shared' } : {};
+    assert.deepEqual((await callTool(client, 'remote_transfer_pending', args)).transfers, []);
+    for (const action of ['status', 'resume', 'cancel', 'ack']) {
+      const reply = await client.callTool({ name: 'remote_download', arguments: { ...args, action, transferId } });
+      assert.equal(JSON.parse(reply.content[0].text).code, 'TRANSFER_SCOPE_MISMATCH');
+    }
+  }
+  const recovered = await h.connect('codex');
+  assert.equal((await callTool(recovered, 'remote_transfer_pending', {})).transfers[0].transferId, transferId);
+  const record = JSON.parse(await readFile(join(h.transferDir(transferId), 'record.json'), 'utf8'));
+  assert.deepEqual(record.origin, await taskOriginFor(h.config, 'codex', h.root));
+  assert.equal(await h.pathExists(join(h.transferDir(transferId), 'cancel.json')), false);
+});
+
+for (const host of ['codex', 'zcode']) for (const direction of ['upload', 'download']) {
+  it(`dual transfer: ${host} ${direction} survives disconnect and MCP restart without a task notification`, async t => {
+    const h = await dualHarness(t, { remote: { registerDelayMs: 0, blockDelayMs: 0, fetchDelayMs: 0 } });
+    const upload = direction === 'upload';
+    const tool = 'remote_' + direction;
+    const source = join(h.root, upload ? 'upload.bin' : 'remote-source.bin');
+    const target = join(h.root, upload ? 'remote-target.bin' : 'download.bin');
+    const data = Buffer.concat([Buffer.alloc(MiB, 0x77), Buffer.alloc(MiB + 7, 0x55)]);
+    await writeFile(source, data);
+    const origin = await taskOriginFor(h.config, host, h.root);
+    const owner = await h.connect(host);
+    const stale = await owner.callTool({ name: tool, arguments: {
+      path: 'file.bin', localPath: upload ? source : target, overwrite: true,
+    } });
+    assert.equal(JSON.parse(stale.content[0].text).code, 'INVALID_REQUEST');
+    assert.deepEqual((await callTool(owner, 'remote_transfer_pending', {})).transfers, []);
+    const started = await callTool(owner, tool, { path: 'file.bin', localPath: upload ? source : target, create: true });
+    const { transferId } = started;
+    assert.equal(started.state, 'preparing');
+    assert.match(transferId, /^[a-f0-9]{32}$/);
+    await owner.close();
+    const registrations = await readTransferServiceRegistrations({ stateDir: h.stateDir });
+    assert.deepEqual(registrations.registrations[0].origin, origin);
+    const channel = upload ? 'exchange' : 'exchangeBinary';
+    const block = upload ? 'transfer_block' : 'transfer_fetch';
+    const exchange = h.remote[channel];
+    let disconnected = true;
+    h.remote[channel] = async (action, input, ...args) => {
+      if (disconnected && action === block && JSON.parse(input.subarray(0, input.indexOf(10))).offset === MiB) {
+        throw Object.assign(new Error('offline'), { code: 'COMMAND_TIMEOUT', retriable: true });
+      }
+      return exchange(action, input, ...args);
+    };
+    await h.service.start();
+    const client = await h.connect(host);
+    const status = () => callTool(client, tool, { action: 'status', transferId });
+    await waitUntil(async () => {
+      const snapshot = await status();
+      return snapshot.confirmedOffset === MiB && snapshot.resumeRequired && snapshot.error?.code === 'COMMAND_TIMEOUT';
+    });
+    assert.equal((await callTool(client, 'remote_transfer_pending', {})).transfers[0].transferId, transferId);
+    const ipc = await connectWaitService({ stateDir: h.stateDir, clientType: 'mcp' });
+    t.after(() => ipc.close());
+    const ref = { profilePath: h.profilePath, sessionId: 'shared', transferId };
+    await assert.rejects(ipc.transferStatus(ref), { code: 'TRANSFER_SCOPE_MISMATCH' });
+    assert.equal((await ipc.transferStatus({ ...ref, origin })).confirmedOffset, MiB);
+    disconnected = false;
+    assert.equal((await callTool(client, tool, { action: 'resume', transferId })).transferId, transferId);
+    await waitUntil(async () => (await status()).state === 'completed');
+    assert.deepEqual(await readFile(target), data);
+    const audit = readRemoteAudit(h.root);
+    assert.deepEqual(audit.filter(row => row.action === block).map(row => row.offset), [0, MiB, 2 * MiB]);
+    assert.ok(audit.filter(row => row.action === block).every(row => row.pid === process.pid));
+    assert.deepEqual((await h.service.list()).events, []);
+    const wrongAck = await client.callTool({ name: 'remote_ack', arguments: { jobId: transferId } });
+    assert.equal(wrongAck.isError, true);
+    assert.equal((await callTool(client, 'remote_transfer_pending', {})).transfers.length, 1);
+    // Even identical IDs in the two registries have independent acknowledgements.
+    const tasks = new TaskService({ async call() { return { jobId: transferId }; } },
+      h.config.localStateDir, h.config.identity);
+    await tasks.start({ origin, sessionId: 'shared', cwd: '/work', command: 'mock' });
+    const { nextAction } = await status();
+    assert.equal((await callTool(client, nextAction.tool, nextAction.arguments)).acknowledged, true);
+    assert.deepEqual((await callTool(client, 'remote_transfer_pending', {})).transfers, []);
+    assert.deepEqual((await tasks.pending('shared', origin)).map(row => row.jobId), [transferId]);
+  });
+}
+
+it('dual transfer: live IPC registration and active lists cannot cross origins', async t => {
+  const h = await dualHarness(t, { service: { transferScanIntervalMs: 60000 } });
+  const gate = Promise.withResolvers();
+  const exchange = h.remote.exchange;
+  h.remote.exchange = async (action, ...args) => {
+    if (action === 'transfer_register') await gate.promise;
+    return exchange(action, ...args);
+  };
+  await writeFile(join(h.root, 'source.bin'), Buffer.alloc(CHUNK, 0x71));
+  await h.service.start();
+  const owner = await h.connect('codex');
+  const ipc = await connectWaitService({ stateDir: h.stateDir, clientType: 'mcp' });
+  t.after(() => ipc.close());
+  const origin = await taskOriginFor(h.config, 'codex', h.root);
+  const other = await taskOriginFor(h.config, 'zcode');
+  const scope = { workspaceId: h.config.workspaceId, binding: 'alpha', sessionId: 'shared' };
+  try {
+    const { transferId } = await callTool(owner, 'remote_upload', { path: 'file.bin', localPath: 'source.bin' });
+    const ref = { profilePath: h.profilePath, sessionId: 'shared', transferId };
+    assert.deepEqual((await ipc.list({ ...scope, origin })).transfers.map(row => row.transferId), [transferId]);
+    assert.deepEqual((await ipc.list(scope)).transfers ?? [], []);
+    assert.deepEqual((await ipc.list({ ...scope, origin: other })).transfers ?? [], []);
+    for (const method of ['transferRegister', 'transferResume', 'transferAck', 'transferCancel']) {
+      await assert.rejects(ipc[method]({ ...ref, origin: other }), { code: 'TRANSFER_SCOPE_MISMATCH' });
+    }
+    await assert.rejects(ipc.transferStatus({ ...ref, origin: { ...origin, host: 'invalid' } }),
+      { code: 'SERVICE_INVALID_PARAMS' });
+    assert.equal(await h.pathExists(join(h.transferDir(transferId), 'cancel.json')), false);
+    gate.resolve();
+    await waitUntil(async () => (await ipc.transferStatus({ ...ref, origin })).state === 'completed');
+  } finally { gate.resolve(); }
+});
+
+it('dual transfer: scoped IPC start retains ownership and cannot accept a changed registration ID', async t => {
+  const h = await dualHarness(t, { remote: { registerDelayMs: 0 } });
+  const origin = await taskOriginFor(h.config, 'codex', h.root);
+  const exchange = h.remote.exchange;
+  const changed = 'd'.repeat(32);
+  h.remote.exchange = async (action, ...args) => {
+    const result = await exchange(action, ...args);
+    return action === 'transfer_register' ? { ...result, transferId: changed } : result;
+  };
+  await writeFile(join(h.root, 'remote-source.bin'), Buffer.alloc(CHUNK));
+  await h.service.start();
+  const ipc = await connectWaitService({ stateDir: h.stateDir, clientType: 'mcp' });
+  t.after(() => ipc.close());
+  const session = { profilePath: h.profilePath, sessionId: 'shared', origin };
+  const { transferId } = await ipc.transferStart({
+    ...session, direction: 'download', path: 'source', localPath: 'output.bin',
+  });
+  await waitUntil(async () => (await ipc.transferStatus({ ...session, transferId })).state === 'failed');
+  assert.equal((await ipc.transferStatus({ ...session, transferId })).error.code, 'INVALID_HELPER_RESPONSE');
+  assert.equal(await h.pathExists(h.transferDir(changed)), false);
 });
 
 export { createHash, readdir, relative, isAbsolute };

@@ -19,6 +19,11 @@ export interface WorkspaceRuntime {
 
 export async function createWorkspaceRuntime(profile: string | WorkspaceConfig, options: WorkspaceRuntimeOptions = {}): Promise<WorkspaceRuntime> {
   const config = typeof profile === "string" ? await loadWorkspaceConfig(profile) : profile;
+  return createConfiguredWorkspaceRuntime(config, options);
+}
+
+/** No I/O between selecting the configuration generation and acquiring it. */
+export function createConfiguredWorkspaceRuntime(config: WorkspaceConfig, options: WorkspaceRuntimeOptions): WorkspaceRuntime {
   const ssh = options.isolated ? SSHConnectionManager.createIsolated() : SSHConnectionManager.getInstance();
   ssh.setConfig(config.sshConfigs, config.connectionName);
   const remote = new RemoteAgentClient(ssh, config);

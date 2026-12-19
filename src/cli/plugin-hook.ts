@@ -1,5 +1,5 @@
 /**
- * ZCode plugin-level hooks (Stop / UserPromptSubmit / SessionStart).
+ * ZCode and Codex plugin-level hooks (Stop is ZCode only).
  *
  * ZCode freezes the plugin hook catalog for resident sessions, so this module
  * stays a thin, fast, best-effort entry point. Durable behavior (task
@@ -8,13 +8,16 @@
  * up on their next invocation.
  */
 import { isAbsolute, join, resolve } from "node:path";
-import { canWakeZcode, loadWorkspaceConfig, identityStateDirectory, type WorkspaceConfig } from "../config/workspace.js";
+import { pinZcodeProject, zcodeProject } from "../services/zcode-identity.js";
+import { codexHookIdentity } from "../services/codex-identity.js";
+import { canWakeZcode, identityStateDirectory, type WorkspaceConfig } from "../config/workspace.js";
 import {
-  discoverWorkspaceBindings,
+  discoverHookBindings,
   type WorkspaceBindingDiscovery,
   type WorkspaceBindingSummary,
 } from "../services/plugin-bindings.js";
 import { readAckFile } from "../services/wait-service-observation.js";
+import { sameOrigin, taskOriginFor, type TaskOrigin } from "../services/task-origin.js";
 import { TaskService, type TaskRecord } from "../services/task-service.js";
 import { TransferService, type PendingTransfer } from "../services/transfer-service.js";
 import {
@@ -22,7 +25,9 @@ import {
   writeTransferServiceRegistration,
 } from "../services/wait-service-transfer-registry.js";
 import {
+  createTaskObservationRegistration,
   readTaskObservations,
+  writeTaskObservationRegistration,
   type TaskObservationIssue,
   type TaskObservationRegistration,
 } from "../services/wait-service-inbox.js";
@@ -56,14 +61,17 @@ export type SessionContextOpen = NonNullable<Parameters<typeof sessionStartConte
 
 type JsonRecord = Record<string, unknown>;
 
-interface ParsedZcodeHookInput {
-  eventName: string;
+type Host = TaskOrigin["host"];
+interface ParsedHookInput {
+  host: Host;
   sessionId: string;
   cwd: string;
   raw: JsonRecord;
+  codexHome?: string;
 }
 
 export interface PluginHookDeps {
+  host?: Host;
   env?: NodeJS.ProcessEnv;
   ensureService?: (options?: WaitServiceEnsureOptions) => Promise<WaitServiceEnsureResult>;
   getServiceStatus?: typeof getWaitServiceStatus;
@@ -133,13 +141,44 @@ function pickHookString(record: JsonRecord, snake: string, camel: string): strin
   return undefined;
 }
 
-function parseZcodeHookInput(raw: unknown): ParsedZcodeHookInput | undefined {
+async function parseHookInput(raw: unknown, expected: string, deps: PluginHookDeps): Promise<ParsedHookInput | undefined> {
   if (!isRecord(raw)) return undefined;
+  if (deps.host === "codex") {
+    if (raw.hook_event_name !== expected || typeof raw.session_id !== "string") return undefined;
+    try {
+      const { cwd, home } = await codexHookIdentity(raw, deps.env);
+      return { host: "codex", sessionId: raw.session_id, cwd, raw, codexHome: home };
+    } catch {
+      return undefined;
+    }
+  }
   const eventName = pickHookString(raw, "hook_event_name", "hookEventName");
   const sessionId = pickHookString(raw, "session_id", "sessionId");
-  if (!eventName || !sessionId || sessionId.length > 256 || sessionId.includes("\0")) return undefined;
+  if (eventName !== expected || !sessionId?.trim() || sessionId.length > 256 || sessionId.includes("\0")) return undefined;
   if (typeof raw.cwd !== "string" || !isAbsolute(raw.cwd)) return undefined;
-  return { eventName, sessionId, cwd: raw.cwd, raw };
+  try {
+    // Even local discovery reads profiles and connection libraries. Check
+    // existing ownership first without creating pins for unbound projects.
+    const project = await zcodeProject(raw.cwd);
+    await pinZcodeProject(sessionId, project, deps.env, "check");
+    return { host: "zcode", sessionId, cwd: project.root, raw };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Do not pin unrelated projects. Once bound, every hook must agree with
+ * the plugin MCP before opening a runtime, scanning work or ensuring service. */
+async function ownedHookBindings(input: ParsedHookInput, env?: NodeJS.ProcessEnv) {
+  const result = await discoverHookBindings(input.cwd, input.host);
+  if (input.host === "zcode" && result.bindings.length) {
+    try {
+      await pinZcodeProject(input.sessionId, await zcodeProject(result.discovery.workspaceRoot), env);
+    } catch {
+      return { discovery: result.discovery, bindings: [] };
+    }
+  }
+  return result;
 }
 
 function sameLocalPath(left: string, right: string): boolean {
@@ -177,26 +216,24 @@ function parseJsonRecord(text: string | undefined): JsonRecord | undefined {
 /**
  * Offline per-session work scan: local unacknowledged task records, inbox
  * observation registrations and unconfirmed completion events belonging to the
- * current session and binding. Never connects to SSH and never creates state.
+ * current session and binding. No SSH or creation of task/service state.
  */
 async function collectBindingWork(
-  cwd: string,
-  sessionId: string,
+  input: ParsedHookInput,
   stateOptions: WaitServiceStateDirOptions,
 ): Promise<BindingWorkScan> {
-  const discovery = await discoverWorkspaceBindings(cwd);
-  if (discovery.bindings.length === 0) {
+  const { host, sessionId, codexHome } = input;
+  const { discovery, bindings: selected } = await ownedHookBindings(input, stateOptions.env);
+  if (selected.length === 0) {
     return { discovery, bindings: [], inboxIssues: [], ledgerIssues: [], workFound: false };
   }
   const inbox = await readTaskObservations(stateOptions);
   const ledger = await readCompletionEvents(stateOptions);
   const bindings: DiscoveredBindingWork[] = [];
-  for (const binding of discovery.bindings) {
-    let config: WorkspaceConfig;
+  for (const { binding, config } of selected) {
+    let origin: TaskOrigin;
     try {
-      const selected = await loadWorkspaceConfig(binding.profilePath, "zcode");
-      if (!selected) continue;
-      config = selected;
+      origin = await taskOriginFor(config, host, codexHome);
     } catch {
       // Discovery validated the profile; a concurrent edit may still remove it.
       continue;
@@ -204,35 +241,49 @@ async function collectBindingWork(
     const tasks = new TaskService(OFFLINE_REMOTE, config.localStateDir, config.identity);
     let pendingTasks: TaskRecord[] = [];
     try {
-      pendingTasks = await tasks.pending(sessionId);
+      pendingTasks = host === "codex"
+        ? await tasks.pending(sessionId, origin)
+        : await tasks.pendingForZcode(sessionId, origin);
     } catch {
       pendingTasks = [];
     }
-    const transfers = new TransferService(OFFLINE_REMOTE, config, OFFLINE_REMOTE);
+    const transfers = new TransferService(OFFLINE_REMOTE, config, OFFLINE_REMOTE, { origin });
     let pendingTransfers: PendingTransfer[] = [];
     try {
-      pendingTransfers = await transfers.pending(sessionId);
+      // pending() omits internal owner fields from the public response.
+      pendingTransfers = host === "codex"
+        ? (await transfers.pending(sessionId)).map(transfer => ({ ...transfer, origin }))
+        : await transfers.pendingForZcode(sessionId, origin);
     } catch {
       pendingTransfers = [];
     }
-    const matchesScope = (subject: { sessionId: string; workspaceId: string; profilePath: string }): boolean =>
-      subject.sessionId === sessionId
-      && subject.workspaceId === config.workspaceId
+    const matchesScope = (subject: TaskObservationRegistration | CompletionEvent): boolean =>
+      (subject.origin ? sameOrigin(subject.origin, origin) : host === "zcode")
+      && subject.sessionId === sessionId && subject.workspaceId === config.workspaceId
+      && subject.bindingName === config.bindingName
       && sameLocalPath(subject.profilePath, config.profilePath);
-    const owned = new Set(pendingTasks.filter(task => canWakeZcode(config, task)).map(task => task.jobId));
-    const scoped = inbox.registrations.filter(item => matchesScope(item)
-      && (config.clients.length === 1 || owned.has(item.jobId)));
-    const unconfirmed = ledger.events.filter(event =>
-      matchesScope(event) && canWakeZcode(config, event) && event.delivery.status !== "confirmed");
-    const hidden = new Set(pendingTasks.filter(task => !owned.has(task.jobId)).map(task => task.jobId));
+    const scoped = inbox.registrations.filter(matchesScope);
+    const results = ledger.events.filter(matchesScope);
+    // A v1 task records the SSH target but not which project owns it.
+    // Match the same proof as remote_pending, never just a shared state dir.
+    const legacyProof = new Set([...scoped, ...results].filter(row => !row.origin).map(row => row.jobId));
+    const hidden = new Set(results.filter(e => e.delivery.status === "confirmed"
+      || (host === "zcode" && !canWakeZcode(config, e))).map(e => e.jobId));
+    if (host === "zcode") {
+      for (const task of pendingTasks) {
+        if (!canWakeZcode(config, task) || (!task.origin && !legacyProof.has(task.jobId))) hidden.add(task.jobId);
+      }
+    }
     const directory = join(identityStateDirectory(config.localStateDir, config.identity), "tasks");
     // The ledger can lag a direct MCP ack while the service is stopped.
-    for (const id of new Set([...scoped, ...unconfirmed].map(row => row.jobId))) {
+    for (const id of new Set([...scoped, ...results].map(row => row.jobId))) {
       if (!hidden.has(id) && (await readAckFile(join(directory, id), id)).state === "valid") hidden.add(id);
     }
     pendingTasks = pendingTasks.filter(task => !hidden.has(task.jobId));
-    const registrations = scoped.filter(item => !hidden.has(item.jobId));
-    const events = unconfirmed.filter(item => !hidden.has(item.jobId));
+    const legacyOwned = new Set(pendingTasks.filter(t => !t.origin).map(t => t.jobId));
+    const registrations = scoped.filter(item => !hidden.has(item.jobId)
+      && (item.origin || config.clients.length === 1 || legacyOwned.has(item.jobId)));
+    const events = results.filter(item => !hidden.has(item.jobId));
     bindings.push({
       binding,
       config,
@@ -250,14 +301,27 @@ async function collectBindingWork(
   return { discovery, bindings, inboxIssues: inbox.issues, ledgerIssues: ledger.issues, workFound };
 }
 
-/** Persist durable service transfer registrations for offline-discovered
- * pending transfers so the ensured service can take over their drivers. */
-async function registerPendingTransfers(
+/** Reattach existing IDs only. Never recreate a command or replace an intent
+ * that the original caller has already registered. */
+async function registerPendingWork(
   bindings: DiscoveredBindingWork[],
   sessionId: string,
   stateOptions: WaitServiceStateDirOptions,
 ): Promise<void> {
   for (const entry of bindings) {
+    const known = new Set([...entry.registrations, ...entry.events].map(item => item.jobId));
+    for (const task of entry.pendingTasks) {
+      if (!task.origin || known.has(task.jobId)) continue;
+      try {
+        const { profilePath, workspaceId, bindingName } = entry.config;
+        await writeTaskObservationRegistration(createTaskObservationRegistration({
+          profilePath, workspaceId, bindingName, sessionId, origin: task.origin,
+          jobId: task.jobId, createdAt: task.createdAt, intent: "恢复原任务观察",
+        }), stateOptions);
+      } catch {
+        // The original durable record remains available via remote_pending.
+      }
+    }
     for (const transfer of entry.pendingTransfers) {
       try {
         const registration = createTransferServiceRegistration({
@@ -266,6 +330,7 @@ async function registerPendingTransfers(
           workspaceId: entry.config.workspaceId,
           ...(entry.config.bindingName ? { bindingName: entry.config.bindingName } : {}),
           sessionId,
+          origin: transfer.origin,
           direction: transfer.direction,
           createdAt: transfer.createdAt,
           updatedAt: new Date().toISOString(),
@@ -292,12 +357,12 @@ export interface StopHookResult {
  * and exit. It never waits on a task and never emits a blocking decision.
  */
 export async function runStopHookInput(input: JsonRecord, deps: PluginHookDeps = {}): Promise<StopHookResult> {
-  const parsed = parseZcodeHookInput(input);
-  if (!parsed || parsed.eventName !== "Stop") return { workFound: false, ensured: false };
+  const parsed = deps.host === "codex" ? undefined : await parseHookInput(input, "Stop", deps);
+  if (!parsed) return { workFound: false, ensured: false };
   const stateOptions: WaitServiceStateDirOptions = deps.env ? { env: deps.env } : {};
-  const scan = await collectBindingWork(parsed.cwd, parsed.sessionId, stateOptions);
+  const scan = await collectBindingWork(parsed, stateOptions);
   if (!scan.workFound) return { workFound: false, ensured: false };
-  await registerPendingTransfers(scan.bindings, parsed.sessionId, stateOptions);
+  await registerPendingWork(scan.bindings, parsed.sessionId, stateOptions);
   const ensure = deps.ensureService ?? ensureWaitService;
   const service = await ensure(deps.env ? { env: deps.env } : {});
   return { workFound: true, ensured: true, service };
@@ -477,7 +542,9 @@ function buildUserPromptContext(
   if (issues) lines.push(`有 ${issues} 条登记或账本记录无法读取或解析，不可据此认定没有未完成任务。请用 remote_service action=list 核对。`);
   else if (!scan.workFound) lines.push("当前没有未确认任务、未完成观察登记或待恢复完成事件。");
   if (transfers.length) {
-    lines.push("传输恢复：ssh-mcp-job transfer wait --transfer-id <编号> 或 remote_upload/remote_download action=resume 接续原编号，处理终态后 action=ack；不要重复 start。");
+    const legacy = transfers.some(({ transfer }) => !transfer.origin)
+      ? "旧编号可用 ssh-mcp-job transfer wait --transfer-id <编号>；" : "";
+    lines.push(`传输恢复：${legacy}remote_upload/remote_download action=resume 接续原编号，处理终态后 action=ack；不要重复 start。`);
   }
 
   const left = () => MAX_USER_PROMPT_CONTEXT_BYTES - Buffer.byteLength(lines.join("\n"), "utf8");
@@ -528,14 +595,25 @@ function buildUserPromptContext(
 }
 
 async function coverPromptSnapshot(sessionId: string, scan: BindingWorkScan, options: WaitServiceStateDirOptions): Promise<void> {
-  const ids = scan.bindings.flatMap(b => b.events
-    .filter(e => !e.delivery.coveredAt && e.delivery.status !== "delivered")
-    .map(e => e.eventId));
-  if (!ids.length) return;
+  // Each binding may contain both a scoped ZCode origin and proven v1
+  // events. Never mix legacy and scoped snapshots in the same IPC request.
+  const groups = new Map<string, { origin?: TaskOrigin; ids: string[] }>();
+  for (const binding of scan.bindings) {
+    for (const { delivery, origin, eventId } of binding.events) {
+      if (delivery.coveredAt || delivery.status === "delivered") continue;
+      const key = origin?.bindingKey ?? "legacy";
+      const group = groups.get(key) ?? { origin, ids: [] };
+      group.ids.push(eventId);
+      groups.set(key, group);
+    }
+  }
+  if (!groups.size) return;
   try {
     const client = await connectWaitService({ ...options, clientType: "hook", connectTimeoutMs: 200, requestTimeoutMs: 1500 });
     try {
-      for (let i = 0; i < ids.length; i += 1024) await client.promptCovered(sessionId, ids.slice(i, i + 1024));
+      for (const { origin, ids } of groups.values()) {
+        for (let i = 0; i < ids.length; i += 1024) await client.promptCovered(sessionId, ids.slice(i, i + 1024), origin);
+      }
     } finally { client.close(); }
   } catch {
     // Never withhold the offline digest because the running service went away.
@@ -546,12 +624,12 @@ export async function runUserPromptSubmitInput(
   input: JsonRecord,
   deps: PluginHookDeps = {},
 ): Promise<Record<string, unknown>> {
-  const parsed = parseZcodeHookInput(input);
-  if (!parsed || parsed.eventName !== "UserPromptSubmit") return {};
+  const parsed = await parseHookInput(input, "UserPromptSubmit", deps);
+  if (!parsed) return {};
   const stateOptions: WaitServiceStateDirOptions = deps.env ? { env: deps.env } : {};
-  const scan = await collectBindingWork(parsed.cwd, parsed.sessionId, stateOptions);
+  const scan = await collectBindingWork(parsed, stateOptions);
   if (scan.bindings.length === 0) return {};
-  if (scan.workFound) await registerPendingTransfers(scan.bindings, parsed.sessionId, stateOptions);
+  if (scan.workFound) await registerPendingWork(scan.bindings, parsed.sessionId, stateOptions);
   const serviceStatus = await ensureAndInspectService(scan.workFound, deps, stateOptions);
   const context = buildUserPromptContext(parsed.sessionId, scan, serviceStatus);
   if (serviceStatus.running && serviceStatus.buildVersion === SERVER_CONFIG.version) {
@@ -560,11 +638,11 @@ export async function runUserPromptSubmitInput(
   return { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } };
 }
 
-async function handleUserPromptSubmit(): Promise<string> {
+async function handleUserPromptSubmit(host: Host): Promise<string> {
   const record = parseJsonRecord(await readHookInputText());
   if (!record) return "{}\n";
   try {
-    const output = await runUserPromptSubmitInput(record);
+    const output = await runUserPromptSubmitInput(record, { host });
     return JSON.stringify(output) + "\n";
   } catch {
     // Safe degradation: never expose configuration contents, credentials or logs.
@@ -591,7 +669,7 @@ function extractSessionContextText(result: unknown): string | undefined {
     : undefined;
 }
 
-function mergeSessionStartSections(sections: SessionStartSection[]): string {
+function mergeSessionStartSections(sections: SessionStartSection[], host: Host): string {
   const separator = "\n\n---\n\n";
   const suffix = "\n\n[SessionStart 远端规则与技能输出超过总预算，已截断其余内容；请用对应绑定的 remote_read/remote_list 读取完整规则与技能。]";
   let merged = "";
@@ -602,7 +680,7 @@ function mergeSessionStartSections(sections: SessionStartSection[]): string {
     const block = `${header}\n${section.text}`;
     const joiner = added > 0 ? separator : "";
     const candidate = merged + joiner + block;
-    if (Buffer.byteLength(candidate, "utf8") <= PLUGIN_SESSION_START_MAX_TOTAL_BYTES) {
+    if (host === "codex" || Buffer.byteLength(candidate, "utf8") <= PLUGIN_SESSION_START_MAX_TOTAL_BYTES) {
       merged = candidate;
       added++;
       continue;
@@ -629,22 +707,24 @@ export async function runPluginSessionStartInput(
   input: JsonRecord,
   deps: PluginHookDeps = {},
 ): Promise<Record<string, unknown>> {
-  const parsed = parseZcodeHookInput(input);
-  if (!parsed || parsed.eventName !== "SessionStart") return {};
-  const discovery = await discoverWorkspaceBindings(parsed.cwd);
-  if (discovery.bindings.length === 0) return {};
+  const parsed = await parseHookInput(input, "SessionStart", deps);
+  if (!parsed) return {};
+  const { host } = parsed;
+  const { bindings } = await ownedHookBindings(parsed, deps.env);
+  if (bindings.length === 0) return {};
   const normalized = {
     ...parsed.raw,
     hook_event_name: "SessionStart",
     session_id: parsed.sessionId,
     cwd: parsed.cwd,
   };
-  const outcomes = await Promise.all(discovery.bindings.map(async binding => {
+  const outcomes = await Promise.all(bindings.map(async ({ binding, config }) => {
     try {
       // Parallel multi-binding reads must never reconfigure or disconnect the
       // process-wide SSH singleton; each profile gets its own isolated runtime.
       const result = await sessionStartContext(
-        binding.profilePath, "zcode", normalized, deps.openRuntime, { isolated: true },
+        binding.profilePath, host, normalized, deps.openRuntime,
+        { isolated: true, pluginConfig: config },
       );
       const text = extractSessionContextText(result);
       return text ? { binding, text } : undefined;
@@ -658,16 +738,16 @@ export async function runPluginSessionStartInput(
   }));
   const sections = outcomes.filter((outcome): outcome is SessionStartSection => outcome !== undefined);
   if (sections.length === 0) return {};
-  const merged = mergeSessionStartSections(sections);
-  const formatted = formatSessionStartOutput("zcode", merged);
+  const merged = mergeSessionStartSections(sections, host);
+  const formatted = formatSessionStartOutput(host, merged);
   return isRecord(formatted) ? formatted : {};
 }
 
-async function handleSessionStart(): Promise<string> {
+async function handleSessionStart(host: Host): Promise<string> {
   const record = parseJsonRecord(await readHookInputText());
   if (!record) return "{}\n";
   try {
-    const output = await runPluginSessionStartInput(record);
+    const output = await runPluginSessionStartInput(record, { host });
     return JSON.stringify(output) + "\n";
   } catch {
     return JSON.stringify({
@@ -690,11 +770,11 @@ async function handleStop(): Promise<string> {
   return "{}\n";
 }
 
-export async function runPluginHook(subcommand: string): Promise<void> {
+export async function runPluginHook(subcommand: string, host: Host = "zcode"): Promise<void> {
   if (!isPluginHookSubcommand(subcommand)) return;
   let output = "{}\n";
-  if (subcommand === "stop") output = await handleStop();
-  else if (subcommand === "user-prompt-submit") output = await handleUserPromptSubmit();
-  else if (subcommand === "session-start") output = await handleSessionStart();
+  if (subcommand === "stop" && host === "zcode") output = await handleStop();
+  else if (subcommand === "user-prompt-submit") output = await handleUserPromptSubmit(host);
+  else if (subcommand === "session-start") output = await handleSessionStart(host);
   await writeStdout(output);
 }

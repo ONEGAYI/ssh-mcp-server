@@ -270,6 +270,32 @@ it('one interrupted registration cannot hide valid tasks and definite startup re
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+it('batch ack isolates same-session origins before the shared SSH dispatch', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'ssh-mcp-origin-batch-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const remote = fakeRemote({
+    ack_batch: ({ jobIds }) => jobIds.map(jobId => ({
+      jobId, task: { jobId, state: 'exited', completedAt: 100 },
+    })),
+  });
+  const service = new TaskService(remote, directory, 'binding');
+  const origin = { host: 'codex', environmentId: 'a'.repeat(64), bindingKey: 'b'.repeat(64) };
+  const request = { sessionId: 'owner', command: 'true', cwd: '/work' };
+  const legacy = await service.start(request);
+  const scoped = await service.start({ ...request, origin });
+  const batch = async caller => service.acknowledgeBatch(
+    [legacy.jobId, scoped.jobId], 'owner', new AbortController().signal, () => true, caller);
+  const first = await batch(undefined);
+  assert.deepEqual(first.acknowledged, [legacy.jobId]);
+  assert.deepEqual(first.failed.map(f => [f.jobId, f.code]), [[scoped.jobId, 'TASK_SCOPE_MISMATCH']]);
+  const foreign = await batch({ ...origin, environmentId: 'c'.repeat(64) });
+  assert.deepEqual(foreign.failed.map(f => f.code), ['TASK_SCOPE_MISMATCH', 'TASK_SCOPE_MISMATCH']);
+  const second = await batch(origin);
+  assert.deepEqual(second.acknowledged, [scoped.jobId]);
+  assert.deepEqual(remote.calls.filter(([action]) => action === 'ack_batch').map(([, r]) => r.jobIds),
+    [[legacy.jobId], [scoped.jobId]]);
+});
+
 it('the drain gate rejection is surfaced without a local record', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'ssh-mcp-drain-'));
   const remote = fakeRemote({

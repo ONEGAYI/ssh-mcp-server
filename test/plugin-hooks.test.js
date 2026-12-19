@@ -104,7 +104,8 @@ it('ensures one detached service for local pending work, supports camelCase, ign
   await withRoot('stop-task', async ({ root, env, stateDir }) => {
     await writeSshConfig(root);
     const profile = await writeProfile(root, '.ssh-mcp-workspace.alpha.json', { workspaceId: 'ws-alpha' });
-    await offlineTask(profile, { sessionId: 'session-own', command: 'npm run build' });
+    const { jobId } = await offlineTask(profile, { sessionId: 'session-own', command: 'npm run build' });
+    await writeInbox(stateDir, profile, { jobId });
     const input = {
       hook_event_name: 'Stop',
       hookEventName: 'NotStop',
@@ -144,7 +145,8 @@ it('accepts camelCase Stop fields when snake_case fields are absent', async () =
   await withRoot('stop-camel', async ({ root, env, stateDir }) => {
     await writeSshConfig(root);
     const profile = await writeProfile(root);
-    await offlineTask(profile, { sessionId: 'session-own' });
+    const { jobId } = await offlineTask(profile, { sessionId: 'session-own' });
+    await writeInbox(stateDir, profile, { jobId });
     const run = runHook('stop', {
       input: { hookEventName: 'Stop', sessionId: 'session-own', cwd: root, stop_hook_active: true },
       env,

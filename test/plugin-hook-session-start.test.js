@@ -168,7 +168,7 @@ it('merges enabled bindings through an injected runtime factory and skips disabl
       skills: true,
       rules: fileName => fileName.includes('alpha') ? 'ALPHA RULES' : 'MAIN RULES',
     });
-    const output = await runPluginSessionStartInput(sessionStartInput(root), { openRuntime });
+    const output = await runPluginSessionStartInput(sessionStartInput(root), { openRuntime, env });
     const text = assertSessionStartOutput(output);
     assert.ok(text.includes('SSH 绑定：alpha'));
     assert.ok(text.includes('SSH 绑定：ws-main'));
@@ -191,14 +191,14 @@ it('merges enabled bindings through an injected runtime factory and skips disabl
     // camelCase input fields work through the same seam.
     const camel = await runPluginSessionStartInput(
       { hookEventName: 'SessionStart', sessionId: 'session-own', cwd: root, source: 'compact' },
-      { openRuntime },
+      { openRuntime, env },
     );
     assert.ok(assertSessionStartOutput(camel, 'camelCase').includes('ALPHA RULES'));
   });
 });
 
 it('bounds merged multi-binding output to the total budget with a truncation marker', async () => {
-  await withRoot('truncate', async ({ root }) => {
+  await withRoot('truncate', async ({ root, env }) => {
     const { runPluginSessionStartInput, PLUGIN_SESSION_START_MAX_TOTAL_BYTES } = await loadPluginHook();
     await writeSshConfig(root);
     await writeProfile(root, '.ssh-mcp-workspace.alpha.json', {
@@ -215,7 +215,7 @@ it('bounds merged multi-binding output to the total budget with a truncation mar
       closed,
       rules: () => bigRules,
     });
-    const output = await runPluginSessionStartInput(sessionStartInput(root), { openRuntime });
+    const output = await runPluginSessionStartInput(sessionStartInput(root), { openRuntime, env });
     const text = assertSessionStartOutput(output, 'truncated SessionStart');
     assert.ok(Buffer.byteLength(text, 'utf8') <= PLUGIN_SESSION_START_MAX_TOTAL_BYTES,
       `merged context ${Buffer.byteLength(text, 'utf8')} exceeds the total budget`);
@@ -228,7 +228,7 @@ it('bounds merged multi-binding output to the total budget with a truncation mar
 });
 
 it('keeps per-binding failure hints without throwing or leaking diagnostics', async () => {
-  await withRoot('failure', async ({ root }) => {
+  await withRoot('failure', async ({ root, env }) => {
     const { runPluginSessionStartInput } = await loadPluginHook();
     await writeSshConfig(root);
     const alphaProfile = await writeProfile(root, '.ssh-mcp-workspace.alpha.json', {
@@ -253,7 +253,7 @@ it('keeps per-binding failure hints without throwing or leaking diagnostics', as
       }
       return normal(profilePath);
     };
-    const output = await runPluginSessionStartInput(sessionStartInput(root), { openRuntime });
+    const output = await runPluginSessionStartInput(sessionStartInput(root), { openRuntime, env });
     const text = assertSessionStartOutput(output, 'failure SessionStart');
     assert.ok(text.includes('SSH 绑定：alpha'));
     assert.ok(text.includes('CONTEXT_TIMEOUT'));

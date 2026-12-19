@@ -77,9 +77,8 @@ test('the prebuilt ZCode plugin is standalone, movable and needs neither npm nor
   assert.ok(!paths.some(p => /(^|\/)(node_modules|runtime|src|test|\.git|\.artifacts)(\/|$)|\.(node|ts|map)$/i.test(p)));
   assert.deepEqual(paths.filter(p => /\.exe$/i.test(p)), ['build/util/pagent.exe'], 'only the ssh2 Pageant bridge, never node.exe');
   assert.equal((await readJson(join(f.plugin, '.zcode-plugin/plugin.json'))).version, pkg.version);
-  await withMcp(f, 'ssh-mcp-setup', (_, names) => assert.deepEqual(names, ['remote_setup']));
   await withMcp(f, 'ssh-mcp-workspace', (_, names) => {
-    for (const key of ['remote_workspace', 'remote_bash', 'remote_bindings', 'remote_read']) assert.ok(names.includes(key));
+    for (const key of ['remote_setup', 'remote_workspace', 'remote_bash', 'remote_bindings', 'remote_read']) assert.ok(names.includes(key));
   });
   const run = (args, options) => success(invoke(args, { cwd: f.plugin, env: f.env, ...options }));
   assert.equal(run(['build/index.js', '--version']).trim(), pkg.version);
@@ -99,9 +98,12 @@ test('the prebuilt ZCode plugin is standalone, movable and needs neither npm nor
   const preview = JSON.parse(run(add));
   assert.equal(JSON.parse(run([...add, '--apply', preview.revision])).status, 'saved');
   assert.equal(JSON.parse(run(['plugin-skills/setup/scripts/set-default-config.mjs', config])).ok, true);
-  await withMcp(f, 'ssh-mcp-setup', async client => {
+  run(['scripts/setup-workspace.mjs', '--help']);
+  await withMcp(f, 'ssh-mcp-workspace', async client => {
+    const context = { workspace_path: f.root, session_id: 'fixture' };
     const setup = async args => {
-      const result = await client.callTool({ name: 'remote_setup', arguments: args });
+      const result = await client.callTool({ name: 'remote_setup', arguments: args,
+        _meta: { ...context, 'com.zcode/request-context': context } });
       assert.equal(result.isError, undefined, result.content[0].text);
       return JSON.parse(result.content[0].text);
     };
@@ -165,8 +167,9 @@ async function exerciseSsh(f) {
       remoteRoot: '/work', remoteStateDir: '/state', localStateDir: './local-state',
     }));
     await withMcp(f, 'ssh-mcp-workspace', async client => {
+      const context = { workspace_path: f.root, session_id: 'fixture' };
       const result = await client.callTool({ name: 'remote_workspace', arguments: {},
-        _meta: { workspace_path: f.root, session_id: 'fixture' } }, undefined, { timeout: 10000 });
+        _meta: { ...context, 'com.zcode/request-context': context } }, undefined, { timeout: 10000 });
       assert.equal(result.isError, undefined, result.content[0].text);
       assert.equal(JSON.parse(result.content[0].text).marker, 'offline-loopback');
       assert.ok(helpers.includes('agent.py') && helpers.includes('transfer.py'));
@@ -213,8 +216,7 @@ test('offline installs a local ZCode market and builds an identical ZIP candidat
   f.plugin = join(offline, 'plugins', name);
   for (const [file, data] of Object.entries(zip)) assert.ok((await readFile(join(f.plugin, file))).equals(data), file);
   f.node = join(offline, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node');
-  await withMcp(f, 'ssh-mcp-workspace', (_, names) => assert.ok(names.includes('remote_bash')));
-  await withMcp(f, 'ssh-mcp-setup', (_, names) => assert.deepEqual(names, ['remote_setup']));
+  await withMcp(f, 'ssh-mcp-workspace', (_, names) => assert.ok(names.includes('remote_bash') && names.includes('remote_setup')));
   assert.notEqual(invoke(args).status, 0);
 });
 

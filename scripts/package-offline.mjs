@@ -6,9 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { zipSync } from 'fflate';
 import { buildZcodePlugin } from './build-zcode-plugin.mjs';
+import { buildCodexCandidate } from './build-codex-plugin.mjs';
 
 const { values } = parseArgs({ options: {
   output: { type: 'string' }, 'market-output': { type: 'string' }, help: { type: 'boolean' },
+  candidate: { type: 'boolean' }, // Accepted for existing build scripts; dual markets are now the default.
 } });
 const source = fileURLToPath(new URL('../', import.meta.url));
 const readJson = async name => JSON.parse(await readFile(join(source, name), 'utf8'));
@@ -50,6 +52,14 @@ async function packageMarket(output, preview) {
   entry.description_i18n['zh-CN'] = plugin.description + '。已预构建，安装后直接配置连接。';
   entry.source = './plugins/' + name;
   await writeJson(output, 'marketplace.json', market);
+  const codex = join(output, 'codex-market');
+  await mkdir(join(codex, 'plugins'), { recursive: true });
+  await buildCodexCandidate(join(codex, 'plugins', name));
+  await mkdir(join(codex, '.agents/plugins'), { recursive: true });
+  await writeJson(codex, '.agents/plugins/marketplace.json', { name, plugins: [{
+    name, source: { source: 'local', path: './plugins/' + name },
+    policy: { installation: 'AVAILABLE', authentication: 'ON_INSTALL' },
+  }] });
   if (!preview) return;
 
   // Archive the very same files, including dotfiles, without a wrapping directory.
@@ -69,6 +79,23 @@ async function packageMarket(output, preview) {
   await writeJson(preview, 'marketplace.json', market);
 }
 
+// build/ may contain local test evidence, npm caches or stale compiler output.
+// Ship only the files produced for the current src/ and remote/ trees.
+async function copyBuild(output) {
+  for (const dir of ['src', 'remote']) {
+    const tree = join(source, dir);
+    for (const item of await readdir(tree, { recursive: true, withFileTypes: true })) {
+      if (!item.isFile()) continue;
+      const path = relative(tree, join(item.parentPath, item.name));
+      if (dir === 'src' ? (!/\.c?ts$/.test(path) || /\.d\.ts$/.test(path)) : !/^[\w-]+\.py$/.test(path)) continue;
+      const file = dir === 'src' ? path.replace(/ts$/, 'js') : join('remote', path);
+      const target = join(output, 'build', file);
+      await mkdir(dirname(target), { recursive: true });
+      await copyFile(join(source, 'build', file), target);
+    }
+  }
+}
+
 // Packaging must never ship credentials, workspace profiles, caches or temp artifacts.
 const EXCLUDED_SEGMENTS = /(^|[\\/])(\.artifacts|__pycache__|\.git|\.ssh-mcp-state)([\\/]|$)/;
 const EXCLUDED_FILES = /(^|[\\/])(\.DS_Store|Thumbs\.db|\.ssh-mcp-workspace(\.[^\\/]*)?\.json|\.ssh-mcp-connection(\.[^\\/]*)?\.json)$/i;
@@ -78,19 +105,20 @@ const packageFilter = entry =>
   && !/\.py[co]$/i.test(entry)
   && !/\.tmp$/i.test(entry);
 if (values.help) {
-  console.log('node scripts/package-offline.mjs --output <new-directory> [--market-output <separate-new-directory>]\nIncludes a prebuilt ZCode market, Node runtime and standalone CLI/AGY. Optionally stage a matching release ZIP and marketplace, without publishing.');
+  console.log('node scripts/package-offline.mjs --output <new-directory> [--market-output <separate-new-directory>]\nIncludes prebuilt ZCode and Codex local markets, Node runtime and standalone CLI/AGY. Optionally stage the matching ZCode ZIP and marketplace, without publishing.');
 } else {
   if (!values.output) throw new Error('--output is required');
   const output = resolve(values.output);
   const preview = values['market-output'] && resolve(values['market-output']);
-  const trees = ['build', 'docs', 'examples'];
+  const trees = ['docs', 'examples'];
   if ((preview && (contains(output, preview) || contains(preview, output))) ||
-      [...trees, 'node_modules'].some(dir => [output, preview].some(path => path && contains(join(source, dir), path)))) {
+      [...trees, 'build', 'src', 'remote', 'node_modules'].some(dir => [output, preview].some(path => path && contains(join(source, dir), path)))) {
     throw new Error('Output directories must be separate and outside the copied trees');
   }
   await mkdir(output); // Existing destinations are never overwritten.
   if (preview) await mkdir(preview);
   await packageMarket(output, preview);
+  await copyBuild(output);
   await copyProduction(output);
   for (const name of trees) {
     await cp(join(source, name), join(output, name), { recursive: true, filter: path => packageFilter(relative(source, path)) });

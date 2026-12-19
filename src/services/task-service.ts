@@ -1,3 +1,4 @@
+import { isTaskOrigin, matchesTaskOrigin, sameOrigin, type LegacyZcodeCheck, type TaskOrigin } from "./task-origin.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
@@ -35,6 +36,7 @@ export interface RemoteTask {
 }
 
 export interface TaskRequest {
+  origin?: TaskOrigin;
   /** Local-only eligibility; never sent to the remote executor. */
   wakeEligible?: boolean;
   sessionId: string;
@@ -53,7 +55,7 @@ export interface TaskStartOptions {
 export interface TaskRecord extends TaskRequest {
   /** A cancellable launch is not replayable until the original caller allows it. */
   dispatchGuarded?: boolean;
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   /** Marker for tasks created through the register-then-execute protocol (v2). */
   protocol?: 2;
   jobId: string;
@@ -61,7 +63,7 @@ export interface TaskRecord extends TaskRequest {
   createdAt: string;
 }
 
-type PendingSummary = Pick<TaskRecord, "jobId" | "createdAt" | "sessionId" | "wakeEligible" | "cwd"> & {
+type PendingSummary = Pick<TaskRecord, "jobId" | "createdAt" | "sessionId" | "wakeEligible" | "origin" | "cwd"> & {
   commandPreview: string;
 };
 
@@ -164,19 +166,29 @@ export class TaskService {
   }
 
   async record(jobId: string): Promise<TaskRecord> {
+    return TaskService.readRecord(this.taskPath(jobId), jobId, this.workspaceId);
+  }
+
+  static async readRecord(taskDirectory: string, jobId: string, workspaceId: string): Promise<TaskRecord> {
     let record: TaskRecord;
-    try { record = JSON.parse(await readFile(join(this.taskPath(jobId), "record.json"), "utf8")); }
+    try { record = JSON.parse(await readFile(join(taskDirectory, "record.json"), "utf8")); }
     catch (error) {
       if (isMissing(error)) throw new RemoteAgentError("JOB_NOT_FOUND", "No local registration for this task");
       throw new RemoteAgentError("REGISTRY_CORRUPT", "Could not read the task registration");
     }
-    if (record.schemaVersion !== 1 || record.jobId !== jobId || record.workspaceId !== this.workspaceId) {
+    if (!record || (record.origin === undefined ? record.schemaVersion !== 1
+      : record.schemaVersion !== 2 || record.protocol !== 2 || !isTaskOrigin(record.origin))
+      || record.jobId !== jobId || record.workspaceId !== workspaceId) {
       throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task registration does not match this workspace");
     }
     return record;
   }
 
   async start(request: TaskRequest, options: TaskStartOptions = {}): Promise<TaskRecord> {
+    if (request.origin !== undefined && (!isTaskOrigin(request.origin)
+      || (request.origin.host === "codex" && request.wakeEligible === true))) {
+      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Invalid task origin");
+    }
     if (!request.sessionId || request.sessionId.includes("\0")) throw new RemoteAgentError("INVALID_SESSION", "A real owner session identifier is required");
     const { signal } = options;
     const checkStart = () => {
@@ -195,7 +207,7 @@ export class TaskService {
     if (!registration?.jobId || typeof registration.jobId !== "string") {
       throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Registration did not return a task identifier");
     }
-    const record: TaskRecord = { ...request, env: request.env ?? {}, schemaVersion: 1, protocol: 2,
+    const record: TaskRecord = { ...request, env: request.env ?? {}, schemaVersion: request.origin ? 2 : 1, protocol: 2,
       jobId: registration.jobId, workspaceId: this.workspaceId, createdAt: new Date().toISOString() };
     const directory = this.taskPath(record.jobId);
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -289,8 +301,14 @@ export class TaskService {
     return task;
   }
 
-  async pending(sessionId: string): Promise<TaskRecord[]> {
-    return this.unacknowledged(sessionId, id => this.record(id));
+  async pending(sessionId: string, origin?: TaskOrigin): Promise<TaskRecord[]> {
+    return this.unacknowledged(record => record.sessionId === sessionId && sameOrigin(record.origin, origin), id => this.record(id));
+  }
+
+  /** ZCode's recovery hook also checks the pre-v2 eligibility of legacy rows. */
+  async pendingForZcode(sessionId: string, origin: TaskOrigin): Promise<TaskRecord[]> {
+    return this.unacknowledged(record => record.sessionId === sessionId && origin.host === "zcode"
+      && (!record.origin || sameOrigin(record.origin, origin)), id => this.record(id));
   }
 
   /** Binding-level (every session) unacknowledged registrations. The remove
@@ -300,21 +318,22 @@ export class TaskService {
   }
 
   /** Only cache the display projection; never retain credentials, env or full commands. */
-  async pendingSummaries(sessionId: string) {
+  async pendingSummaries(sessionId: string, origin?: TaskOrigin, legacyZcode?: LegacyZcodeCheck) {
     const acknowledgements = new Map<string, boolean>();
     const issues: typeof this.registryIssues = [];
-    const records = await this.unacknowledged(sessionId, jobId => {
+    const records = await this.unacknowledged<PendingSummary>(record =>
+      record.sessionId === sessionId && matchesTaskOrigin(record, origin, legacyZcode), jobId => {
       const path = join(this.taskPath(jobId), "record.json");
       return this.summaries.read(path, async () => {
-        const { createdAt, sessionId, wakeEligible, command, cwd } = await this.record(jobId);
-        return { jobId, createdAt, sessionId, wakeEligible, cwd, commandPreview: boundedCommandPreview(command) };
+        const { createdAt, sessionId, wakeEligible, origin, command, cwd } = await this.record(jobId);
+        return { jobId, createdAt, sessionId, wakeEligible, origin, cwd, commandPreview: boundedCommandPreview(command) };
       });
     }, issues, acknowledgements);
     return { records, acknowledgements, registryIssueCount: issues.length };
   }
 
   private async unacknowledged<T extends Pick<TaskRecord, "sessionId" | "createdAt">>(
-    sessionId: string | null, load: (id: string) => Promise<T>,
+    matches: ((record: T) => boolean | Promise<boolean>) | null, load: (id: string) => Promise<T>,
     issues = this.registryIssues, acknowledgements?: Map<string, boolean>,
   ): Promise<T[]> {
     issues.length = 0;
@@ -332,7 +351,7 @@ export class TaskService {
         issues.push({ jobId, code });
         return;
       }
-      if (sessionId !== null && record.sessionId !== sessionId) return;
+      if (matches && !await matches(record)) return;
       try {
         const ack = JSON.parse(await readFile(join(this.taskPath(jobId), "ack.json"), "utf8"));
         if (ack.jobId !== jobId || typeof ack.acknowledgedAt !== "string") throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid result acknowledgement");
@@ -347,9 +366,11 @@ export class TaskService {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
-  async acknowledge(jobId: string, sessionId: string, signal?: AbortSignal): Promise<void> {
+  async acknowledge(jobId: string, sessionId: string, signal?: AbortSignal, origin?: TaskOrigin): Promise<void> {
     const record = await this.record(jobId);
-    if (record.sessionId !== sessionId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another session");
+    if (record.sessionId !== sessionId || !sameOrigin(record.origin, origin)) {
+      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another session");
+    }
     signal?.throwIfAborted();
     const task = await this.status(jobId);
     if (!TERMINAL.has(task.state)) throw new RemoteAgentError("TASK_NOT_FINISHED", "Only a finished task result can be acknowledged");
@@ -366,7 +387,7 @@ export class TaskService {
 
   /** One SSH dispatch. Only validated, owned registrations may leave the client. */
   async acknowledgeBatch(jobIds: string[], sessionId: string, signal: AbortSignal,
-    eligible?: (record: TaskRecord) => boolean) {
+    eligible?: (record: TaskRecord) => boolean, origin?: TaskOrigin, legacyZcode?: LegacyZcodeCheck) {
     const ids = [...new Set(jobIds)];
     // Absent = not yet dispatched. Unknown = sent but no durable local receipt.
     const outcomes = new Map<string, true | AckFailure>();
@@ -394,7 +415,7 @@ export class TaskService {
       const candidates = await Promise.all(ids.map(async jobId => {
         try {
           const record = await this.record(jobId);
-          if (record.sessionId !== sessionId || (eligible && !eligible(record))) {
+          if (record.sessionId !== sessionId || !await matchesTaskOrigin(record, origin, legacyZcode) || (eligible && !eligible(record))) {
             throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another conversation or host");
           }
           const rejected = await this.rejection(jobId);

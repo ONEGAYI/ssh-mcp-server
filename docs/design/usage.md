@@ -1,6 +1,6 @@
 # SSH 远端工作区使用与验收
 
-本文档面向 Windows 上的 ZCode（插件优先主流程）、Codex 与 Antigravity（AGY）提供 SSH 远端文件工具、持久命令任务与可续传传输的使用和验收口径。源码与文档维护于 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server)。新版已集成共享等待服务、扩展唤醒、插件级 hook、传输服务托管与 `migrate_zcode`（#62–#70）。真实桌面与 CentOS 7 验收步骤见 [plugin-wake-service-acceptance.md](plugin-wake-service-acceptance.md)。
+Windows 上的 ZCode 和 Codex 各安装一个插件，使用同一套远端文件、持久任务和传输工具。AGY 和旧项目可继续使用项目入口。本文对应本地双宿主构建，真实宿主与 CentOS 7 验收见[集成记录](v5-dual-plugin-acceptance.md)。
 
 ## 运行条件
 
@@ -13,25 +13,29 @@
 
 ### ZCode 插件（推荐主流程）
 
-联网时，在 ZCode 添加 Git 市场 `https://github.com/ONEGAYI/ssh-mcp-server.git`，从中安装或更新 `ssh-mcp-server`。市场引用已发布的同版 ZIP，安装后无需构建，宿主需要可用的 `node`。已使用该市场则刷新即可，不要同时添加同名本地市场。
+ZCode 在线 Git 市场引用已发布的 ZIP，当前双宿主构建只供本地验证。不要混用同名市场或在日常账户下覆盖同版缓存。
 
 Windows x64 内网电脑请完整解压离线包到固定目录，退出 ZCode（含托盘）后双击 `ZCode-Offline.cmd`，确认安装并在新会话中调用 `remote_setup`。本地市场指向 `plugins/ssh-mcp-server/`，插件内联 JS 依赖，外层提供便携 Node。启动器只修改新进程的 PATH；若系统没有 Node，每次均从启动器打开桌面。只有开发者源码安装需要按 `plugin-skills/setup/development.md` 构建，不适合离线主机。
 
 首次使用可说：“用 setup 帮我接入 Linux，没有连接库就引导我创建。”技能在 `plugin-skills/setup/`，按需读取 `references/` 下的连接、绑定、策略、会话上下文、迁移与排障指引。连接库与项目绑定是两件事：`scripts/manage-connections.mjs` 在本机创建、追加、列出、改用途或移除库条目；`remote_setup` 负责项目引用和工作区设置。更改库条目需先预览，再带本次 revision 确认。多硬链接文件仅可列出，不自动改写。使用密码时由用户在独立终端输入，口令明文保存在本机 JSON，建议优先使用 agent。
 
-插件全局提供 `ssh-mcp-setup` 与 `ssh-mcp-workspace`（`.mcp.json`）：
+插件只注册 `ssh-mcp-workspace`，包含 `remote_setup` 和 20 个日常工具：
 
-- `ssh-mcp-setup`（`build/index.js --setup`）用于 `remote_setup` 配置、检查、更新、移除与旧项目迁移；它只在项目根生成 `.ssh-mcp-workspace*.json` 与连接配置，**不向项目 `.zcode/config.json` 写入 hook/MCP**，全新项目不会创建 `.zcode` 目录，也不需要 ZCode 工作区 hook 信任。
-- `ssh-mcp-workspace`（`build/core/plugin-workspace-server.js`）按工作区发现绑定配置与请求 `_meta.session_id` 推断会话；主命令入口是 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId`；每用户单例共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒，处理结果后用 `remote_ack` 确认。
+- `remote_setup` 管理项目绑定和迁移，新 ZCode 绑定只写绑定和必要连接配置，不写项目级 MCP 或钩子。
+- `ssh-mcp-workspace`（`build/core/plugin-zcode.js`）按工作区发现绑定配置与请求 `_meta.session_id` 推断会话；主命令入口是 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId`；每用户单例共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒，处理结果后用 `remote_ack` 确认。
 - 插件级 `Stop`/`UserPromptSubmit` hook 负责按需 ensure 共享服务与离线恢复提示（不连 SSH，无需工作区信任）；`SessionStart` 按每绑定 `sessionStart` 开关注入远端规则/技能，默认关闭。
-- 传输（`remote_upload`/`remote_download`）的后台驱动由共享等待服务托管，不进入扩展唤醒完成事件账本；`remote_transfer_pending` / CLI `transfer ...` 用于找回与接续，处理终态后 `ack`。
+- 传输（`remote_upload`/`remote_download`）的后台驱动由共享等待服务托管，不进入扩展唤醒完成事件账本；在原会话用 `remote_transfer_pending` 找回编号，用原工具查 `status`、按需 `resume`，处理终态后 `ack`。
 - 旧项目迁移：`remote_setup action="migrate_zcode"` 无 revision 只预览，带同一 revision 确认后按 hooks→MCP 顺序清理归属旧条目；Codex/AGY、外来条目、profile、任务/传输状态与 SSH 配置保留。手动入口见 `scripts/setup-workspace.mjs --zcode-migration`。
 
-日常命令、恢复与服务的完整说明见根目录 [README.md](../../README.md) 与 [验收清单](plugin-wake-service-acceptance.md)。
+### Codex 插件
+
+按 [README](../../README.md) 从包内 `codex-market` 安装，不要把包根或插件子目录当 Codex 市场。插件从固定目录启动，用户审阅并信任本端钩子后，PreToolUse 为每次调用提供当前项目和会话。插件仅注册 `ssh-mcp-workspace`；不应再手工添加 setup。不同项目即使共享一个进程，也不能互用会话或读凭据。
+
+两个插件新建默认仅当前宿主，省略 `localRoot`，显式传入时必须与可信项目一致。双端共享时传 `clients:["zcode","codex"]`；这是完整列表，更新时保留仍需使用的宿主。Codex 插件模式为 `codexIntegration:"plugin"`，不写项目级 MCP 或钩子；旧 Codex 绑定缺该字段按 `project` 处理。普通更新不能切换模式。
 
 ### 手工 setup MCP（离线包 / Codex / AGY / 旧项目）
 
-Codex/AGY 或已有工作区 MCP 的旧项目可以单独添加 setup 服务。新 ZCode 项目仅添加 setup 只能管理绑定，日常工具和唤醒需要完整插件。以下示例假设解压后的根目录为 `D:/Tools/ssh-mcp`，其中包含 runtime、build 和 examples。
+项目模式 Codex/AGY 或已有工作区 MCP 的旧项目可以单独添加 setup 服务。新 ZCode 项目仅添加 setup 只能管理绑定，日常工具和唤醒需要完整插件。以下示例假设解压后的根目录为 `D:/Tools/ssh-mcp`，其中包含 runtime、build 和 examples。
 
 在 ZCode/Codex/AGY 的 MCP 配置（ZCode 为设置 → MCP 服务 → 完整配置）中导入 [examples/mcp-setup.json](../../examples/mcp-setup.json)，按实际解压位置修改两处路径：
 
@@ -46,7 +50,7 @@ Codex/AGY 或已有工作区 MCP 的旧项目可以单独添加 setup 服务。�
 }
 ```
 
-如果直接编辑 ZCode 的 `.zcode/config.json` 或用户级 `.zcode/cli/config.json`（仅手工 setup MCP 配置或旧项目），其原生字段是 `mcp.servers`，使用 [examples/zcode-setup.json](../../examples/zcode-setup.json) 并合并现有字段。`mcpServers` 是完整配置导入格式，不是任意配置文件都使用的字段；不是单数 mcpServer。ZCode 插件模式下插件 `.mcp.json` 已全局声明 setup/workspace 服务，不需要手工添加，也不要向项目 `.zcode/config.json` 写 `ssh-workspace-*` MCP 或恢复 hook。
+如果直接编辑 ZCode 的 `.zcode/config.json` 或用户级 `.zcode/cli/config.json`（仅手工 setup MCP 配置或旧项目），其原生字段是 `mcp.servers`，使用 [examples/zcode-setup.json](../../examples/zcode-setup.json) 并合并现有字段。`mcpServers` 是完整配置导入格式，不是任意配置文件都使用的字段；不是单数 mcpServer。ZCode 插件模式下插件 `.mcp.json` 已注册含 setup 的工作区服务，不需要手工添加，也不要向项目 `.zcode/config.json` 写 `ssh-workspace-*` MCP 或恢复 hook。
 
 setup 服务还支持 `--config-file <本机 SSH JSON 路径>` 启动参数，把已有连接库预存给 setup（模板见 [examples/mcp-setup-config.json](../../examples/mcp-setup-config.json) / [examples/zcode-setup-config.json](../../examples/zcode-setup-config.json)）。预存后 `remote_setup({})` 会在缺项响应中列出可用连接名（库中填了 `description` 的连接在提问里附带说明），Agent 只需向用户确认连接名；凭据始终留在本机文件，不进入对话。单次调用只要出现任一显式 SSH 字段（host/用户名/端口/私钥/agent），本次就整体改用显式信息，不与预存库做字段级合并。
 
@@ -62,7 +66,7 @@ setup 服务还支持 `--config-file <本机 SSH JSON 路径>` 启动参数，�
 
 - 在指定本机项目创建 `.ssh-mcp-workspace.json`，你不必手写。
 - **ZCode 路径**只生成绑定与连接配置，不向项目 `.zcode/config.json` 写 hook 或 MCP 条目，全新项目不创建 `.zcode` 目录，也不需要 ZCode 工作区 hook 信任；ZCode 的工具、恢复提示与唤醒由插件全局 MCP 和插件级 hook 提供（若暂未安装插件则需手工 setup MCP + 旧工作区接入或先安装插件）。返回 `hooksInstalled=false`、`pluginManaged=true`、`zcode.configWritten=false`。
-- **Codex/AGY 路径**保持原接入：指定 `clients: ["zcode", "codex"]` 时合并 Codex `.codex/config.toml` 与 `.codex/hooks.json`；含 `"agy"` 时每绑定在 `.agents/plugins/ssh-workspace-*/` 生成工作区插件并注册 hooks；Codex/AGY 仍按既有流程信任项目配置/钩子。
+- 独立 setup 默认 ZCode，显式新增 Codex 时合并项目 `.codex/config.toml` 和 `.codex/hooks.json`；启用 `agy` 时每绑定在 `.agents/plugins/ssh-workspace-*/` 生成工作区插件。项目接入需按宿主要求确认信任。
 - 配置随包附带的 job CLI；旧项目恢复钩子会告诉 Agent 当前宿主的 CLI run/wait 入口（Codex 命令会话、AGY `run_command`/`manage_task`、旧 ZCode 原生后台 Shell）；CLI 自动接入共享等待服务。
 - 私钥或 SSH agent 模式可直接提供主机、用户名和端口；工具生成只含连接参数/私钥路径的 `.ssh-mcp-connection.json`，不复制私钥。
 - 密码或加密私钥口令留在本机已有原版 SSH MCP JSON 中，通过 `sshConfigFile` 引用，不在对话中询问或保存密码内容。
@@ -70,9 +74,17 @@ setup 服务还支持 `--config-file <本机 SSH JSON 路径>` 启动参数，�
 
 所需信息包括已有本机项目绝对路径、Linux 工程目录和持久状态目录，以及 SSH 连接。Linux Python 默认 `/usr/bin/python3`，可指定其他已有的 Python 3.6+ 路径。
 
-工具成功只表示本机配置准备完成，返回 `sshVerified=false`。ZCode 插件模式无需重新打开项目或确认项目钩子信任，让 Agent 调用 `remote_workspace` 检查实际 SSH 与 Python 即可；Codex 需重开项目并信任项目配置与钩子，AGY 按工作区插件发现流程确认。setup 服务本身负责接入，ZCode 日常操作由插件全局工作区 MCP（`ssh-mcp-workspace`）提供，Codex/AGY/旧项目由各自生成的工作区 MCP 与恢复钩子提供；setup 不修改用户全局配置，也不代替宿主授予钩子信任。
+工具返回 `sshVerified=false` 只表示本机配置完成。用户同意连接后再用 `remote_workspace` 检查 SSH 与 Python。新插件不修改用户全局配置，不授予钩子信任。旧项目和 AGY 保留各自的工作区 MCP 与恢复钩子。
 
-重复传入相同信息不会重复追加条目。已有不同工作区 profile、同名不相关 MCP 或重定向的 .zcode 目录会返回冲突，避免静默改动项目指向；根据错误检查配置后再继续。ZCode 插件模式下同名 MCP 冲突主要针对 Codex/AGY 或旧遗留条目，新 ZCode 条目不再写入项目 `.zcode/config.json`。
+重复传入相同信息不会重复追加条目。已有不同工作区 profile、同名不相关 MCP 或重定向的 .zcode 目录会返回冲突，避免静默改动项目指向；根据错误检查配置后再继续。ZCode 插件模式下同名 MCP 冲突主要针对 项目模式 Codex/AGY 或旧遗留条目，新 ZCode 条目不再写入项目 `.zcode/config.json`。
+
+<a id="codex-migration"></a>
+
+### 旧 Codex 项目迁移和撤销
+
+1. 先保留旧入口。调用插件 `remote_setup({"action":"migrate_codex","bindingName":"lab"})` 只读预览，或在同版离线包根运行 `node scripts/setup-workspace.mjs --codex-migration --local-root "<绝对路径>" --binding-name lab`。无名绑定省略绑定名。核对目标、模式、将移除和保留的项、冲突、备份与恢复说明；全局手工配置由用户自行排重。
+2. 停止旧项目写入者，先处理不能接续的任务或传输。用户明确批准后，在同一项目和 `CODEX_HOME` 成功调用 Codex 插件的 `remote_bindings`，保持该插件进程存活，在两分钟内向原请求追加 `migration:"apply"` 和本次预览的 `revision`（CLI 追加 `--apply --revision <值>`）。过期重新探测；文件变化重新预览确认。只清理选中绑定的自有注册，重开项目核对，不重发任务。
+3. 撤销或恢复中断：同一环境重做预览，确认后传 `migration:"rollback"` 和当前 revision（CLI 追加 `--rollback --revision <值>`）。有后续修改则停下人工比对，不能覆盖用户编辑。若有无法证明归属的任务或未确认工作，回原入口处理；不清空状态、不改模式绕过。
 
 ### 旧 ZCode 项目迁移（migrate_zcode）
 
@@ -85,13 +97,13 @@ setup 服务还支持 `--config-file <本机 SSH JSON 路径>` 启动参数，�
 ### 多个绑定与目录边界
 
 - 再次调用 `remote_setup` 并提供 `bindingName`（小写字母/数字/连字符，1–64 字符）即可接入第二个远端目标；同服务器多目录或跨服务器均可。命名绑定使用独立 profile 文件 `.ssh-mcp-workspace.<名称>.json`，自动 workspaceId 按本机项目与绑定名联合派生，与首个无名绑定不会冲突。
-- 每个绑定各自选择连接、默认执行目录与状态目录（`localStateDir`），任务登记与恢复按绑定 identity 隔离。ZCode 插件全局 MCP 按工作区发现所有 `.ssh-mcp-workspace*.json`：只有一个有效绑定时自动选中，多个绑定时必须显式传 `binding`（绑定名或 workspaceId），先调用 `remote_bindings` 查看列表，不会静默择一；Codex 使用 `ssh-workspace-*`，AGY 使用 `<插件名>_workspace`，各绑定独立。旧 AGY 项目可用 `inspect` 后 `update` 原 `clients`（带 revision）原位刷新注册；插件名过长时缩为 `ssh-` 加 13 位标识，原目录和 hook 命名空间不变。重复 setup 同一绑定幂等；同名改目标返回 SETUP_CONFLICT。
+- 每个绑定各自选择连接、默认执行目录与状态目录（`localStateDir`），任务登记与恢复按绑定 identity 隔离。两端插件按工作区发现本宿主可见的 `.ssh-mcp-workspace*.json`：只有一个有效绑定时自动选中，多个绑定时必须显式传 `binding`（绑定名或 workspaceId），先调用 `remote_bindings` 查看列表，不会静默择一；项目模式 Codex 使用 `ssh-workspace-*`，AGY 使用 `<插件名>_workspace`，各绑定独立。旧 AGY 项目可用 `inspect` 后 `update` 原 `clients`（带 revision）原位刷新注册；插件名过长时缩为 `ssh-` 加 13 位标识，原目录和 hook 命名空间不变。重复 setup 同一绑定幂等；同名改目标返回 SETUP_CONFLICT。
 - ZCode 插件恢复提示与旧工作区恢复上下文都会标明绑定名、连接名、远端工程根与目录边界模式，避免 Agent 混用目标；插件模式任务/事件/传输按会话与绑定作用域隔离。
 - 文件工具的目录边界默认 `restricted`：受保护读写/查找/搜索只能访问 remoteRoot 内路径。仅当用户明确表示不限制目录时，Agent 才以 `directoryScope: "unrestricted"` 记录；该选择只解除目录边界，readToken、已读区间、外部变更检查与截断保护不变，SSH 配置中显式的 `allowedRemotePaths` 继续作为交集限制生效。未填写一律视为 restricted，不隐式放开。
 - 无边界绑定仍需 remoteRoot 作为默认执行目录与相对路径基点，建议填远端 home（如 `/home/user`）；不使用 `~` 记号。
 - 显式同名 workspaceId 的两个绑定会在 MCP 服务名上冲突并被拒绝；旧无名绑定的 workspaceId 算法不变，已有任务归属不受影响。
 
-已知边界：无边界绑定的搜索从 `/` 等挂载点根开始时，`/proc`、`/sys` 下的伪文件（如 environ、cmdline）同样会被扫描命中——这与文件工具可直读任意路径的 unrestricted 语义一致；如不希望搜索噪声，把搜索路径收窄到具体目录。手工运行 `build/cli/recovery.js` 不带 `--workspace` 时只向上寻找旧无名 profile，命名绑定依赖 setup 登记的显式钩子参数。新版生成的 profile 含 `bindingName`/`directoryScope` 字段，旧版本程序回退后不识别（解析报错）；回退需删除对应 profile 并重新 setup。
+已知边界：无边界绑定的搜索从 `/` 等挂载点根开始时，`/proc`、`/sys` 下的伪文件（如 environ、cmdline）同样会被扫描命中——这与文件工具可直读任意路径的 unrestricted 语义一致；如不希望搜索噪声，把搜索路径收窄到具体目录。手工运行 `build/cli/recovery.js` 不带 `--workspace` 时只向上寻找旧无名 profile，命名绑定依赖 setup 登记的显式钩子参数。新版生成的 profile 含 `bindingName`/`directoryScope` 字段，旧版本程序回退后不识别（解析报错）；无法证明兼容时停止回退，保留配置与最新状态。
 
 ### 调整已有绑定（inspect / update）
 
@@ -99,7 +111,7 @@ setup 服务还支持 `--config-file <本机 SSH JSON 路径>` 启动参数，�
 
 > 请用 remote_setup 的 action=inspect 查看这个项目的绑定配置和 revision，然后按我要调整的字段执行 action=update。
 
-- `action: "inspect"`（提供 `localRoot`，多绑定时加 `bindingName`）返回脱敏配置、生效策略（含默认值）、凭据来源说明和 `revision`。凭据永不回显，inspect 不连接 SSH。
+- `action: "inspect"`（插件省略 `localRoot`，独立入口需提供，多绑定时加 `bindingName`）返回脱敏配置、生效策略（含默认值）、凭据来源说明和 `revision`。凭据永不回显，inspect 不连接 SSH。
 - `action: "update"` 必须带上 inspect 返回的 `revision`：只改显式提供的字段，其余原样保留；revision 过期或配置已被并发修改会返回 SETUP_CONFLICT，重新 inspect 后再试。
 - 可更新字段：`policy`（组内深合并，见下表）、`directoryScope`、`pythonPath`、`clients`、`sessionStart`。首次配置同样支持这些字段。
 - 服务器连接、认证、remoteRoot、remoteStateDir、localStateDir、workspaceId 属身份字段，update 显式修改即拒绝（SETUP_IDENTITY_LOCKED）：换目标请用新 `bindingName` 新建绑定，旧绑定保留到任务和状态清理完成。
@@ -128,13 +140,13 @@ policy 组与默认值（未写的字段按默认生效）：
 
 ### 会话开始时加载规则和技能
 
-对现有绑定先 inspect，再携带 revision 更新 `clients: ["zcode", "codex"]` 和 `sessionStart: { enabled: true }`。每个绑定独立保存；省略 clients 保持 ZCode 默认，省略开关默认关闭。关闭用 `sessionStart: { enabled: false }`，其余预算字段保留。
+对现有绑定先 inspect，再携带 revision 更新 `clients: ["zcode", "codex"]` 和 `sessionStart: { enabled: true }`。每个绑定独立保存；更新省略 clients 保持原值，省略开关默认关闭。关闭用 `sessionStart: { enabled: false }`，其余预算字段保留。
 
 各宿主均读取远端根 `AGENTS.md` 与 `.agents/skills`；ZCode 额外读取 `.zcode/skills`，不支持 `.codex/skills`。技能只访问入口 `SKILL.md`，注入名称、描述、远端路径和按需读取引导，使用前仍需读取正文，不预读引用文件。可配总读取等待 `timeoutMs`（默认 5000）和注入大小 `maxBytes`（默认 8192）。缺失与失败可见，超限或超时不会静默注入半份规则。
 
 约定 `sessionStart: { enabled: true, maxBytes: 0, timeoutMs: 10000 }` 表示取消本程序的大小限制，以 10 秒约束整批远端拉取，超时返回 `CONTEXT_TIMEOUT` 并跳过全部已拉取内容。宿主输出限制继续适用；ZCode 插件 `SessionStart` hook 复用该开关，多绑定合并输出总预算 16 KiB，超过截断并提示用 `remote_read`/`remote_list` 读取完整内容；ZCode 真实 4.2.1 输出接收仍待人工验收。详见 [会话注入说明](session-start-context.md)。
 
-新配置在下一次 SessionStart 生效，旧对话中已注入的内容不会撤回。ZCode 插件模式由插件级 `SessionStart` hook 注入，不需要项目 hook 信任（真实 ZCode Desktop 4.2.1 行为待人工验收；旧项目 hook 路径仅保留给未迁移旧项目）。Codex 接入后需重开项目并信任项目配置与钩子（`/hooks`）；AGY 在项目重开或新开会话后自动发现工作区插件。详见 [范围、协议与验收](session-start-context.md)。
+新配置在下一次 SessionStart 生效，旧对话中已注入的内容不会撤回。ZCode 插件模式由插件级 `SessionStart` hook 注入，不需要项目 hook 信任（真实 ZCode Desktop 4.2.1 行为待人工验收；旧项目 hook 路径仅保留给未迁移旧项目）。Codex 需审阅插件钩子，项目模式另需信任项目配置（`/hooks`）；AGY 在项目重开或新开会话后自动发现工作区插件。详见 [范围、协议与验收](session-start-context.md)。
 
 ### 移除绑定（remove）
 
@@ -142,7 +154,7 @@ policy 组与默认值（未写的字段按默认生效）：
 
 > 请用 remote_setup 的 action=inspect 拿到这个绑定的 revision，然后执行 action=remove 移除它。
 
-- `action: "remove"`（提供 `localRoot` 与 `revision`，多绑定时加 `bindingName`）摘除该绑定的全部本地接入痕迹：属于该绑定的旧 ZCode 项目 MCP/恢复钩子（先摘钩子再删 profile，避免恢复钩子带悬空参数运行）、Codex/AGY 工作区条目、profile 文件、setup 生成的 `.ssh-mcp-connection[.<绑定名>].json`，以及本机 identity 状态目录。ZCode 插件模式没有项目 hook/MCP 条目，删除 profile 后插件全局 MCP 自动不再发现该绑定。整个过程零 SSH 连接。
+- `action: "remove"`（提供 `revision`，独立入口另传 `localRoot`，多绑定时加 `bindingName`）摘除该绑定的全部本地接入痕迹：属于该绑定的旧 ZCode 项目 MCP/恢复钩子（先摘钩子再删 profile，避免恢复钩子带悬空参数运行）、Codex/AGY 工作区条目、profile 文件、setup 生成的 `.ssh-mcp-connection[.<绑定名>].json`，以及本机 identity 状态目录。ZCode 插件模式没有项目 hook/MCP 条目，删除 profile 后插件全局 MCP 自动不再发现该绑定。整个过程零 SSH 连接。
 - **硬拒绝**：该绑定存在任何未确认任务或传输时返回 SETUP_PENDING_OPERATIONS（按绑定全量统计，不限当前对话），没有 force 参数；先逐个 ack/cancel 清完再移除。
 - **外科手术边界**：只摘自己的条目，其他绑定与用户自有的 MCP/钩子不受影响；`.zcode/config.json` 摘空后的空节点原样保留；外部引用的 `sshConfigFile` 永不删除。ZCode 插件模式不写项目 ZCode 配置，因此不会因移除产生项目 ZCode 配置变更。
 - **存量文档**：仅当移除的是最后一个绑定（config 中不再有 `ssh-workspace-*` 服务）时，才复用 #31 的匹配逻辑回收仍与已知生成文本一致的 AGENTS.md / CLAUDE.md / SSH-WORKSPACE-GUIDE.md 并报告；用户改过的保留。
@@ -150,7 +162,7 @@ policy 组与默认值（未写的字段按默认生效）：
 - **移除前与中断后**：先关闭仍在使用该绑定的会话与 MCP 服务（重开本项目即可），避免移除期间新建的任务/传输登记被连带删除或成为孤儿。profile 删除后若清理步骤失败或进程中断，remove 无法重跑，按返回报告中的路径（connectionFile、localStateDir、legacyDocs）手工删除残留。
 - 返回 `remoteStateDir` 与各步骤结果；若 profile 曾提交进 git，删除后由用户自行提交，remove 不执行任何 git 命令。
 
-### 手工入口（保留兼容，Codex/AGY/旧项目或离线包）
+### 手工入口（保留兼容，项目模式 Codex/AGY/旧项目或离线包）
 
 ZCode 插件模式不需要手写 profile，也不再生成本机 markdown；以下入口主要供 Codex/AGY、离线包或旧项目手工配置与排障。在本机为一个远端项目建立专用目录，例如 `D:\RemoteWork\example`。该目录保存接入配置和本机输出，Linux 源码不会自动同步到这里。
 
@@ -186,7 +198,7 @@ node scripts/setup-workspace.mjs --workspace D:/RemoteWork/example/.ssh-mcp-work
 node scripts/setup-workspace.mjs --workspace D:/RemoteWork/example/.ssh-mcp-workspace.json --remove --revision <预览返回的revision>
 ```
 
-用 ZCode 打开该本机目录时：ZCode 插件模式使用插件全局 MCP 与插件级 hook，不需要项目级恢复钩子或项目钩子信任；Codex/AGY 或尚未迁移的旧项目才使用各自项目级恢复钩子/工作区插件，Codex 首次需在项目中信任配置与钩子，旧 ZCode 项目如仍有项目 hook 则保留到 `migrate_zcode` 清理。全局配置不被修改。官方文件路径说明见 [MCP 配置](https://zcode.z.ai/en/docs/mcp-services)，钩子输入与来源见 [Hooks](https://zcode.z.ai/en/docs/hooks)。
+用 ZCode 打开该本机目录时：ZCode 插件模式使用插件全局 MCP 与插件级 hook，不需要项目级恢复钩子或项目钩子信任；项目模式 Codex/AGY 或尚未迁移的旧项目才使用各自项目级恢复钩子/工作区插件，Codex 首次需在项目中信任配置与钩子，旧 ZCode 项目如仍有项目 hook 则保留到 `migrate_zcode` 清理。全局配置不被修改。官方文件路径说明见 [MCP 配置](https://zcode.z.ai/en/docs/mcp-services)，钩子输入与来源见 [Hooks](https://zcode.z.ai/en/docs/hooks)。
 
 可先诊断连接：
 
@@ -198,14 +210,14 @@ node build/cli/job.js doctor --workspace D:/RemoteWork/example/.ssh-mcp-workspac
 
 ## Agent 日常工作
 
-### ZCode 插件模式与旧工作区差异
+### 两端插件与旧工作区差异
 
-- ZCode 插件全局工作区 MCP（`ssh-mcp-workspace`）暴露 `remote_bash`、`remote_bindings`、`remote_service`、`remote_help` 与受保护文件/任务/传输工具；会话身份默认由请求 `_meta.session_id` 推断（含子代理，不读取 `root_session_id`），`sessionId` 仅在宿主未提供时补充，冲突会被拒绝。旧工作区 MCP（Codex/AGY/未迁移旧项目）继续要求恢复钩子提供的真实 `sessionId`。
+- 两端插件拒绝 `sessionId` 参数。ZCode 核对当前会话与工作区的两份请求上下文；Codex 按线程、回合、工具调用和工具名逐一配对。切换项目请开新会话，不能借用父会话。只有旧 `--workspace` 入口继续传恢复钩子提供的真实 `sessionId`。
 - ZCode 远端命令统一使用 `remote_bash`（第一参数 `intent`，第二参数 `command`）：登记并启动持久任务后立即返回 `jobId` 与 `state=starting`，不阻塞主回合，不写观察进程；共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒。处理结果后 `remote_ack`（多项 `jobIds` 批量），`remote_wait` 仅作最多 10 秒短观察。
 - 多绑定用 `remote_bindings` 查看列表，需要选择的工具传 `binding`（绑定名或 workspaceId）；`remote_service` 只读查询服务 `status`/`list`，服务写操作只经 CLI `ssh-mcp-job service ensure|status|list|stop|reap`。
 - 插件 `Stop`/`UserPromptSubmit` hook 在有待处理任务/登记/事件/传输时 ensure 共享服务；`UserPromptSubmit` 离线注入恢复上下文（不连 SSH）；`SessionStart` 复用 `sessionStart` 开关默认关闭。
 - 传输驱动由共享服务托管（`remote_upload`/`remote_download` start 只登记返回 `preparing`），传输不进入扩展唤醒完成事件账本；处理终态后 `ack`。
-- 以下各节的文件保护、传输事务、维护与边界规则对 ZCode 插件模式与旧工作区 MCP 同样适用；命令/恢复的宿主差异已分别注明。
+- 以下各节的文件保护、传输事务、维护与边界规则对 两端插件与旧工作区 MCP 同样适用；命令/恢复的宿主差异已分别注明。
 
 ### 指定读取区间与截断保护
 
@@ -213,7 +225,6 @@ node build/cli/job.js doctor --workspace D:/RemoteWork/example/.ssh-mcp-workspac
 
 ```json
 {
-  "sessionId": "{{恢复钩子提供的真实对话标识；ZCode 插件模式可省略}}",
   "path": "src/example.py",
   "fromLine": 100,
   "toLine": 150,
@@ -230,8 +241,8 @@ node build/cli/job.js doctor --workspace D:/RemoteWork/example/.ssh-mcp-workspac
 
 `remote_move` / `remote_delete` / `remote_mkdir` / `remote_rmdir` 已移除（ADR 0007 / #20）。这些操作通过远端 Shell 完成：
 
-- ZCode 插件模式使用 `remote_bash`（`intent` 说明目的，`command` 为 `mv`、`rm`、`mkdir`、`rmdir` 等命令），由共享服务观察并在完成后唤醒确认。
-- 旧工作区/Codex/AGY/自动化使用 job CLI（CLI 自动 ensure 共享服务）：
+- 两端插件使用 `remote_bash`（`intent` 说明目的，`command` 为 `mv`、`rm`、`mkdir`、`rmdir` 等命令），由共享服务观察，回原会话核实并确认。
+- 旧工作区/项目模式 Codex/AGY/自动化使用 job CLI（CLI 自动 ensure 共享服务）：
 
 ```text
 node <安装目录>/build/cli/job.js run --workspace <配置文件> --session <会话标识> --command "mv old/name new/name"
@@ -278,26 +289,25 @@ node <安装目录>/build/cli/job.js run --workspace <配置文件> --session <�
 
 `remote_upload` 使用默认 1 MiB 分块与两端 SHA-256，文件字节不经模型。当前 MCP `action=start` 先验证本机路径与源元数据，持久化编号，然后快速返回 `state=preparing` 与 `transferId`；摘要、远端登记和后台传输由共享等待服务托管的后台驱动完成（不是 MCP 派生的独立驱动），服务不可用时保留持久登记待插件 hook/CLI ensure 接管。启动调用不触发在线维护，也不等待全文传完。
 
-- ZCode 插件模式用对应工具的 `action=status`/`ack`，或按需用 CLI `transfer wait`（CLI 自动 ensure 共享服务，按当前宿主命令工具等待）；旧工作区/Codex/AGY 按恢复钩子与宿主后台流程使用 CLI。MCP `status` 返回本机登记/驱动快照（`observation=local-driver-snapshot`），包括状态、已确认偏移与摘要；`completed` 结果要求确认。传输不进入扩展唤醒完成事件账本。
-- 网络中断时保留原编号与已确认数据。`driverRunning=false`、`resumeRequired=true` 表示需要接回；`resume` 或 `transfer wait` 会重启/接回原驱动（服务托管）。源文件在首次本机登记后变化则拒绝，不混合版本。
+- 两端插件在原宿主、原会话和原绑定用 `remote_upload` 的 `action=status` 查询，处理终态后用 `action=ack` 确认。MCP `status` 返回本机登记/驱动快照（`observation=local-driver-snapshot`），包括状态、已确认偏移与摘要；`completed` 结果要求确认。传输不进入扩展唤醒完成事件账本。
+- 网络中断时保留原编号与已确认数据。`driverRunning=false`、`resumeRequired=true` 表示需要接回；用原工具执行 `action=resume` 会重启/接回原驱动（服务托管）。源文件在首次本机登记后变化则拒绝，不混合版本。
 - Windows 状态文件替换在有限重试后仍被拒绝时，新驱动报告 `paused`，保留原编号和数据，返回 `error`、`diagnosticLog` 与 `retryAfter`。解除访问问题后按原编号接回；暂停不能 ack，CLI 等待返回 `transfer-wait-paused`（退出码 1）。实际目标发布拒绝及其他 I/O 错误仍为终态失败。
 - `resumeAttempted` 表示本次是否派发新驱动，不表示已完成新的传输。对 `failed` 调用 resume 只返回已保存的失败结果，明确没有开始新尝试；重复错误和同一临时文件名不能证明仍在占用。
-- MCP 错误响应保留已有编号；后台错误在登记的 `error` 字段中可查。编号丢失时用 `remote_transfer_pending` 或 CLI `transfer pending`，不再 start。
+- MCP 错误响应保留已有编号；后台错误在登记的 `error` 字段中可查。编号丢失时用 `remote_transfer_pending` 离线查找，不再 start。
 - `action=status` 不启动驱动，也不确认结果；本机登记列表属于快照，不等于实时远端状态。
 - 覆盖已有远端目标须先 `remote_read metadataOnly` 拿版本，再带 `overwrite=true` 与 `expectedVersion`；默认目标必须不存在。
 - 新传输的 `action=cancel` 可先返回 `cancelling`，只表示请求已保存；待驱动确认 `cancelled` / `completed` 后才算取消流程结束。未提交数据按原停止核实契约回收，已完成的提交不回滚，unknown 不猜。旧同步记录保留原取消行为。
 - `action=ack` 在检查并处理完终态结果后确认消费（与 status 分离；`unknown` 结果不可确认）。
 
-命令任务的 `remote_cancel` 使用 `jobId`，传输取消使用对应 `remote_upload` / `remote_download` 的 `action=cancel` 和 `transferId`。切换传输通道前先确认原驱动已停止；ack 不负责取消。
+命令任务的 `remote_cancel` 使用 `jobId`，传输取消使用对应 `remote_upload` / `remote_download` 的 `action=cancel` 和 `transferId`。取消后仍需核实原驱动已停止；ack 不负责取消。
 
 ### 下载大文件（可续传传输事务）
 
 `remote_download` 的远端源绑定 `m1-` 观察版本，每块校验并持久化后才确认，全文摘要匹配后原子提交。**不签发 readToken**，下载不授予已读范围。MCP `start` 同样先返回 `preparing` 与本机持久编号，远端摘要由共享服务托管的后台驱动准备。
 
-- 准备期 `totalBytesKnown=false`，总量暂未知；登记远端源后变为 true。按原编号用 MCP `status`/ack 或 CLI `transfer wait` 获取终态与摘要。
+- 准备期 `totalBytesKnown=false`，总量暂未知；登记远端源后变为 true。在原会话用 `remote_download` 携原编号查 `action=status` 获取终态与摘要，处理后再 `action=ack`。
 - 未 completed 前的 `sha256` 是预期源文件摘要，不能证明接收文件已经完成整文件校验；须核对完成状态、总大小与回执。Windows 状态保存暂停及旧失败快照语义与上传一致，详见 [状态文件访问失败修复](windows-transfer-state.md)。
-- 新驱动被中断后通过 `resume` 或 `transfer wait` 接回；接收临时文件与块清单持久化在本机，恢复时先重校验，只补未确认数据。
-- 断线或本机进程退出后，同样以 resume 接回；错误响应携带 `transferId`。
+- 断线、驱动中断或本机进程退出后，在原会话用 `remote_download` 的 `action=resume` 接回原 `transferId`。接收临时文件与块清单持久化在本机，恢复时先重校验，只补未确认数据。
 - 远端源文件在传输期间变化（`m1-` 版本不符）则拒绝原传输并置 `failed`（`TRANSFER_SOURCE_CHANGED`），需重新 start。
 - 本机目标默认必须不存在；覆盖须带 `overwrite=true` 与本机目标观察版本 `l1-<size>:<mtimeMs>`（首次拒绝的 `FILE_CONFLICT` 消息会给出该值），提交前复核，目标变化拒绝覆盖。
 - 本机磁盘写满（`STORAGE_FULL`）时清理接收临时文件后可重试，续传从零开始。
@@ -307,7 +317,11 @@ node <安装目录>/build/cli/job.js run --workspace <配置文件> --session <�
 
 ### 传输的后台等待与恢复（#15/#69）
 
-大文件传输的后台体验与任务同模式：durable `transferId` 跨进程有效；后台驱动由每用户单例共享等待服务托管，**不再由 MCP 或 CLI 派生独立驱动进程**，服务停止/崩溃后可从已确认偏移续传。传输不写入扩展唤醒完成事件账本。
+插件的 `transferId` 跨进程有效，但不能跨宿主或会话使用。后台驱动由共享等待服务托管，服务停止或崩溃后可从已确认偏移续传。传输不触发任务唤醒。
+
+**插件编号**：回到发起传输的宿主、原会话和原绑定，用 `remote_transfer_pending` 找回编号，按方向用 `remote_upload` 或 `remote_download` 查询 `status`、按需 `resume`。若共享服务未运行，可在同版离线包根执行 `node build/cli/job.js service ensure`，再回插件接续。即使指定相同会话标识，CLI 也不能接管插件编号（`TRANSFER_SCOPE_MISMATCH`）。
+
+**CLI 编号和无宿主归属的旧编号**：仅这两类传输使用以下 CLI 命令。
 
 ```text
 node <安装目录>/build/cli/job.js transfer start --direction download --remote <远端源> --local <本机目标> --workspace <配置文件> --session <会话标识> [--budget <毫秒>]
@@ -317,19 +331,35 @@ node <安装目录>/build/cli/job.js transfer pending --workspace <配置文件>
 ```
 
 - CLI `transfer start|wait|status|resume|cancel|ack` 均为共享服务客户端，服务未运行时自动 ensure；`transfer pending` 保持离线读取本机登记，不创建服务状态。`transfer start` 输出 `transfer-started`（未结束）或 `transfer-result`（终态），默认 55 秒 budget 是步骤间检查的软预算，前置摘要/登记及在途 SSH 交换可越过它，不是客户端等待时限。
-- ZCode 插件模式：`remote_upload`/`remote_download` 的 start 只持久登记并返回 `preparing`/`transferId`，服务托管驱动；`Stop`/`UserPromptSubmit` 离线发现待接管传输后写入服务登记并 ensure 服务；用对应工具 `action=status/resume/ack` 或按需用当前宿主命令工具运行 CLI `transfer wait` 获取结果。传输完成后不会触发扩展唤醒，需显式读取终态并 ack。 同一个后台驱动连续持有执行权时，逐块记录进度，不因前台 55 秒预算重新校验整个前缀；断线恢复或接管仍执行恢复校验。
-- Codex/AGY/旧项目：按恢复钩子与当前宿主后台流程运行同一 CLI（Codex 命令会话续读、AGY `run_command`/`manage_task`、旧 ZCode 原生后台 Shell）；CLI 自动接入服务，结果格式与退出码保持兼容。
+- 同一个后台驱动连续持有执行权时，逐块记录进度，不因前台 55 秒预算重新校验整个前缀；断线恢复或接管仍执行恢复校验。
+- 项目模式 Codex/AGY/旧项目：按恢复钩子与当前宿主后台流程运行同一 CLI（Codex 命令会话续读、AGY `run_command`/`manage_task`、旧 ZCode 原生后台 Shell）；CLI 自动接入服务，结果格式与退出码保持兼容。
 - `transfer wait` 静默驱动/等待至终态，**期间不输出块级进度**，只在完成/失败/取消时输出一行 `transfer-result`（含 `acknowledgementRequired`；暂停输出 `transfer-wait-paused`）；`--wait-timeout` 到点输出 `transfer-wait-paused` 并以 0 退出（durable 进度保留，服务继续或可重新 wait 接续）。断线按有界退避重试。
 - 等待客户端被结束不取消传输；MCP 进程、会话去激活或本机服务重启后，用同一 `transferId` 重挂/接续即可继续（只重传未确认数据），服务崩溃恢复/停止不重传已确认块。
-- 继续原对话时，ZCode 插件 `UserPromptSubmit` 提示与旧恢复钩子都会列出同会话未确认传输（离线读取本机登记），给出接续/重挂指引；不要对同一目标重新 start 创建新传输。
-- 传输结果同样保持 pending 直到显式 `transfer ack`（或 MCP `action=ack`）；cancelled 结果也需要确认消费。`paused` 不能 ack；`unknown` 不可确认且不自动猜测。
+- 继续原对话时，两端插件 `UserPromptSubmit` 提示与旧恢复钩子都会列出同会话未确认传输（离线读取本机登记），给出接续/重挂指引；不要对同一目标重新 start 创建新传输。
+- 传输结果同样保持 pending 直到在原入口确认（插件用对应工具的 `action=ack`，CLI 用 `transfer ack`）；cancelled 结果也需要确认消费。`paused` 不能 ack；`unknown` 不可确认且不自动猜测。
 - MCP 终态结果包含 `acknowledgementRequired=true` 与具体 `nextAction`；运行中及 unknown 不可确认。`remote_transfer_pending` 按会话分页（每页 50 条），不连接 SSH 或触发维护。 传输确认最多等待 25 秒；收到 `ACK_OUTCOME_UNKNOWN` 时先查 `remote_transfer_pending`，仅对仍待确认且已核实的原 `transferId` 重试确认。
 - 服务崩溃/停止后 `service reap` 清理陈旧驱动与失效登记，但不误杀存活托管驱动/服务、不删除可恢复记录（含 paused 元数据）；核对启动时间/命令行防止 PID 复用误杀。
 - 本机源/目标须处于工作区或 `allowedLocalPaths`；不自动允许 `%TEMP%`。GNU tar 的 Windows 归档路径使用 `/c/...` 等 MSYS 路径或 `--force-local`，该规则不泛化到其他 tar 实现。
 
 ### 后台任务
 
-ZCode 插件模式（推荐）：
+<a id="codex-wake"></a>
+
+#### Codex 插件：默认被动恢复，可选本机实验提醒
+
+`remote_bash` 返回 jobId 后，回原线程用 `remote_pending` 查结果，核对 `remote_status`、`remote_output` 后再 `remote_ack`。传输用原 transferId 分别 status/ack，不触发任务提醒。
+
+通知默认关闭，独立于 sessionStart。用户本人在同一账户和 `CODEX_HOME` 下从离线包根运行下列命令，按绑定选择一条；先用插件 `remote_setup` 的 inspect 核对 profilePath 和 codexWake。开启必须使用项目外可信 CLI 并在交互终端核对目标、输入随机确认码。不要由 Agent 代办。更新绑定、连接库或 CLI 后重新检查，失效需重新授权。
+
+```powershell
+.\runtime\node.exe build/cli/codex-wake.js status --profile "<绑定文件绝对路径>"
+.\runtime\node.exe build/cli/codex-wake.js enable --profile "<绑定文件绝对路径>" --cli "<可信 codex.exe 绝对路径>"
+.\runtime\node.exe build/cli/codex-wake.js disable --profile "<绑定文件绝对路径>"
+```
+
+实验接口向原线程排入用户角色消息，可能消耗模型额度，可能等到下次打开才执行。服务仅在本机读取回合摘要，可能接触同页其他消息，不保存、打印或外发正文。只有消息 ID 唯一对应已完成回合才允许下一批；异常即暂停，不用 CLI 重投，Stop、任务确认或退出码不算消费回执。关闭不保证撤回已入队消息，通知不等于操作授权。
+
+#### ZCode 插件
 
 - 直接调用 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId` 与 `state=starting`；主回合不被等待占用，不需要 ZCode 原生后台 Shell，也不需要 `ssh-mcp-job run` 等待器。返回中的 `registration` 显示 inbox/服务登记状态；失败 warning 不丢失 `jobId`。
 - 启动调用最多等 25 秒，不限制任务运行时长。`START_NOT_SENT` 表示未发送启动请求；`START_UNCONFIRMED` 表示已发送但尚未核实，请用原 `jobId` 查 `remote_status`，不要重新运行命令。若宿主取消后没有收到编号，先查原会话的 `remote_pending`。
@@ -338,10 +368,10 @@ ZCode 插件模式（推荐）：
 - `remote_wait` 仅观察状态和日志长度，不取日志正文。需要查看输出时用 `remote_output`，从你上次实际读取的位置继续；等待结束不等于日志已读。
 - 共享等待服务观察命令任务并持久化完成事件。扩展通过会话摘要确认空闲后发一条短唤醒，按宿主返回的操作编号追踪。排队、运行和等待审批期间不再发送；Stop、任务确认和超时均不能证明提醒结束。状态不明时等待下次 Prompt 恢复。
 - 全局 `UserPromptSubmit` 钩子从本机账本读取本会话的结果，按绑定和任务编号去重，失败优先、同类最新优先。完成结果、未完成任务和传输合计最多 10 条，整个提示最多 8 KiB。其余只报数量，按绑定查 `remote_pending`、`remote_service action=list` 或 `remote_transfer_pending`。若主动唤醒未附摘要，也用这些工具查询。[同会话唤醒规则](wake-single-flight.md)
-- 收到唤醒后核对状态、读取日志并处理结果，再调用 `remote_ack`；一次处理多项结果时用 `sessionId` 和 `jobIds`（1–50 个编号）批量确认。`remote_pending` 可离线查看本会话未确认任务；`remote_service` 只读查看服务观察摘要。
+- 收到唤醒后核对状态、读取日志并处理结果，再调用 `remote_ack`；一次处理多项结果时用 `jobIds`（1–50 个编号）批量确认。`remote_pending` 可离线查看本会话未确认任务；`remote_service` 只读查看服务观察摘要。
 - 未授权 `sessions.write`、扩展离线或会话不可达时，事件在账本中按有界退避后转 `deferred` 待恢复，不无限占用空闲租约，也不转发其他会话；`UserPromptSubmit` 恢复提示与 `remote_pending` 接管。冷会话是否自动拉起新轮待真实 4.2.1 实测。
 
-旧工作区/Codex/AGY/自动化：
+旧工作区/项目模式 Codex/AGY/自动化：
 
 - 使用恢复钩子提供的真实 `sessionId`、工作区根与 job CLI 入口运行 `run`/`wait`；CLI 自动 ensure 共享等待服务并作为客户端等待（不再有每任务本地轮询等待器）。按当前宿主后台流程运行：Codex 命令会话续读，AGY `run_command` 异步通知与 `manage_task`，旧 ZCode 工作区原生后台 Shell（仅在未迁移旧项目中）。仅在命令末尾加 `&` 不提供原对话完成跟进。
 
@@ -372,7 +402,8 @@ node <安装目录>/build/cli/job.js run --workspace <配置文件> --session <�
 
 - SSH 断开时，共享等待服务退避重试（任务 500ms–8s），状态记录连接不可用与最近接触时间；远端任务继续。
 - ZCode 插件模式：ZCode 退出、会话去激活（>10 分钟）或 MCP 进程关闭时，共享等待服务仍可继续观察任务并写完成事件账本；扩展在线且确认空闲时唤醒原会话，已去激活/冷会话是否拉起新轮待真实 4.2.1 实测。重新进入原对话时，`UserPromptSubmit` 插件 hook 离线注入真实会话标识、绑定、未确认任务/完成事件/待处理传输与服务状态；按原 `jobId` 查询或接续，不要重新执行原命令；未自动唤醒的事件由恢复提示/`remote_pending` 接管。
-- 旧工作区/Codex/AGY：恢复钩子继续提供真实对话标识与待处理任务/传输；用原 `jobId` 执行 `wait` 接回任务，不能再次 run 原命令。CLI 自动 ensure 服务。
+- Codex 插件：在相同 Codex 家目录重开原线程，用 `remote_pending`、`remote_transfer_pending` 核对待处理结果；不要把通知排队视为任务确认。
+- 旧工作区/项目模式 Codex/AGY：恢复钩子继续提供真实对话标识与待处理任务/传输；用原 `jobId` 执行 `wait` 接回任务，不能再次 run 原命令。CLI 自动 ensure 服务。
 - 服务崩溃/被杀：下一个 ensure/CLI 重新拉起；启动时从 inbox、任务记录、事件账本与传输登记恢复，不重复执行远端命令、不重复生成完成事件、不重传已确认传输块；未知投递/结果不自动重发。
 - 启动确认丢失时，服务/CLI 以原编号和原参数核对远端记录。已有执行意图不重跑，无法确认时返回 unknown。
 - 原对话不再使用时，结果仍保留在账本/登记中。首版不自动检测会话是否已删除，也不把结果转发给其他会话；可用配置对应的本机登记目录核查归属。ZCode 插件模式的扩展冷会话唤醒尚未真实验证，不能据此承诺“仅启动 ZCode 自动唤醒原对话”。
@@ -431,6 +462,8 @@ node build/cli/job.js cleanup --workspace <配置文件> --session manual-mainte
 npm.cmd run package:offline -- --output D:/Packages/ssh-mcp-windows-preview --market-output D:/Packages/zcode-preview
 ```
 
-离线目录根是本地市场，含 Windows Node、独立入口所需生产依赖、文档和 `MANIFEST.json`。ZCode 仅缓存 `plugins/ssh-mcp-server/`。保留解压目录，升级时备份旧目录并将新版放到原路径，避免覆盖混装。指定 `--market-output` 时，另一个目录只保存同一插件的原生 ZIP 与在线市场候选清单，不能作为本地市场使用。
+一个构建生成包根 ZCode 市场、`codex-market` 本地市场、便携 Node、独立入口及生产依赖和 `MANIFEST.json`。`--market-output` 的另一个目录只保存同一 ZCode 插件的原生 ZIP 与在线市场候选清单，不是本地市场。离线验证与同版资产发布前不切换在线市场。发布前核对 package.json、package-lock.json、ZCode 清单和根市场条目；Codex 清单从 package.json 生成。以下检查取代旧发布技能和 v4 验收单的 ZCode 双 MCP 要求。各宿主隔离安装后核对插件清单、release.json 与握手版本、一个 MCP、一个 setup 技能、三个本端钩子及实际 tools/list：旧 20 项加 remote_setup，21 项唯一、参数与注解符合约定，完整数组各 ≤20,480 B。
 
 找不到 ZCode 时，使用 `runtime/node.exe scripts/zcode-offline.mjs --desktop "D:/Apps/ZCode/ZCode.exe"` 预览，再加 `--install --launch` 确认安装并启动。若现有市场来源不同、插件被禁用或版本更高，请先核对原安装，脚本不会自动替换。Codex、AGY 或旧项目仍可用 `runtime/node.exe scripts/setup-workspace.mjs ... --apply` 生成路径。Linux 端需要已有 Python 3.6+。
+
+升级与回退按 [README 第 8 节](../../README.md) 排空、停写、备份，共用状态的插件、服务和 CLI 必须匹配。旧版不能识别新记录或有新增任务时，保留新版和最新状态按原编号恢复，不能用旧快照覆盖。
