@@ -124,6 +124,38 @@ RemoteAgentClient.prototype.call = async function (action, request, options) {
 };`;
 }
 
+it('plugin discovery keeps cursor policy and caps both search and find before host timeout', async () => {
+  await withFixture('search-budget', async ({ root, connect }) => {
+    await writeSsh(root);
+    await writeProfile(root, '.ssh-mcp-workspace.json', profile({
+      policy: { search: { timeBudgetMs: 60000 } },
+    }));
+    const preload = await writePreload(root, genericCallPreload() + `
+const timeout = AbortSignal.timeout;
+let deadline;
+AbortSignal.timeout = ms => ms === 25000 ? (deadline = new AbortController()).signal : timeout(ms);
+const call = RemoteAgentClient.prototype.call;
+RemoteAgentClient.prototype.call = async function(action, request, options) {
+  if (request.pattern === 'hang') {
+    deadline.abort();
+    return new Promise(() => {});
+  }
+  return call.call(this, action, request, options);
+};`);
+    const client = await connect({ preload });
+    const query = (name, pattern) => client.callTool({
+      name, arguments: { pattern }, _meta: { session_id: 'session', workspace_path: root },
+    }, undefined, { timeout: 2000 });
+    for (const tool of ['remote_search', 'remote_find']) {
+      const result = parseResult(await query(tool, 'ordinary'));
+      assert.equal(result.request.scanBudgetMs, 60000);
+      assert.equal(result.request.hostBudgetMs, 20000);
+      assert.equal(result.options.timeoutMs, 25000);
+      expectError(await query(tool, 'hang'), 'SCAN_TIME_LIMIT');
+    }
+  });
+});
+
 function taskFakePreload({ logFile, failTaskStart = false } = {}) {
   return `import { appendFile } from 'node:fs/promises';
 import { RemoteAgentClient } from ${JSON.stringify(remoteClientUrl)};

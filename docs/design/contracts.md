@@ -141,10 +141,11 @@ policy 配置节 schema 与规格默认值：limits（本机/远端每工作区�
 
 ### 搜索分页与预算（2026-09-13 已实施，票据 #11）
 
-- 每页序列化结果上限 64 KiB（`limit` 条数与字节预算任一满即停，`reason=RESULT_LIMIT`）；默认扫描预算 512 MiB / 10 秒（`reason=SCAN_BYTE_LIMIT` / `SCAN_TIME_LIMIT`）。MCP 从工作区配置传送 `scanBudgetBytes` 和 `scanBudgetMs` 给远端 helper；helper 继续接受整秒字段 `scanBudgetSeconds`，等值毫秒保持既有游标身份，改变预算则返回 `STALE_CURSOR`。时间预算从候选文件列表建成并核对游标后起算，扫描字节按读取数据记账，单页最多超出一个读取块。**无单文件大小排除，200 MiB 网表可搜索**。
+- 每页序列化结果上限 64 KiB（`limit` 条数与字节预算任一满即停，`reason=RESULT_LIMIT`）；默认扫描预算 512 MiB / 10 秒（`reason=SCAN_BYTE_LIMIT` / `SCAN_TIME_LIMIT`）。MCP 从工作区配置传送 `scanBudgetBytes` 和 `scanBudgetMs` 给远端 helper；helper 继续接受整秒字段 `scanBudgetSeconds`，等值毫秒保持既有游标身份，改变预算则返回 `STALE_CURSOR`。时间预算从枚举候选文件前起算，覆盖过滤、内容扫描与外部后端排空；ZCode 全局插件的远端扫描另有 20 秒上限，绑定选定后搜索调用最多等 25 秒，保留原策略值参与游标校验，扫描字节按读取数据记账，单页最多超出一个读取块。**无单文件大小排除，200 MiB 网表可搜索**。
 - 预算或页满耗尽返回 `truncated=true`、`reason` 与 `nextCursor`，不冒充"没有匹配"；无匹配且扫完返回 `truncated=false, matches=[]`。
-- 游标（base64 JSON）绑定查询串、文件名过滤、隐藏/ignore 开关、预算参数与**候选文件列表摘要**：列表变化（目录增删文件）→ `STALE_CURSOR`，需新查询；续扫文件版本（stat 元数据哈希）变化 → `CURSOR_CONFLICT`。已扫完的文件不再重扫（按候选列表位置跳过）；当前文件按字节/行位置续扫，回退锚点保证不丢已见未留的命中，行号过滤保证不重复。跨文件目录是尽力枚举，不承诺快照。
-- 喂给扫描进程的输入流带背压（selectors 事件驱动读写，单行输出缓冲有界）；超时后强杀子进程时游标回退到最后一个已喂块，不越过被丢弃的输出。
+- 若首页在建成完整候选清单前超时，返回空的 `SCAN_TIME_LIMIT` 部分页，重启游标仅绑定当前查询条件，不记录未完成的列表。续页在枚举时再次超时，或后端超时且游标无法前进时，返回 `SCAN_TIME_LIMIT` 错误，需缩小目录或检查后端。
+- 正常续页游标（base64 JSON）绑定查询串、文件名过滤、隐藏/ignore 开关、预算参数与**候选文件列表摘要**：列表变化（目录增删文件）→ `STALE_CURSOR`，需新查询；续扫文件版本（stat 元数据哈希）变化 → `CURSOR_CONFLICT`。已扫完的文件不再重扫（按候选列表位置跳过）；当前文件按字节/行位置续扫，回退锚点保证不丢已见未留的命中，行号过滤保证不重复。跨文件目录是尽力枚举，不承诺快照。
+- 喂给扫描进程的输入流带背压（selectors 事件驱动读写，单行输出缓冲有界）；超时后强杀子进程时游标以最后返回命中为锚点；无命中时回退至本次首个未确认块，不越过被丢弃的输出。
 - 搜索结果不签发 readToken；Agent 仍须 remote_read 目标片段。
 
 **未实测边界**：上述行为已在 WSL（真 GNU grep + 假 rg/假 grep 后端）与 CentOS 7 VM（GNU grep 降级路径）自动化验证；内网离线现场已随 v2.0.0 于 2026-09-14 通过用户验收。

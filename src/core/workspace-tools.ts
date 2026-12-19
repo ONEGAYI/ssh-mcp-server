@@ -158,7 +158,8 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
   ]) register(name, description, scope({ sessionId, path: path.optional(), pattern: z.string().optional(),
     ...(name === "remote_search" ? { filePattern: z.string().optional() } : {}), limit: count, cursor: z.string().optional(),
     ...(name !== "remote_list" ? { includeHidden: z.boolean().optional(), respectGitignore: z.boolean().optional() } : {}) }),
-    ({ input, sessionId: owner, context }) => context.files.call(action, owner, input));
+    ({ input, sessionId: owner, context, signal }) =>
+      context.files.call(action, owner, input, options.bindingSchema ? signal : undefined));
   register("remote_edit", "Apply atomic exact replacements. Omit readToken for the latest file/session credential; invalid explicit tokens never fall back. Default requires a unique whole-file match; replace_all affects only non-overlapping token-covered matches. Same-session disjoint edits may rebase; conflicts require rereading. rereadRequired=true means committed: reread, do not replay. Details: remote_help.",
     scope({ sessionId, path, readToken, edits: z.array(z.object({ oldText: z.string().min(1), newText: z.string(),
       replace_all: z.boolean().default(false).describe("Replace all non-overlapping matches wholly within this token's read ranges; false requires a unique whole-file match") })).min(1).max(100) }),
