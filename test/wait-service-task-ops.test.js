@@ -1,6 +1,8 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WaitService } from '../build/services/wait-service-server.js';
@@ -222,6 +224,159 @@ const startParams = (profilePath, overrides = {}) => ({
   sessionId: 'sess-1',
   command: 'npm test',
   ...overrides,
+});
+
+async function withCodexWake(name, run, mergeMs = 120) {
+  const thread = randomUUID(), targetId = randomUUID(), calls = [];
+  let enabled = true, result = 'pending', beforeSend;
+  const codexWake = {
+    mergeMs, pollMs: 25,
+    resolve: async config => enabled && config.bindingName !== 'off'
+      ? { targetId, executable: 'stub', codexHome: 'isolated' } : undefined,
+    exchange: async (target, request, authorize) => {
+      if (request.kind === 'enqueue') await beforeSend?.();
+      if (!await authorize()) return 'revoked';
+      calls.push(request);
+      if (request.kind === 'enqueue') return 'queued';
+      if (result === 'error') throw new Error('private-dialog-body');
+      return result;
+    },
+  };
+  await withTaskService(name, async ({ root, remote, connect, stateDir }) => {
+    const home = join(root, 'codex');
+    await mkdir(home);
+    const cli = await connect();
+    const extension = await connect('extension');
+    const hook = await connect('hook');
+    async function launch(binding = 'alpha', sessionId = thread) {
+      const profilePath = await writeWorkspace(root, {
+        fileName: '.ssh-mcp-workspace.' + binding + '.json',
+        profile: { clients: ['codex'], codexIntegration: 'plugin', workspaceId: binding, bindingName: binding },
+      });
+      const config = await loadWorkspaceConfig(profilePath);
+      const origin = await taskOriginFor(config, 'codex', home);
+      const { jobId } = await cli.startTask(startParams(profilePath, { sessionId, origin }));
+      remote.complete(jobId);
+      return { jobId, profilePath, sessionId, origin };
+    }
+    const events = async () => (await readCompletionEvents({ stateDir })).events;
+    await run({ cli, extension, hook, stateDir, codexWake, thread, launch, events, calls,
+      sent: () => calls.filter(c => c.kind === 'enqueue'),
+      revoke: () => { enabled = false; }, outcome: value => { result = value; },
+      before: callback => { beforeSend = callback; } });
+  }, { observation: { codexWake } });
+}
+
+it('Codex groups enabled bindings, holds across ack and restart and releases only on exact receipt', async () => {
+  await withCodexWake('two-batches', async ({ launch, thread, events, cli, extension, sent, calls, outcome, stateDir, codexWake }) => {
+    const first = await launch();
+    const second = await launch('beta');
+    await launch('off');
+    await waitUntil(() => sent().length === 1);
+    const anchor = (await events()).find(e => e.codexWake?.clientId);
+    assert.equal(anchor.codexWake.clientId, sent()[0].clientId);
+    assert.equal(anchor.codexWake.eventIds.length, 2);
+    assert.equal(sent()[0].threadId, thread);
+    assert.deepEqual((await extension.listDeliverableEvents()).events, []);
+    await cli.taskAck(first);
+    await cli.taskAck(second);
+    await launch('later');
+    await waitUntil(() => calls.filter(c => c.kind === 'receipt').length >= 2);
+    const { CodexWakeDriver } = await import('../build/services/wait-service-codex.js');
+    const recovery = new CodexWakeDriver(stateDir, codexWake);
+    await recovery.tick(await events());
+    assert.equal(sent().length, 1);
+    outcome('completed');
+    await waitUntil(() => sent().length === 2);
+    assert.notEqual(sent()[0].clientId, sent()[1].clientId);
+    await waitUntil(async () => (await events()).filter(e => e.codexWake?.state === 'completed').length === 2);
+    assert.ok(!(await events()).find(e => e.bindingName === 'off').codexWake);
+    assert.ok(!JSON.stringify(await cli.list()).includes(sent()[0].clientId));
+  });
+});
+
+it('Codex rechecks permission after reservation before sending, and never replays', async () => {
+  await withCodexWake('revoked', async ({ launch, events, before, revoke, sent }) => {
+    before(async () => { assert.ok((await events()).some(e => e.codexWake?.state === 'reserved')); revoke(); });
+    await launch();
+    await waitUntil(async () => (await events()).some(e => e.codexWake?.reason === 'revoked'));
+    assert.equal(sent().length, 0);
+  });
+});
+
+it('Codex prompt wins before claim, query failures pause only that thread without raw errors', async () => {
+  await withCodexWake('pause', async ({ launch, events, hook, cli, sent, outcome, thread }) => {
+    const first = await launch();
+    await waitUntil(async () => (await events()).length === 1);
+    await hook.promptCovered(thread, [(await events())[0].eventId], first.origin);
+    await realDelay(190);
+    assert.equal(sent().length, 0);
+    outcome('error');
+    await launch('fail');
+    await waitUntil(async () => (await events()).some(e => e.codexWake?.state === 'paused'));
+    await launch('blocked');
+    await launch('independent', randomUUID());
+    await waitUntil(() => sent().length === 2);
+    assert.notEqual(sent()[0].threadId, sent()[1].threadId);
+    assert.ok(!JSON.stringify([await cli.list(), await events()]).includes('private-dialog-body'));
+  });
+});
+
+it('prompt between Codex reservation and enqueue suppresses that notification without wedging the next', async () => {
+  await withCodexWake('prompt-race', async ({ launch, before, events, sent, thread, hook }) => {
+    const first = await launch();
+    before(async () => {
+      before(undefined);
+      await hook.promptCovered(thread, [(await events())[0].eventId], first.origin);
+    });
+    await waitUntil(async () => (await events()).some(e => e.delivery.coveredAt));
+    await launch('next');
+    await waitUntil(() => sent().length === 1);
+    const [one, two] = await events();
+    assert.ok(one.delivery.coveredAt);
+    assert.deepEqual(two.codexWake.eventIds, [two.eventId]);
+  });
+});
+
+it('two processes claim once; losing the sender before recording its reply leaves a read-only reservation', async () => {
+  await withCodexWake('claim-race', async ({ launch, events, stateDir, codexWake }) => {
+    await launch();
+    await waitUntil(async () => (await events()).length === 1);
+    const claim = () => promisify(execFile)(process.execPath, [
+      '--input-type=module', '-e', `
+        import { CodexWakeDriver } from './build/services/wait-service-codex.js';
+        import { readCompletionEvents } from './build/services/wait-service-events.js';
+        const stateDir = process.argv[1];
+        const {events} = await readCompletionEvents({stateDir});
+        const driver = new CodexWakeDriver(stateDir, {
+          mergeMs: 0,
+          resolve: async () => ({targetId: events[0].codexWake.targetId, executable:'stub', codexHome:'temp'}),
+          exchange: async (_, request, authorize) => {
+            if (!await authorize()) throw Error('not authorized');
+            if (request.kind === 'enqueue') {
+              process.stdout.write('submitted', () => process.exit(0));
+              await new Promise(() => {});
+            }
+            return 'pending';
+          },
+        });
+        await driver.tick(events);
+      `, stateDir,
+    ], { cwd: new URL('../', import.meta.url), windowsHide: true, timeout: 10000 });
+    const results = await Promise.all([claim(), claim()]);
+    assert.deepEqual(results.map(r => r.stdout).sort(), ['', 'submitted']);
+    const [anchor] = await events();
+    assert.equal(anchor.codexWake.state, 'reserved');
+    const requests = [];
+    const { CodexWakeDriver } = await import('../build/services/wait-service-codex.js');
+    const restart = new CodexWakeDriver(stateDir, { ...codexWake, exchange: async (_, request) => {
+      requests.push(request);
+      return 'completed';
+    } });
+    await restart.tick(await events());
+    assert.deepEqual(requests, [{ kind: 'receipt', clientId: anchor.codexWake.clientId, threadId: anchor.sessionId }]);
+    assert.equal((await events())[0].codexWake.state, 'completed');
+  }, 60000);
 });
 
 it('wait protocol rejects a v1 writer before task registration', async () => {

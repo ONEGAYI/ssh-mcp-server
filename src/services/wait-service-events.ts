@@ -2,6 +2,7 @@ import { originMatchesBinding, isTaskOrigin, sameOrigin, originInScope, type Tas
 import { identityStateDirectory, loadWorkspaceConfig, type WorkspaceConfig } from "../config/workspace.js";
 import { TaskService } from "./task-service.js";
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import { open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
 import { mapStateFiles, StateFileIndex } from "./local-state-index.js";
@@ -88,7 +89,22 @@ export interface CompletionEventDelivery {
   outcome?: CompletionEventDeliveryOutcome;
 }
 
+// Codex receipts are private service state, independent of ZCode delivery and task ack.
+// Only the anchor contains the complete snapshot: a single atomic write reserves a batch.
+const candidate = z.object({ targetId: z.uuid(), observedAt: z.iso.datetime() });
+const codexWakeSchema = z.union([
+  candidate.extend({ state: z.enum(["waiting", "disabled", "notified"]) }).strict(),
+  candidate.extend({
+    state: z.enum(["reserved", "queued", "paused", "completed"]),
+    clientId: z.uuid(), attemptedAt: z.iso.datetime(),
+    eventIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).nonempty(),
+    reason: z.enum(["revoked", "invalid", "ambiguous", "failed", "enqueue", "receipt"]).optional(),
+  }).strict(),
+]);
+export type CodexWakeRecord = z.infer<typeof codexWakeSchema>;
+
 export interface CompletionEvent {
+  codexWake?: CodexWakeRecord;
   origin?: TaskOrigin;
   schemaVersion: 1 | 2;
   eventId: string;
@@ -119,6 +135,7 @@ export interface CompletionEvent {
 }
 
 export interface CreateCompletionEventInput {
+  codexWake?: CodexWakeRecord;
   origin?: TaskOrigin;
   wakeEligible?: boolean;
   eventId: string;
@@ -163,6 +180,7 @@ export interface CompletionEventFilter {
 }
 
 export interface CompletionEventSummary {
+  codexWake?: { state: CodexWakeRecord["state"]; reason?: string };
   origin?: TaskOrigin;
   eventId: string;
   jobId: string;
@@ -192,6 +210,7 @@ export class CompletionEventStoreError extends Error {
 const EVENT_ID_PATTERN = /^[0-9a-f]{64}$/;
 const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 const EVENT_KEYS = new Set([
+  "codexWake",
   "schemaVersion", "origin", "eventId", "jobId", "workspaceId", "bindingName", "profilePath", "wakeEligible", "wakeBacklog",
   "sessionId", "intent", "commandPreview", "state", "exitCode", "reason",
   "createdAt", "completedAt", "durationMs", "outputHint", "nextAction", "delivery",
@@ -319,8 +338,15 @@ export function parseCompletionEvent(value: unknown): CompletionEvent | undefine
   if (!nextAction) return undefined;
   const delivery = parseDelivery(value.delivery);
   if (!delivery) return undefined;
-  // Until a Codex delivery contract exists, only passive and acknowledged
-  // results are valid; a ZCode receipt must never attach to a Codex task.
+  // A ZCode receipt must never attach to a Codex task.
+  let codexWake: CodexWakeRecord | undefined;
+  if (value.codexWake !== undefined) {
+    const parsed = codexWakeSchema.safeParse(value.codexWake);
+    if (value.origin?.host !== "codex" || !parsed.success) return undefined;
+    codexWake = parsed.data;
+    if ("eventIds" in codexWake && (codexWake.eventIds[0] !== value.eventId
+      || new Set(codexWake.eventIds).size !== codexWake.eventIds.length)) return undefined;
+  }
   if (value.origin?.host === "codex" && (delivery.attempts !== 0
     || (delivery.status !== "deferred" && delivery.status !== "confirmed")
     || Object.keys(delivery).some(key => key !== "status" && key !== "attempts" && key !== "coveredAt"))) return undefined;
@@ -329,6 +355,7 @@ export function parseCompletionEvent(value: unknown): CompletionEvent | undefine
     || !backlog.every(id => typeof id === "string" && EVENT_ID_PATTERN.test(id)))) return undefined;
   return {
     schemaVersion: value.origin ? 2 : 1,
+    ...(codexWake && { codexWake }),
     ...(value.origin ? { origin: value.origin } : {}),
     eventId: value.eventId,
     ...(backlog !== undefined ? { wakeBacklog: [...backlog] } : {}),
@@ -360,6 +387,7 @@ export function createCompletionEvent(input: CreateCompletionEventInput): Comple
     : NaN;
   const event: CompletionEvent = {
     schemaVersion: input.origin ? 2 : 1,
+    ...(input.codexWake && { codexWake: input.codexWake }),
     ...(input.origin !== undefined ? { origin: input.origin } : {}),
     eventId: input.eventId,
     ...(input.wakeEligible !== undefined ? { wakeEligible: input.wakeEligible } : {}),
@@ -951,6 +979,8 @@ export function summarizeCompletionEvent(event: CompletionEvent): CompletionEven
   return {
     eventId: event.eventId,
     ...(event.origin && { origin: event.origin }),
+    ...(event.codexWake && { codexWake: { state: event.codexWake.state,
+      ...("reason" in event.codexWake && event.codexWake.reason && { reason: event.codexWake.reason }) } }),
     jobId: event.jobId,
     workspaceId: event.workspaceId,
     binding: event.bindingName ?? event.workspaceId,
