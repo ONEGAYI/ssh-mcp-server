@@ -42,6 +42,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { WorkspaceConfig, identityStateDirectory } from "../config/workspace.js";
 import { loadPolicy } from "../config/policy.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
+import { isTaskOrigin, sameOrigin, type TaskOrigin } from "./task-origin.js";
 import { FileService } from "./file-service.js";
 import { SpaceLedger, workspaceLedgerDirectory } from "./space-ledger.js";
 import { writeTransferState as atomicJson, TransferStateWriteError } from "./transfer-state.js";
@@ -89,6 +90,8 @@ export interface TransferRemote {
 }
 
 export interface PendingTransfer {
+  /** Hook-only, to repair the service registration without relabelling legacy rows. */
+  origin?: TaskOrigin;
   transferId: string;
   direction: "upload" | "download";
   path: string;
@@ -148,7 +151,8 @@ function localTargetVersion(identity: { size: number; mtimeMs: number }): string
 }
 
 interface LocalTransferRecord {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
+  origin?: TaskOrigin;
   transferId: string;
   workspaceId: string;
   sessionId: string;
@@ -189,6 +193,7 @@ function isMissing(error: unknown): boolean {
 }
 
 export interface TransferDriverRequestInput {
+  origin?: TaskOrigin;
   profilePath: string;
   workspaceId: string;
   bindingName?: string;
@@ -204,6 +209,7 @@ export interface TransferDriverRequestInput {
 export type TransferDriverRequest = (input: TransferDriverRequestInput) => Promise<boolean>;
 
 export interface TransferServiceOptions {
+  origin?: TaskOrigin;
   /** Host hook replacing the legacy detached transfer worker. */
   driverRequest?: TransferDriverRequest;
 }
@@ -223,6 +229,7 @@ export interface TransferDriverPlan {
 }
 
 export interface TransferRecordSummary {
+  origin?: TaskOrigin;
   transferId: string;
   sessionId: string;
   workspaceId: string;
@@ -255,6 +262,11 @@ export class TransferService {
       async () => (await loadPolicy(config.profilePath)).limits.localWorkspaceBytes);
   }
 
+  /** A scoped view shares the cached connection, never another request's identity. */
+  forOrigin(origin: TaskOrigin): TransferService {
+    return new TransferService(this.remote, this.config, this.files, { ...this.options, origin });
+  }
+
   /** Issue one transfer action over the raw exchange path with the shared
    * request fields the remote boundary checks rebuild from. */
   private async raw<T = Record<string, unknown>>(action: string, sessionId: string, request: Record<string, unknown>,
@@ -269,7 +281,9 @@ export class TransferService {
 
   private async localRecord(transferId: string, sessionId: string): Promise<LocalTransferRecord> {
     const record = await this.localRecordAny(transferId);
-    if (record.sessionId !== sessionId) throw new RemoteAgentError("TRANSFER_SCOPE_MISMATCH", "Transfer belongs to another conversation");
+    if (record.sessionId !== sessionId || !sameOrigin(record.origin, this.options.origin)) {
+      throw new RemoteAgentError("TRANSFER_SCOPE_MISMATCH", "Transfer belongs to another conversation");
+    }
     return record;
   }
 
@@ -281,7 +295,11 @@ export class TransferService {
       if (isMissing(error)) throw new RemoteAgentError("TRANSFER_NOT_FOUND", "No local registration for this transfer");
       throw new RemoteAgentError("REGISTRY_CORRUPT", "Could not read the transfer registration");
     }
-    if (record.schemaVersion !== 1 || record.workspaceId !== this.config.workspaceId || record.transferId !== transferId) {
+    if (!record || (record.origin === undefined ? record.schemaVersion !== 1
+      : record.schemaVersion !== 2 || !isTaskOrigin(record.origin))) {
+      throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid transfer registration version or origin");
+    }
+    if (record.workspaceId !== this.config.workspaceId || record.transferId !== transferId) {
       throw new RemoteAgentError("TRANSFER_SCOPE_MISMATCH", "Transfer registration does not match this workspace");
     }
     return record;
@@ -290,6 +308,12 @@ export class TransferService {
   private async saveRecord(record: LocalTransferRecord): Promise<void> {
     await mkdir(join(this.directory, record.transferId), { recursive: true, mode: 0o700 });
     await atomicJson(join(this.directory, record.transferId, "record.json"), record);
+  }
+
+  // A v1 reader must reject scoped records rather than treating them as legacy.
+  private recordScope() {
+    const { origin } = this.options;
+    return origin ? { schemaVersion: 2 as const, origin } : { schemaVersion: 1 as const };
   }
 
   /** Persist before hashing or SSH, then hand execution to an independent process. */
@@ -309,7 +333,7 @@ export class TransferService {
     if (request.create && request.overwrite) throw new RemoteAgentError("INVALID_REQUEST", "Choose create or overwrite, not both");
     if (request.overwrite && !request.expectedVersion) throw new RemoteAgentError("INVALID_REQUEST", "overwrite requires expectedVersion");
     const transferId = randomUUID().replaceAll("-", "");
-    const record: LocalTransferRecord = { schemaVersion: 1, transferId, workspaceId: this.config.workspaceId,
+    const record: LocalTransferRecord = { ...this.recordScope(), transferId, workspaceId: this.config.workspaceId,
       sessionId, direction, localPath, remotePath: request.path, sourceIdentity,
       totalBytes: sourceIdentity?.size ?? 0, totalSha256: "", chunkSize,
       overwrite: request.overwrite ?? false, create: request.create ?? false, expectedVersion: request.expectedVersion ?? null,
@@ -342,7 +366,9 @@ export class TransferService {
     return { transferId, direction, state: "preparing", path: record.remotePath, localPath,
       totalBytes: record.totalBytes, totalBytesKnown: record.totalBytesKnown, confirmedOffset: 0,
       driverRunning, resumeRequired,
-      message: "Durably registered locally; attach ssh-mcp-job transfer wait to this identifier for completion delivery" };
+      message: this.options.origin
+        ? `Durably registered locally; check remote_${direction} action=status in this session and resume this transferId if required`
+        : "Durably registered locally; attach ssh-mcp-job transfer wait to this identifier for completion delivery" };
   }
 
   private async claimDriver(transferId: string) {
@@ -394,6 +420,7 @@ export class TransferService {
     const record = await this.localRecord(transferId, sessionId);
     return {
       transferId: record.transferId,
+      ...(record.origin && { origin: record.origin }),
       sessionId: record.sessionId,
       workspaceId: record.workspaceId,
       direction: record.direction,
@@ -413,6 +440,7 @@ export class TransferService {
     if (!cancel && (plan.retryAfter ?? 0) > Date.now()) return false;
     if (!this.options.driverRequest) return false;
     return this.options.driverRequest({
+      origin: this.options.origin,
       profilePath: this.config.profilePath,
       workspaceId: this.config.workspaceId,
       ...(this.config.bindingName ? { bindingName: this.config.bindingName } : {}),
@@ -445,6 +473,7 @@ export class TransferService {
       readyNotified = true;
       onReady?.(started);
     };
+    await this.localRecord(transferId, sessionId);
     const execution = await this.claimDriver(transferId).catch(error => {
       notifyReady(false);
       throw error;
@@ -568,6 +597,13 @@ export class TransferService {
     return budgetMs;
   }
 
+  private checkRegistration(transferId: string, assignedId?: string): void {
+    if (typeof transferId !== "string" || !/^[a-f0-9]{32}$/.test(transferId)
+        || (assignedId !== undefined && transferId !== assignedId)) {
+      throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Expected a matching transfer registration identifier");
+    }
+  }
+
   // --- upload direction (issue #13) -------------------------------------------
 
   async upload(sessionId: string, request: UploadRequest, assignedId?: string,
@@ -605,7 +641,8 @@ export class TransferService {
         overwrite: request.overwrite ?? false, create: request.create ?? false,
         expectedVersion: request.expectedVersion,
       }, signal);
-      const record: LocalTransferRecord = { schemaVersion: 1, transferId: registration.transferId,
+      this.checkRegistration(registration.transferId, assignedId);
+      const record: LocalTransferRecord = { ...this.recordScope(), transferId: registration.transferId,
         workspaceId: this.config.workspaceId, sessionId, direction: "upload",
         background: !!assignedId, totalBytesKnown: true, state: assignedId ? "prepared" : undefined,
         localPath, remotePath: request.path, sourceIdentity, totalBytes: info.size, totalSha256,
@@ -751,7 +788,8 @@ export class TransferService {
       transferId: assignedId, registrationExpiresAt: queued ? queued.expiresAt! / 1000 : undefined,
       chunkSize, overwrite: target.overwrite, create: target.create, expectedVersion: target.expectedVersion,
     }, signal);
-    const record: LocalTransferRecord = { schemaVersion: 1, transferId: registration.transferId,
+    this.checkRegistration(registration.transferId, assignedId);
+    const record: LocalTransferRecord = { ...this.recordScope(), transferId: registration.transferId,
       workspaceId: this.config.workspaceId, sessionId, direction: "download",
       background: !!assignedId, totalBytesKnown: true,
       localPath, remotePath: request.path, totalBytes: registration.totalBytes, totalSha256: registration.sha256,
@@ -1580,55 +1618,21 @@ export class TransferService {
   /** This conversation's registrations whose results have not been
    * acknowledged. Local read only: safe from the recovery hook. */
   async pending(sessionId: string): Promise<PendingTransfer[]> {
-    this.transferRegistryIssues.length = 0;
-    let entries;
-    try { entries = await readdir(this.directory, { withFileTypes: true }); }
-    catch (error) { if (isMissing(error)) return []; throw error; }
-    const pending: PendingTransfer[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !/^[a-f0-9]{32}$/.test(entry.name)) continue;
-      let record: LocalTransferRecord;
-      try { record = await this.localRecord(entry.name, sessionId); }
-      catch (error) {
-        const code = (error as RemoteAgentError).code;
-        // Another session's or workspace's registration is an ordinary
-        // exclusion, not a defect; anything else is a registry issue.
-        if (code === "TRANSFER_SCOPE_MISMATCH") continue;
-        this.transferRegistryIssues.push({ transferId: entry.name, code: code ?? "REGISTRY_CORRUPT" });
-        continue;
-      }
-      try {
-        const ack = JSON.parse(await readFile(join(this.directory, entry.name, "ack.json"), "utf8"));
-        if (ack.transferId !== entry.name) throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid transfer acknowledgement");
-        continue; // already consumed
-      } catch (error) {
-        if (!isMissing(error)) {
-          // An unreadable (torn JSON) or mismatching acknowledgement is an
-          // INVALID one: the transfer stays pending with the defect reported,
-          // never silently treated as consumed (contracts: pending section).
-          if ((error as RemoteAgentError).code === "REGISTRY_CORRUPT" || error instanceof SyntaxError) {
-            this.transferRegistryIssues.push({ transferId: entry.name, code: "INVALID_ACKNOWLEDGEMENT" });
-          } else {
-            this.transferRegistryIssues.push({ transferId: entry.name, code: "REGISTRY_CORRUPT" });
-            continue;
-          }
-        }
-      }
-      pending.push({ transferId: entry.name, direction: record.direction,
-        path: record.remotePath, localPath: record.localPath, totalBytes: record.totalBytes,
-        totalBytesKnown: record.totalBytesKnown,
-        confirmedOffset: record.direction === "download" || record.background ? record.confirmedOffset : undefined,
-        state: record.direction === "download" || record.background ? record.state : undefined,
-        createdAt: record.createdAt });
-    }
-    return pending.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return this.unacknowledged(record => record.sessionId === sessionId && sameOrigin(record.origin, this.options.origin));
   }
 
-  /** Binding-level (every session) unacknowledged registrations. The remove
-   * action uses this so another conversation's unfinished work blocks removal;
-   * unlike pending(), no session is an ordinary exclusion here, so a workspace
-   * mismatch surfaces as a registry issue instead of being skipped. */
+  /** A mixed binding cannot establish which host created an unscoped row. */
+  async pendingForZcode(sessionId: string, origin: TaskOrigin): Promise<PendingTransfer[]> {
+    return this.unacknowledged(record => record.sessionId === sessionId && origin.host === "zcode"
+      && (record.origin ? sameOrigin(record.origin, origin) : this.config.clients.length === 1), true);
+  }
+
+  /** Binding removal must see all sessions, including other hosts and legacy rows. */
   async pendingAcross(): Promise<PendingTransfer[]> {
+    return this.unacknowledged();
+  }
+
+  private async unacknowledged(accept?: (record: LocalTransferRecord) => boolean, includeOrigin = false): Promise<PendingTransfer[]> {
     this.transferRegistryIssues.length = 0;
     let entries;
     try { entries = await readdir(this.directory, { withFileTypes: true }); }
@@ -1639,9 +1643,12 @@ export class TransferService {
       let record: LocalTransferRecord;
       try { record = await this.localRecordAny(entry.name); }
       catch (error) {
-        this.transferRegistryIssues.push({ transferId: entry.name, code: (error as RemoteAgentError).code ?? "REGISTRY_CORRUPT" });
+        const code = (error as RemoteAgentError).code;
+        if (accept && code === "TRANSFER_SCOPE_MISMATCH") continue;
+        this.transferRegistryIssues.push({ transferId: entry.name, code: code ?? "REGISTRY_CORRUPT" });
         continue;
       }
+      if (accept && !accept(record)) continue;
       try {
         const ack = JSON.parse(await readFile(join(this.directory, entry.name, "ack.json"), "utf8"));
         if (ack.transferId !== entry.name) throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid transfer acknowledgement");
@@ -1660,6 +1667,7 @@ export class TransferService {
         }
       }
       pending.push({ transferId: entry.name, direction: record.direction,
+        ...(includeOrigin && record.origin && { origin: record.origin }),
         path: record.remotePath, localPath: record.localPath, totalBytes: record.totalBytes,
         totalBytesKnown: record.totalBytesKnown,
         confirmedOffset: record.direction === "download" || record.background ? record.confirmedOffset : undefined,

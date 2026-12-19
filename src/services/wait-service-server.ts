@@ -577,8 +577,7 @@ export class WaitService {
 
   async list(scope: WaitServiceScope = {}): Promise<WaitServiceListResult> {
     const result = await this.observer.list(scope);
-    // Legacy transfer rows have no verified host/environment; a session string alone is insufficient.
-    const transfers = scope.origin ? [] : await this.transferManager.listActive(scope);
+    const transfers = await this.transferManager.listActive(scope);
     this.notifyWorkChanged();
     return transfers.length > 0 ? { ...result, transfers } : result;
   }
@@ -1455,18 +1454,20 @@ export class WaitService {
     return null;
   }
 
-  private async authorizeTransferScope(
+  private async transferRuntime(
     session: ConnectionSession,
-    runtime: TransferOperationRuntime,
-    sessionId: string,
-    method: string,
-  ): Promise<void> {
-    const binding = runtime.config.bindingName ?? runtime.config.workspaceId;
+    params: WaitServiceTransferStartParams | WaitServiceTransferRefParams,
+    method: WaitServiceTransferMethod,
+  ): Promise<TransferOperationRuntime> {
+    const { profilePath, sessionId, origin } = params;
+    const runtime = await this.transferManager.runtimeFor(profilePath, origin);
     await this.authorizeTaskScope(session, {
       workspaceId: runtime.config.workspaceId,
-      binding,
+      binding: runtime.config.bindingName ?? runtime.config.workspaceId,
       sessionId,
+      ...(origin && { origin }),
     }, method);
+    return runtime;
   }
 
   private transferRequest(
@@ -1493,8 +1494,7 @@ export class WaitService {
         "The shared wait service is draining for a version switch and is not accepting new transfer starts",
       );
     }
-    const runtime = await this.transferManager.runtimeFor(params.profilePath);
-    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferStart");
+    const runtime = await this.transferRuntime(session, params, "transferStart");
     await this.maintainForCli(session, runtime);
     const background = params.background ?? session.hello?.clientType === "mcp";
     const request = this.transferRequest(params);
@@ -1525,8 +1525,7 @@ export class WaitService {
     params: WaitServiceTransferWaitParams,
     signal: AbortSignal,
   ): Promise<WaitServiceTransferWaitResult> {
-    const runtime = await this.transferManager.runtimeFor(params.profilePath);
-    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferWait");
+    const runtime = await this.transferRuntime(session, params, "transferWait");
     await this.maintainForCli(session, runtime);
     await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
     const waited = await driveTransfer(runtime.transfers, params.sessionId, params.transferId, {
@@ -1547,8 +1546,7 @@ export class WaitService {
     session: ConnectionSession,
     params: WaitServiceTransferRefParams,
   ): Promise<Record<string, unknown> & TransferOutcome> {
-    const runtime = await this.transferManager.runtimeFor(params.profilePath);
-    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferStatus");
+    const runtime = await this.transferRuntime(session, params, "transferStatus");
     await this.maintainForCli(session, runtime);
     await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
     return runtime.transfers.status(params.sessionId, params.transferId);
@@ -1559,8 +1557,7 @@ export class WaitService {
     params: WaitServiceTransferResumeParams,
     signal: AbortSignal,
   ): Promise<TransferOutcome> {
-    const runtime = await this.transferManager.runtimeFor(params.profilePath);
-    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferResume");
+    const runtime = await this.transferRuntime(session, params, "transferResume");
     await this.maintainForCli(session, runtime);
     await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
     const outcome = await runtime.transfers.resume(
@@ -1578,8 +1575,7 @@ export class WaitService {
     session: ConnectionSession,
     params: WaitServiceTransferRefParams,
   ): Promise<TransferOutcome> {
-    const runtime = await this.transferManager.runtimeFor(params.profilePath);
-    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferCancel");
+    const runtime = await this.transferRuntime(session, params, "transferCancel");
     await this.maintainForCli(session, runtime);
     await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
     const outcome = await runtime.transfers.cancel(params.sessionId, params.transferId);
@@ -1591,8 +1587,7 @@ export class WaitService {
     session: ConnectionSession,
     params: WaitServiceTransferRefParams,
   ): Promise<{ acknowledged: boolean; transferId: string; state: string }> {
-    const runtime = await this.transferManager.runtimeFor(params.profilePath);
-    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferAck");
+    const runtime = await this.transferRuntime(session, params, "transferAck");
     await this.maintainForCli(session, runtime);
     const result = await runtime.transfers.acknowledge(params.sessionId, params.transferId);
     await this.transferManager.clearRegistration(params.transferId);
@@ -1609,12 +1604,14 @@ export class WaitService {
         "The shared wait service is draining for a version switch and is not accepting new transfer drivers",
       );
     }
-    const runtime = await this.transferManager.runtimeFor(params.profilePath);
-    await this.authorizeTransferScope(session, runtime, params.sessionId, "transferRegister");
+    const runtime = await this.transferRuntime(session, params, "transferRegister");
+    // Check ownership even if another driver already owns the execution slot.
+    await runtime.transfers.recordSummary(params.sessionId, params.transferId);
     await this.transferManager.registerRecord(runtime, params.sessionId, params.transferId);
     const started = await this.transferManager.ensureDriver({
       profilePath: runtime.config.profilePath,
       sessionId: params.sessionId,
+      origin: params.origin,
       transferId: params.transferId,
       ...(params.cancel !== undefined ? { cancel: params.cancel } : {}),
     });

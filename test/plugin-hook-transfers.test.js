@@ -4,6 +4,8 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadWorkspaceConfig, identityStateDirectory } from '../build/config/workspace.js';
 import { getWaitServiceStatus } from '../build/services/wait-service-admin.js';
+import { runUserPromptSubmitInput } from '../build/cli/plugin-hook.js';
+import { taskOriginFor } from '../build/services/task-origin.js';
 import {
   countServiceHosts,
   exists,
@@ -60,7 +62,8 @@ async function seedPendingTransfer(profilePath, options = {}) {
   await mkdir(directory, { recursive: true });
   const createdAt = options.createdAt ?? new Date().toISOString();
   await writeFile(join(directory, 'record.json'), JSON.stringify({
-    schemaVersion: 1,
+    schemaVersion: options.origin ? 2 : 1,
+    origin: options.origin,
     transferId,
     workspaceId: config.workspaceId,
     sessionId: options.sessionId ?? 'session-own',
@@ -88,6 +91,29 @@ function quietStop(run, label = 'stop') {
   assert.equal(output.decision, undefined);
   assert.notEqual(output.continue, false);
 }
+
+it('dual transfer recovery: ZCode repairs only its own scoped registration on a mixed binding', async () => {
+  await withRoot('mixed', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    const profile = await writeProfile(root, '.ssh-mcp-workspace.json', { clients: ['zcode', 'codex'], codexIntegration: 'plugin' });
+    const config = await loadWorkspaceConfig(profile);
+    const origin = await taskOriginFor(config, 'zcode');
+    const own = await seedPendingTransfer(profile, { origin });
+    const other = await seedPendingTransfer(profile, { transferId: 'b'.repeat(32), origin: await taskOriginFor(config, 'codex', root) });
+    const legacy = await seedPendingTransfer(profile, { transferId: 'c'.repeat(32) });
+    const output = await runUserPromptSubmitInput(promptInput(root), {
+      env, ensureService: async () => ({ running: false }), getServiceStatus: async () => ({ running: false }),
+    });
+    const context = output.hookSpecificOutput.additionalContext;
+    assert.ok(context.includes(own.transferId));
+    const path = row => join(stateDir, 'transfers', row.transferId + '.json');
+    assert.deepEqual(JSON.parse(await readFile(path(own), 'utf8')).origin, origin);
+    for (const row of [other, legacy]) {
+      assert.ok(!context.includes(row.transferId));
+      assert.equal(await exists(path(row)), false);
+    }
+  });
+});
 
 it('Stop ensures the shared service for a pending transfer and writes its durable registration offline', async () => {
   await withRoot('stop', async ({ root, env, home, stateDir }) => {

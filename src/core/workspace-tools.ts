@@ -328,49 +328,49 @@ async function resumeWorkspaceTransfer(
   sessionId: string,
   transferId: string,
 ): Promise<unknown> {
-  const summary = await context.transfers.recordSummary(sessionId, transferId).catch(() => undefined);
-  if (summary?.background) {
+  // Never delegate a failed ownership check as an unscoped legacy request.
+  const summary = await context.transfers.recordSummary(sessionId, transferId);
+  if (summary.background) {
     // Local record + durable service registration; the service hosts the driver.
     return context.transfers.resume(sessionId, transferId);
   }
-  const delegated = await tryServiceTransferResume(context.runtime.config, sessionId, transferId);
+  const delegated = await tryServiceTransferResume(context.runtime.config, sessionId, transferId, summary.origin);
   if (delegated.outcome) return delegated.outcome;
-  if (summary) {
-    // Foreground/legacy record with the service unreachable: persist the
-    // durable takeover registration and return recoverable information
-    // instead of running a long transfer drive inside the MCP process.
-    await writeTransferServiceRegistration(createTransferServiceRegistration({
-      transferId,
-      profilePath: context.runtime.config.profilePath,
-      workspaceId: context.runtime.config.workspaceId,
-      ...(context.runtime.config.bindingName ? { bindingName: context.runtime.config.bindingName } : {}),
-      sessionId,
-      direction: summary.direction,
-      createdAt: summary.createdAt,
-      updatedAt: new Date().toISOString(),
-      transferDirectory: join(identityStateDirectory(context.runtime.config.localStateDir,
-        context.runtime.config.identity), "transfers", transferId),
-    })).catch(() => undefined);
-    return {
-      transferId,
-      direction: summary.direction,
-      state: summary.state ?? "transferring",
-      path: summary.path,
-      localPath: summary.localPath,
-      totalBytes: summary.totalBytes,
-      confirmedOffset: summary.confirmedOffset,
-      resumeAttempted: false,
-      resumeRequired: true,
-      driverRunning: false,
-      message: "The shared wait service is unavailable; the durable transfer registration was saved. Ensure the service (plugin hook or ssh-mcp-job service ensure) and wait/resume this transferId.",
-    };
-  }
-  return context.transfers.resume(sessionId, transferId);
+  // Foreground/legacy record with the service unreachable: persist the
+  // durable takeover registration and return recoverable information
+  // instead of running a long transfer drive inside the MCP process.
+  await writeTransferServiceRegistration(createTransferServiceRegistration({
+    transferId,
+    profilePath: context.runtime.config.profilePath,
+    workspaceId: context.runtime.config.workspaceId,
+    ...(context.runtime.config.bindingName ? { bindingName: context.runtime.config.bindingName } : {}),
+    sessionId,
+    origin: summary.origin,
+    direction: summary.direction,
+    createdAt: summary.createdAt,
+    updatedAt: new Date().toISOString(),
+    transferDirectory: join(identityStateDirectory(context.runtime.config.localStateDir,
+      context.runtime.config.identity), "transfers", transferId),
+  })).catch(() => undefined);
+  return {
+    transferId,
+    direction: summary.direction,
+    state: summary.state ?? "transferring",
+    path: summary.path,
+    localPath: summary.localPath,
+    totalBytes: summary.totalBytes,
+    confirmedOffset: summary.confirmedOffset,
+    resumeAttempted: false,
+    resumeRequired: true,
+    driverRunning: false,
+    message: "The shared wait service is unavailable; the durable transfer registration was saved. Ensure the service (plugin hook or ssh-mcp-job service ensure) and wait/resume this transferId.",
+  };
 }
 
-export function createWorkspaceContext(runtime: WorkspaceRuntime): WorkspaceToolContext & { maintenance: MaintenanceService; close(): void } {
+export function createWorkspaceContext(runtime: WorkspaceRuntime, origin?: TaskOrigin): WorkspaceToolContext & { maintenance: MaintenanceService; close(): void } {
   const files = new FileService(runtime.remote, runtime.config);
   const transfers = new TransferService(runtime.remote, runtime.config, files, {
+    origin,
     driverRequest: createDurableTransferDriverRequest(runtime.config),
   });
   let closed = false;
@@ -382,6 +382,7 @@ export function createWorkspaceContext(runtime: WorkspaceRuntime): WorkspaceTool
     },
   });
   return {
+    origin,
     runtime,
     files,
     transfers,

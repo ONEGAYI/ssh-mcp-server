@@ -1,3 +1,4 @@
+import { isTaskOrigin, type TaskOrigin } from "./task-origin.js";
 import { isAbsolute, join, resolve } from "node:path";
 import { readdir, readFile } from "node:fs/promises";
 import {
@@ -19,7 +20,7 @@ const IDENTITY_FIELD_PATTERN = /^[^\0-\x1f\x7f]{1,256}$/;
 const BINDING_NAME_PATTERN = /^[^\0-\x1f\x7f]{1,64}$/;
 const REGISTRATION_KEYS = new Set([
   "schemaVersion", "kind", "transferId", "profilePath", "workspaceId",
-  "bindingName", "sessionId", "direction", "createdAt", "updatedAt", "transferDirectory",
+  "bindingName", "sessionId", "origin", "direction", "createdAt", "updatedAt", "transferDirectory",
 ]);
 
 export interface TransferServiceRegistration {
@@ -30,6 +31,7 @@ export interface TransferServiceRegistration {
   workspaceId: string;
   bindingName?: string;
   sessionId: string;
+  origin?: TaskOrigin;
   direction: "upload" | "download";
   createdAt: string;
   updatedAt: string;
@@ -70,6 +72,7 @@ export function parseTransferServiceRegistration(value: unknown): TransferServic
   if (!nonEmptyString(value.workspaceId, 128) || !IDENTITY_FIELD_PATTERN.test(value.workspaceId)) return undefined;
   if (value.bindingName !== undefined
     && (typeof value.bindingName !== "string" || !BINDING_NAME_PATTERN.test(value.bindingName))) return undefined;
+  if (value.origin !== undefined && !isTaskOrigin(value.origin)) return undefined;
   if (typeof value.sessionId !== "string" || !IDENTITY_FIELD_PATTERN.test(value.sessionId)) return undefined;
   if (value.direction !== "upload" && value.direction !== "download") return undefined;
   if (typeof value.createdAt !== "string" || Number.isNaN(Date.parse(value.createdAt))) return undefined;
@@ -86,6 +89,7 @@ export function parseTransferServiceRegistration(value: unknown): TransferServic
     workspaceId: value.workspaceId,
     ...(value.bindingName !== undefined ? { bindingName: value.bindingName } : {}),
     sessionId: value.sessionId,
+    ...(value.origin && { origin: value.origin }),
     direction: value.direction,
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
@@ -99,6 +103,7 @@ export interface CreateTransferServiceRegistrationInput {
   workspaceId: string;
   bindingName?: string;
   sessionId: string;
+  origin?: TaskOrigin;
   direction: "upload" | "download";
   createdAt?: string;
   updatedAt?: string;
@@ -117,6 +122,7 @@ export function createTransferServiceRegistration(
     workspaceId: input.workspaceId,
     ...(input.bindingName ? { bindingName: input.bindingName } : {}),
     sessionId: input.sessionId,
+    origin: input.origin,
     direction: input.direction,
     createdAt: input.createdAt ?? now,
     updatedAt: input.updatedAt ?? now,

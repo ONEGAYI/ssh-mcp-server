@@ -1,3 +1,4 @@
+import type { TaskOrigin } from "./task-origin.js";
 import type { WorkspaceConfig } from "../config/workspace.js";
 import type { TransferOutcome, TransferDriverRequest } from "./transfer-service.js";
 import { connectWaitService } from "./wait-service-client.js";
@@ -49,6 +50,7 @@ export function createDurableTransferDriverRequest(config: WorkspaceConfig): Tra
         workspaceId: input.workspaceId,
         ...(input.bindingName ? { bindingName: input.bindingName } : {}),
         sessionId: input.sessionId,
+        origin: input.origin,
         direction: input.direction,
         createdAt: input.createdAt,
         updatedAt: new Date().toISOString(),
@@ -70,6 +72,7 @@ export function createDurableTransferDriverRequest(config: WorkspaceConfig): Tra
         const result = await client.transferRegister({
           profilePath: input.profilePath,
           sessionId: input.sessionId,
+          origin: input.origin,
           transferId: input.transferId,
           ...(input.cancel ? { cancel: true } : {}),
         }, 800);
@@ -91,6 +94,7 @@ export async function tryServiceTransferResume(
   config: WorkspaceConfig,
   sessionId: string,
   transferId: string,
+  origin?: TaskOrigin,
 ): Promise<{ outcome?: TransferOutcome; unavailable: boolean }> {
   try {
     const client = await connectWaitService({
@@ -102,6 +106,7 @@ export async function tryServiceTransferResume(
       const outcome = await client.transferResume({
         profilePath: config.profilePath,
         sessionId,
+        origin,
         transferId,
       }, null);
       return { outcome, unavailable: false };

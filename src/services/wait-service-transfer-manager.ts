@@ -1,3 +1,4 @@
+import { originInScope, originMatchesBinding, type TaskOrigin } from "./task-origin.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { identityStateDirectory, type WorkspaceConfig } from "../config/workspace.js";
@@ -60,6 +61,7 @@ export interface TransferHostManagerOptions {
 }
 
 export interface TransferEnsureInput {
+  origin?: TaskOrigin;
   profilePath: string;
   sessionId: string;
   transferId: string;
@@ -67,6 +69,7 @@ export interface TransferEnsureInput {
 }
 
 interface ActiveDriver {
+  origin?: TaskOrigin;
   key: string;
   profilePath: string;
   workspaceId: string;
@@ -173,9 +176,14 @@ export class WaitServiceTransferManager {
     }
   }
 
-  async runtimeFor(profilePath: string): Promise<TransferOperationRuntime> {
+  async runtimeFor(profilePath: string, origin?: TaskOrigin): Promise<TransferOperationRuntime> {
     try {
-      return await this.runtimeCache.get(profilePath);
+      const runtime = await this.runtimeCache.get(profilePath);
+      if (!origin) return runtime;
+      if (!await originMatchesBinding(origin, runtime.config)) {
+        throw new WaitServiceError("TRANSFER_SCOPE_MISMATCH", "Transfer origin does not match the binding");
+      }
+      return { ...runtime, transfers: runtime.transfers.forOrigin(origin) };
     } catch (error) {
       if (error instanceof WaitServiceError) throw error;
       if (error instanceof RemoteAgentError && error.code === "INVALID_CONFIG") throw error;
@@ -185,6 +193,7 @@ export class WaitServiceTransferManager {
   }
 
   private async writeRegistration(input: {
+    origin?: TaskOrigin;
     profilePath: string;
     workspaceId: string;
     bindingName?: string;
@@ -200,6 +209,7 @@ export class WaitServiceTransferManager {
       workspaceId: input.workspaceId,
       ...(input.bindingName ? { bindingName: input.bindingName } : {}),
       sessionId: input.sessionId,
+      origin: input.origin,
       direction: input.direction,
       createdAt: input.createdAt,
       updatedAt: new Date().toISOString(),
@@ -217,6 +227,7 @@ export class WaitServiceTransferManager {
         workspaceId: runtime.config.workspaceId,
         ...(runtime.config.bindingName ? { bindingName: runtime.config.bindingName } : {}),
         sessionId,
+        origin: summary.origin,
         transferId,
         direction: summary.direction,
         createdAt: summary.createdAt,
@@ -247,6 +258,7 @@ export class WaitServiceTransferManager {
         workspaceId: input.workspaceId,
         ...(input.bindingName ? { bindingName: input.bindingName } : {}),
         sessionId: input.sessionId,
+        origin: input.origin,
         transferId: input.transferId,
         direction: input.direction,
         createdAt: input.createdAt,
@@ -258,6 +270,7 @@ export class WaitServiceTransferManager {
     return this.ensureDriver({
       profilePath: input.profilePath,
       sessionId: input.sessionId,
+      origin: input.origin,
       transferId: input.transferId,
       cancel: input.cancel,
     });
@@ -269,7 +282,7 @@ export class WaitServiceTransferManager {
     const key = driverKey(input.profilePath, input.transferId);
     if (this.drivers.has(key) || this.pendingStarts.has(key)) return false;
     const task = (async (): Promise<boolean> => {
-      const runtime = await this.runtimeFor(input.profilePath);
+      const runtime = await this.runtimeFor(input.profilePath, input.origin);
       const plan = await runtime.transfers.driverPlan(input.sessionId, input.transferId);
       if (plan.terminal || plan.unknown || plan.running) return false;
       if (!input.cancel && (plan.retryAfter ?? 0) > Date.now()) return false;
@@ -285,6 +298,7 @@ export class WaitServiceTransferManager {
         workspaceId: runtime.config.workspaceId,
         binding,
         sessionId: input.sessionId,
+        origin: input.origin,
         transferId: input.transferId,
         direction: plan.direction,
         ...(plan.state !== undefined ? { state: plan.state } : {}),
@@ -381,7 +395,7 @@ export class WaitServiceTransferManager {
       for (const registration of read.registrations) {
         if (this.stopped || this.shuttingDown) break;
         try {
-          const runtime = await this.runtimeFor(registration.profilePath);
+          const runtime = await this.runtimeFor(registration.profilePath, registration.origin);
           if (runtime.config.workspaceId !== registration.workspaceId) continue;
           const plan = await runtime.transfers.driverPlan(registration.sessionId, registration.transferId);
           if (!plan.background) continue;
@@ -392,6 +406,7 @@ export class WaitServiceTransferManager {
             await this.ensureDriver({
               profilePath: registration.profilePath,
               sessionId: registration.sessionId,
+              origin: registration.origin,
               transferId: registration.transferId,
               cancel: true,
             });
@@ -402,6 +417,7 @@ export class WaitServiceTransferManager {
           await this.ensureDriver({
             profilePath: registration.profilePath,
             sessionId: registration.sessionId,
+            origin: registration.origin,
             transferId: registration.transferId,
           });
         } catch (error) {
@@ -424,6 +440,7 @@ export class WaitServiceTransferManager {
   async listActive(scope: WaitServiceScope = {}): Promise<WaitServiceTransferSummary[]> {
     const summaries: WaitServiceTransferSummary[] = [];
     for (const entry of [...this.drivers.values()]) {
+      if (!originInScope(entry.origin, scope)) continue;
       if (scope.workspaceId !== undefined && entry.workspaceId !== scope.workspaceId) continue;
       if (scope.binding !== undefined && entry.binding !== scope.binding) continue;
       if (scope.sessionId !== undefined && entry.sessionId !== scope.sessionId) continue;
