@@ -74,7 +74,8 @@ import {
   CompletionEventStoreError,
   readCompletionEvents,
   summarizeCompletionEvent,
-  recordSessionStop,
+  finishWake,
+  coverPromptEvents,
 } from "./wait-service-events.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 import { ToolError } from "../utils/tool-error.js";
@@ -97,7 +98,7 @@ import {
   DEFAULT_DELIVERY_RETRY_MAX_MS,
   DEFAULT_MAX_DELIVERY_ATTEMPTS,
   claimCompletionEventDeliveries,
-  listDeliverableCompletionEvents,
+  listWakeWork,
   markCompletionEventAttemptsUnknown,
   reportCompletionEventDelivery,
   type DeliveryPolicyOptions,
@@ -107,6 +108,7 @@ export interface WaitServiceWorkload {
   observedTasks(): number;
   activeTasks(): number;
   pendingEvents(): number;
+  hasRunnableEvents?(): boolean;
 }
 
 export interface WaitServiceClock {
@@ -206,6 +208,7 @@ interface ConnectionSession {
   hello?: WaitServiceHello;
   handshakeTimer?: NodeJS.Timeout;
   nextDeliveryId?: string;
+  watchOffset?: number;
   closed: boolean;
 }
 
@@ -238,7 +241,7 @@ export class WaitService {
     retryBaseMs: number;
     retryMaxMs: number;
   };
-  private readonly deliveryOwners = new Map<string, { connection: ConnectionSession; requestId: string }>();
+  private readonly deliveryOwners = new Map<string, { connection: ConnectionSession; requestId: string; backlog: Set<string> }>();
   private readonly processStartTimeOverride?: string;
   private readonly processStartTimeQuery: ProcessStartTimeQuery;
   private readonly server: Server;
@@ -310,6 +313,7 @@ export class WaitService {
       observedTasks: () => this.observer.observedTasks(),
       activeTasks: () => this.observer.activeTasks(),
       pendingEvents: () => this.observer.pendingEvents(),
+      hasRunnableEvents: () => this.observer.hasRunnableEvents(),
     };
     this.deliveryPolicy = {
       deliveryWindowMs: options.deliveryWindowMs ?? DEFAULT_COMPLETION_EVENT_DELIVERY_WINDOW_MS,
@@ -520,7 +524,8 @@ export class WaitService {
 
   private hasActiveWork(): boolean {
     const counts = this.counts();
-    return this.acceptingTasks > 0 || counts.observedTasks > 0 || counts.activeTasks > 0 || counts.pendingEvents > 0
+    return this.acceptingTasks > 0 || counts.observedTasks > 0 || counts.activeTasks > 0
+      || (counts.pendingEvents > 0 && (this.workload.hasRunnableEvents?.() ?? true))
       || this.waiters.size > 0 || this.transferManager.activeCount() > 0;
   }
 
@@ -836,12 +841,11 @@ export class WaitService {
       await this.writeErrorResponse(session.socket, envelope.request.id, params.error);
       return;
     }
-    const stoppingTurn = session.hello?.clientType === "hook" && envelope.request.method === "sessionStopped";
     const delivering = session.hello?.clientType === "extension" && (
       envelope.request.method === "listDeliverableEvents" || envelope.request.method === "beginDelivery"
-      || envelope.request.method === "reportDelivery");
+      || envelope.request.method === "reportDelivery" || envelope.request.method === "wakeProgress");
     if (this.state === "stopped" || (this.state === "stopping" &&
-        !(this.draining && !this.forceRequested && (delivering || stoppingTurn)))) {
+        !(this.draining && !this.forceRequested && delivering))) {
       if (this.state === "stopping" && envelope.request.method === "stop" && params.stop?.force) {
         await this.handleStopRequest(session, envelope.request.id, params.stop);
         return;
@@ -958,9 +962,20 @@ export class WaitService {
         this.assertCliClient(session);
         result = await this.taskOperation(session, envelope.request.method, params.taskRef!);
         if (envelope.request.method !== "taskStatus") this.touchActivity();
-      } else if (envelope.request.method === "sessionStopped") {
-        if (!stoppingTurn) throw new WaitServiceError("SERVICE_FORBIDDEN", "Only hook clients may signal a session Stop");
-        if (await recordSessionStop(params.stoppedSessionId!, this.deliveryOptions())) await this.observer.reloadLedger();
+      } else if (envelope.request.method === "promptCovered") {
+        if (session.hello?.clientType !== "hook") throw new WaitServiceError("SERVICE_FORBIDDEN", "Only hooks may report prompt coverage");
+        const { sessionId, eventIds } = params.promptCovered!;
+        if (await coverPromptEvents(sessionId, eventIds, this.deliveryOptions())) await this.observer.reloadLedger();
+        result = { ok: true };
+      } else if (envelope.request.method === "wakeProgress") {
+        if (!delivering) throw new WaitServiceError("SERVICE_FORBIDDEN", "Only extensions may report wake progress");
+        const progress = params.wakeProgress!;
+        if (progress.status === "busy") {
+          // Positive host activity while waiting to ring is not an idle list poll.
+          this.touchActivity();
+        } else if (await finishWake(progress, this.deliveryOptions())) {
+          await this.observer.reloadLedger();
+        }
         result = { ok: true };
       } else if (envelope.request.method === "listDeliverableEvents"
         || envelope.request.method === "beginDelivery"
@@ -1762,12 +1777,15 @@ export class WaitService {
   }
 
   private async handleListDeliverableEvents(session: ConnectionSession): Promise<WaitServiceDeliverableEventsResult> {
-    const pending = await listDeliverableCompletionEvents(this.deliveryOptions());
+    const { events: pending, watches: all } = await listWakeWork(this.deliveryOptions());
+    const startWatch = session.watchOffset ?? 0;
+    const watches = Array.from({ length: Math.min(4, all.length) }, (_, i) => all[(startWatch + i) % all.length]);
+    session.watchOffset = all.length ? (startWatch + watches.length) % all.length : 0;
     const start = session.nextDeliveryId ? Math.max(0, pending.findIndex(e => e.eventId === session.nextDeliveryId)) : 0;
     session.nextDeliveryId = undefined;
     const events: WaitServiceDeliverableEventsResult["events"] = [];
     // Leave room for the JSON envelope and a fully escaped 128-character request ID.
-    let remaining = WAIT_SERVICE_MAX_LINE_BYTES - 1024;
+    let remaining = WAIT_SERVICE_MAX_LINE_BYTES - 1024 - Buffer.byteLength(JSON.stringify(watches));
     for (let i = 0; i < pending.length; i++) {
       const event = pending[(start + i) % pending.length];
       const summary = summarizeCompletionEvent(event);
@@ -1779,7 +1797,7 @@ export class WaitService {
       events.push(summary);
       remaining -= bytes;
     }
-    return { events };
+    return { events, watches };
   }
 
   private async handleBeginDelivery(
@@ -1787,7 +1805,7 @@ export class WaitService {
     claim: WaitServiceDeliveryClaimParams,
   ): Promise<WaitServiceDeliveryClaimResult> {
     await this.observer.syncClaimAcknowledgements(claim.sessionId, claim.eventIds);
-    const claimed = await claimCompletionEventDeliveries(claim, this.deliveryOptions());
+    const { claimed, backlog } = await claimCompletionEventDeliveries(claim, this.deliveryOptions());
     this.touchActivity();
     const eventIds = claimed.map(event => event.eventId);
     if (session.closed || session.socket.destroyed) {
@@ -1799,7 +1817,7 @@ export class WaitService {
       );
     } else {
       for (const eventId of eventIds) {
-        this.deliveryOwners.set(eventId, { connection: session, requestId: claim.requestId });
+        this.deliveryOwners.set(eventId, { connection: session, requestId: claim.requestId, backlog });
       }
     }
     await this.observer.reloadLedger();
@@ -1811,15 +1829,18 @@ export class WaitService {
     session: ConnectionSession,
     report: WaitServiceDeliveryReportParams,
   ): Promise<WaitServiceDeliveryReportResult> {
+    let backlog: Set<string> | undefined;
     for (const owner of this.deliveryOwners.values()) {
-      if (owner.requestId === report.requestId && owner.connection !== session) {
+      if (owner.requestId !== report.requestId) continue;
+      backlog = owner.backlog;
+      if (owner.connection !== session) {
         throw new WaitServiceError(
           "SERVICE_FORBIDDEN",
           "A delivery report may only be sent by the extension connection that claimed the attempt",
         );
       }
     }
-    const result = await reportCompletionEventDelivery(report, this.deliveryOptions());
+    const result = await reportCompletionEventDelivery(report, this.deliveryOptions(), backlog);
     this.touchActivity();
     for (const eventId of result.eventIds) {
       const owner = this.deliveryOwners.get(eventId);

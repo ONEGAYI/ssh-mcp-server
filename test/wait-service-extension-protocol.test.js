@@ -180,13 +180,14 @@ it('keeps a catch-up send exclusive even when its original window expires before
       await assert.rejects(b.beginDelivery(another), { code: 'EVENT_NOT_DELIVERABLE' });
       a.close();
       await waitUntil(async () => (await getCompletionEvent(first.eventId, { stateDir })).delivery.outcome === 'unknown');
-      assert.deepEqual((await b.listDeliverableEvents()).events.map(e => e.jobId), [next.jobId]);
-      await b.beginDelivery(another);
+      // The host may have accepted this input. Disconnect alone cannot release it.
+      assert.deepEqual((await b.listDeliverableEvents()).events, []);
+      await assert.rejects(b.beginDelivery(another), { code: 'EVENT_NOT_DELIVERABLE' });
     } finally { a.close(); b.close(); }
   });
 });
 
-it('holds retries during a slow send, ignores Stop before a receipt and bounds a lost receipt', async () => {
+it('holds retries during a slow send, does not release on a lost receipt and bounds pending work', async () => {
   await withService({ serviceOptions: { consumeTimeoutMs: 90000 } }, async ({ stateDir, clock, service }) => {
     const first = await makeEvent(stateDir, 'slow-send', { clock });
     const waiting = await makeEvent(stateDir, 'retry-after-send', { clock, delivery: {
@@ -198,7 +199,7 @@ it('holds retries during a slow send, ignores Stop before a receipt and bounds a
     try {
       await extension.beginDelivery({ ...batch, eventIds: [first.eventId] });
       await clock.advance(61000);
-      await hook.sessionStopped(first.sessionId);
+      await assert.rejects(hook.request('sessionStopped', { sessionId: first.sessionId }), { code: 'SERVICE_UNKNOWN_METHOD' });
       await service.list();
       assert.equal((await getCompletionEvent(waiting.eventId, { stateDir })).delivery.status, 'pending');
       assert.deepEqual((await extension.listDeliverableEvents()).events, []);
@@ -208,8 +209,8 @@ it('holds retries during a slow send, ignores Stop before a receipt and bounds a
       assert.equal(timedOut.outcome, 'unknown');
       assert.equal(timedOut.status, 'deferred');
       const { events } = await extension.listDeliverableEvents();
-      assert.deepEqual(events.map(e => e.eventId), [waiting.eventId]);
-      assert.equal(events[0].delivery.windowStartedAt, iso(clock.now()));
+      assert.deepEqual(events, []);
+      assert.equal(timedOut.wakePending, true);
       await extension.reportDelivery({ ...batch, outcome: 'rejected' });
       assert.equal((await getCompletionEvent(first.eventId, { stateDir })).delivery.outcome, 'unknown');
     } finally { extension.close(); hook.close(); }
@@ -373,7 +374,7 @@ it('lists deliverable events across sessions for extension clients only and vali
       },
     });
     const unresolved = await makeEvent(stateDir, 'job-unresolved', {
-      clock,
+      clock, sessionId: 'unresolved-session',
       delivery: {
         status: 'pending', attempts: 1, requestId: 'req-unresolved',
         attemptAt: iso(now - 500), lastAttemptAt: iso(now - 500),
@@ -511,6 +512,69 @@ it('lists deliverable events across sessions for extension clients only and vali
   }
 });
 
+it('one accepted bell covers the accumulated backlog beyond a single IPC batch, not future events', async () => {
+  await withService({}, async ({ stateDir, clock }) => {
+    const trigger = await makeEvent(stateDir, 'trigger', { clock });
+    const backlog = [];
+    for (let i = 0; i < 55; i++) backlog.push(await makeEvent(stateDir, 'bulk-' + i, { clock }));
+    const client = await connect(stateDir);
+    try {
+      const batch = { sessionId: trigger.sessionId, requestId: 'bulk' };
+      const receipt = { ...batch, commandId: 'cmd-bulk', outcome: 'accepted', delivery: 'start_now' };
+      await client.beginDelivery({ ...batch, eventIds: [trigger.eventId] });
+      const next = await makeEvent(stateDir, 'after-snapshot', { clock });
+      await client.reportDelivery(receipt);
+      await client.reportDelivery(receipt);
+      await client.wakeProgress({ ...batch, commandId: receipt.commandId, status: 'completed' });
+      assert.deepEqual((await client.listDeliverableEvents()).events.map(e => e.jobId), [next.jobId]);
+      const last = await getCompletionEvent(backlog.at(-1).eventId, { stateDir });
+      assert.ok(last.delivery.coveredAt);
+      assert.equal(last.delivery.attempts, 0);
+      assert.notEqual(last.delivery.status, 'confirmed');
+    } finally { client.close(); }
+  });
+});
+
+it('an interrupted or failed bell leaves accumulated work for prompt recovery instead of immediately ringing', async () => {
+  await withService({}, async ({ stateDir, clock }) => {
+    const client = await connect(stateDir);
+    try {
+      for (const status of ['interrupted', 'failed']) {
+        const sessionId = 'session-' + status;
+        const trigger = await makeEvent(stateDir, 'trigger-' + status, { sessionId, clock });
+        const batch = { sessionId, requestId: 'bell-' + status };
+        const wake = { ...batch, commandId: 'cmd-' + status };
+        await client.beginDelivery({ ...batch, eventIds: [trigger.eventId] });
+        await client.reportDelivery({ ...wake, outcome: 'accepted' });
+        const later = await makeEvent(stateDir, 'waiting-' + status, { sessionId, clock });
+        await client.wakeProgress({ ...wake, status });
+        const backlog = await getCompletionEvent(later.eventId, { stateDir });
+        assert.ok(backlog.delivery.coveredAt);
+        assert.notEqual(backlog.delivery.status, 'confirmed');
+        const fresh = await makeEvent(stateDir, 'fresh-' + status, { sessionId, clock });
+        const { events } = await client.listDeliverableEvents();
+        assert.deepEqual(events.filter(e => e.sessionId === sessionId).map(e => e.jobId), [fresh.jobId]);
+      }
+    } finally { client.close(); }
+  });
+});
+
+it('an unknown receipt resolved by the exact operation cannot be reopened by a delayed report', async () => {
+  await withService({}, async ({ stateDir, clock }) => {
+    const client = await connect(stateDir);
+    const job = await makeEvent(stateDir, 'uncertain', { clock });
+    const ref = { sessionId: job.sessionId, requestId: 'uncertain', commandId: 'uncertain-op' };
+    try {
+      await client.beginDelivery({ sessionId: ref.sessionId, requestId: ref.requestId, eventIds: [job.eventId] });
+      await client.reportDelivery({ ...ref, outcome: 'unknown' });
+      await client.wakeProgress({ ...ref, status: 'completed' });
+      const next = await makeEvent(stateDir, 'next-confirmed', { clock });
+      await client.reportDelivery({ ...ref, outcome: 'accepted' });
+      assert.deepEqual((await client.listDeliverableEvents()).events.map(e => e.eventId), [next.eventId]);
+    } finally { client.close(); }
+  });
+});
+
 it('atomically persists delivery attempts before send and rejects concurrent or cross-session claims', async () => {
   await withService({}, async ({ stateDir, clock, service }) => {
     const now = clock.now();
@@ -603,46 +667,49 @@ it('atomically persists delivery attempts before send and rejects concurrent or 
   });
 });
 
-it('accepts only scoped hook Stops and consumes queued and immediate batches at the correct turn', async () => {
+it('requires the exact host operation to finish a wake, even after timeout or reconnect', async () => {
   await withService({ serviceOptions: { consumeTimeoutMs: 5000 } }, async ({ stateDir, clock }) => {
+    const sessionId = 'sess-1';
     const client = await connect(stateDir);
     const hook = await connect(stateDir, 'hook');
-    const sessionId = 'sess-1';
+    const first = await makeEvent(stateDir, 'queued', { clock });
+    const wake = { sessionId, requestId: 'queued', commandId: 'host-1' };
+    let resumed;
     try {
-      await assert.rejects(client.request('sessionStopped', { sessionId }), { code: 'SERVICE_FORBIDDEN' });
-      for (const params of [{}, { sessionId: '' }, { sessionId, extra: true }]) {
-        await assert.rejects(hook.request('sessionStopped', params), { code: 'SERVICE_INVALID_PARAMS' });
+      await client.beginDelivery({ sessionId, requestId: wake.requestId, eventIds: [first.eventId] });
+      await client.reportDelivery({ ...wake, outcome: 'accepted', delivery: 'queued' });
+      const next = await makeEvent(stateDir, 'later', { clock });
+      client.close();
+      resumed = await connect(stateDir);
+      await clock.advance(6000);
+      assert.deepEqual((await resumed.listDeliverableEvents()).events.map(e => e.jobId), []);
+      assert.deepEqual((await resumed.listDeliverableEvents()).watches, [wake]);
+      await assert.rejects(resumed.beginDelivery({ sessionId, requestId: 'busy', eventIds: [next.eventId] }),
+        { code: 'EVENT_NOT_DELIVERABLE' });
+      const finish = { ...wake, status: 'completed' };
+      await assert.rejects(hook.request('wakeProgress', finish), { code: 'SERVICE_FORBIDDEN' });
+      for (const invalid of [{ ...finish, status: 'timed_out' }, { ...finish, extra: 1 }, { ...finish, commandId: '' }]) {
+        await assert.rejects(resumed.request('wakeProgress', invalid), { code: 'SERVICE_INVALID_PARAMS' });
       }
-      const first = await makeEvent(stateDir, 'queued', { clock });
-      const next = await makeEvent(stateDir, 'after-stop', { clock });
-      const receipt = { sessionId, requestId: 'queued', outcome: 'accepted', delivery: 'queued' };
-      await client.beginDelivery({ sessionId, requestId: 'queued', eventIds: [first.eventId] });
-      await client.reportDelivery(receipt);
-      await hook.sessionStopped('sess-2');
-      const read = async () => (await getCompletionEvent(first.eventId, { stateDir })).delivery;
-      assert.equal((await read()).startedAt, undefined);
-      await clock.advance(4000);
-      await hook.sessionStopped(sessionId);
-      assert.equal((await read()).startedAt, iso(clock.now()));
-      assert.equal((await read()).consumedAt, undefined);
-      await clock.advance(4000);
-      assert.deepEqual((await client.listDeliverableEvents()).events, []);
-      await hook.sessionStopped(sessionId);
-      await client.reportDelivery({ ...receipt, inputId: 'enriched' });
-      assert.equal((await read()).consumedAt, iso(clock.now()));
-      assert.equal((await read()).status, 'delivered');
-      const released = (await client.listDeliverableEvents()).events;
-      assert.deepEqual(released.map(e => e.jobId), ['after-stop']);
+      for (const patch of [{sessionId: 'sess-2'}, {commandId: 'other'}, {requestId: 'old'}]) {
+        await resumed.wakeProgress({ ...finish, ...patch });
+      }
+      assert.deepEqual((await resumed.listDeliverableEvents()).events, []);
+      await resumed.wakeProgress(finish);
+      await resumed.reportDelivery({ ...wake, outcome: 'accepted', inputId: 'enriched' });
+      assert.equal((await getCompletionEvent(first.eventId, { stateDir })).delivery.consumedAt, iso(clock.now()));
+      const released = (await resumed.listDeliverableEvents()).events;
+      assert.deepEqual(released.map(e => e.jobId), ['later']);
       assert.equal(released[0].delivery.windowStartedAt, iso(clock.now()));
-      await client.beginDelivery({ sessionId, requestId: 'now', eventIds: [next.eventId] });
-      await client.reportDelivery({ sessionId, requestId: 'now', outcome: 'accepted', delivery: 'start_now' });
-      await hook.sessionStopped(sessionId);
-      assert.equal((await getCompletionEvent(next.eventId, { stateDir })).delivery.consumedAt, iso(clock.now()));
-    } finally { client.close(); hook.close(); }
+      await resumed.beginDelivery({ sessionId, requestId: 'new', eventIds: [next.eventId] });
+      await resumed.reportDelivery({ sessionId, requestId: 'new', commandId: 'host-2', outcome: 'accepted', delivery: 'start_now' });
+      await resumed.wakeProgress(finish);
+      assert.equal((await resumed.listDeliverableEvents()).watches[0].commandId, 'host-2');
+    } finally { client.close(); resumed?.close(); hook.close(); }
   });
 });
 
-it('refreshes the waiting window only after the whole notification is acknowledged', async () => {
+it('keeps the host operation independent of partial and full job acknowledgement', async () => {
   await withService({}, async ({ root, stateDir, clock, service }) => {
     await writeSshConfig(root);
     const profilePath = await writeProfile(root);
@@ -655,15 +722,19 @@ it('refreshes the waiting window only after the whole notification is acknowledg
     };
     const client = await connect(stateDir);
     try {
-      const [a, b, c] = await Promise.all(['a', 'b', 'c'].map(id => makeEvent(stateDir, id, { clock, profilePath })));
+      const [a, b] = await Promise.all(['a', 'b'].map(id => makeEvent(stateDir, id, { clock, profilePath })));
       const batch = { sessionId: a.sessionId, requestId: 'batch' };
       await client.beginDelivery({ ...batch, eventIds: [a.eventId, b.eventId] });
-      await client.reportDelivery({ ...batch, outcome: 'accepted', delivery: 'start_now' });
+      await client.reportDelivery({ ...batch, outcome: 'accepted', delivery: 'start_now', commandId: 'ack-cmd' });
+      const c = await makeEvent(stateDir, 'c', { clock, profilePath });
       await clock.advance(70000);
       await ack(a.jobId);
       assert.deepEqual((await client.listDeliverableEvents()).events, []);
       await clock.advance(100);
       await ack(b.jobId);
+      assert.deepEqual((await client.listDeliverableEvents()).events, []);
+      await client.wakeProgress({ ...batch, commandId: 'ack-cmd', status: 'completed' });
+      assert.equal((await getCompletionEvent(b.eventId, { stateDir })).delivery.status, 'confirmed');
       const released = (await client.listDeliverableEvents()).events;
       assert.deepEqual(released.map(e => e.jobId), [c.jobId]);
       assert.equal(released[0].delivery.windowStartedAt, iso(clock.now()));
@@ -673,7 +744,7 @@ it('refreshes the waiting window only after the whole notification is acknowledg
   });
 });
 
-it('honors earlier accepted receipts without mode and eventually idles without a hook or extension', async () => {
+it('does not blindly resend for untrackable legacy receipts and can still exit', async () => {
   await withService({ serviceOptions: { idleTimeoutMs: 1000, inboxScanIntervalMs: 60000 } }, async ({ stateDir, clock, service }) => {
     const legacy = await makeEvent(stateDir, 'legacy', {
       clock, delivery: { status: 'delivered', attempts: 1, deliveredAt: iso(clock.now()), outcome: 'accepted' },
@@ -685,11 +756,9 @@ it('honors earlier accepted receipts without mode and eventually idles without a
       assert.deepEqual((await extension.listDeliverableEvents()).events, []);
     } finally { extension.close(); }
     await clock.advance(300000);
-    await waitUntil(async () => (await getCompletionEvent(legacy.eventId, { stateDir })).delivery.consumedAt);
-    assert.equal((await getCompletionEvent(waiting.eventId, { stateDir })).delivery.windowStartedAt, iso(clock.now()));
-    await waitUntil(async () => [...clock.timers.values()].some(t => t.at === clock.now() + 60000));
-    await clock.advance(60000);
     await waitUntil(async () => service.status.pendingEvents === 0);
+    assert.equal((await getCompletionEvent(legacy.eventId, { stateDir })).delivery.consumedAt, undefined);
+    assert.equal((await getCompletionEvent(waiting.eventId, { stateDir })).delivery.status, 'deferred');
     await clock.advance(1001);
     let closed = false;
     service.whenClosed.then(() => { closed = true; });
@@ -697,27 +766,34 @@ it('honors earlier accepted receipts without mode and eventually idles without a
   });
 });
 
-it('holds subsequent batches for five minutes without spending their retry window', async () => {
+it('holds a queue for two hours without spending the next retry window', async () => {
   await withService({}, async ({ stateDir, clock, service }) => {
     const client = await connect(stateDir);
     const first = await makeEvent(stateDir, 'busy', { clock });
-    const next = await makeEvent(stateDir, 'next', { clock });
     const other = await makeEvent(stateDir, 'independent', { clock, sessionId: 'sess-2' });
     const batch = { sessionId: first.sessionId, requestId: 'busy-request' };
     const later = { sessionId: first.sessionId, requestId: 'next-request' };
     try {
       await client.beginDelivery({ ...batch, eventIds: [first.eventId] });
-      await client.reportDelivery({ ...batch, outcome: 'accepted', delivery: 'queued' });
+      await client.reportDelivery({ ...batch, outcome: 'accepted', delivery: 'queued', commandId: 'long-queue' });
+      const next = await makeEvent(stateDir, 'next', { clock });
+      await service.list();
       await clock.advance(299999);
       const listed = await service.list();
       assert.equal(listed.events.find(e => e.jobId === 'next').delivery.status, 'pending');
       assert.deepEqual((await client.listDeliverableEvents()).events.map(e => e.eventId), [other.eventId]);
       await assert.rejects(client.beginDelivery({ ...later, eventIds: [next.eventId] }), { code: 'EVENT_NOT_DELIVERABLE' });
       await clock.advance(1);
+      for (let i = 0; i < 23; i++) {
+        await client.wakeProgress({ sessionId: first.sessionId, status: 'busy' });
+        await clock.advance(300000);
+      }
+      await assert.rejects(client.beginDelivery({ ...later, eventIds: [next.eventId] }), { code: 'EVENT_NOT_DELIVERABLE' });
+      await client.wakeProgress({ ...batch, commandId: 'long-queue', status: 'completed' });
       await client.beginDelivery({ ...later, eventIds: [next.eventId] });
       await client.reportDelivery({ ...later, outcome: 'rejected' });
       const stored = await getCompletionEvent(next.eventId, { stateDir });
-      assert.equal(stored.delivery.windowStartedAt, iso(BASE_TIME + 300000));
+      assert.equal(stored.delivery.windowStartedAt, iso(BASE_TIME + 7200000));
       assert.equal(stored.completedAt, next.completedAt);
       assert.equal(stored.delivery.status, 'pending');
       assert.equal((await getCompletionEvent(first.eventId, { stateDir })).delivery.consumedAt, iso(clock.now()));
@@ -871,10 +947,10 @@ it('defers unknown outcomes and unreported attempts for recovery without automat
   const stateDir = join(root, 'state');
   try {
     const eUnknown = await makeEvent(stateDir, 'job-unknown', { clock });
-    const eCrash = await makeEvent(stateDir, 'job-crash', { clock });
+    const eCrash = await makeEvent(stateDir, 'job-crash', { clock, sessionId: 'crash-session' });
     const eFresh = await makeEvent(stateDir, 'job-fresh', { clock, sessionId: 'sess-2' });
     const eRestart = await makeEvent(stateDir, 'job-restart', {
-      clock,
+      clock, sessionId: 'restart-session',
       delivery: {
         status: 'pending', attempts: 1, requestId: 'req-before-restart',
         attemptAt: iso(clock.now() - 1000), lastAttemptAt: iso(clock.now() - 1000),
@@ -927,7 +1003,7 @@ it('defers unknown outcomes and unreported attempts for recovery without automat
         assert.equal(unknownSummary.delivery.outcome, 'unknown');
 
         // Attempt persisted, then the extension connection dies before reporting: never deliverable again.
-        await client.beginDelivery({ sessionId: 'sess-1', requestId: 'req-crash', eventIds: [eCrash.eventId] });
+        await client.beginDelivery({ sessionId: eCrash.sessionId, requestId: 'req-crash', eventIds: [eCrash.eventId] });
         client.close();
         await waitUntil(async () => {
           const stored = await getCompletionEvent(eCrash.eventId, { stateDir, env: {} });

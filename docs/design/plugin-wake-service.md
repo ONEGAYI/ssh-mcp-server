@@ -5,7 +5,7 @@
 ### 实现落地摘要（2026-12-15）
 
 - 实现票据与提交：#62 服务底座 `ff35d5e`；#63 插件全局 MCP/绑定发现/`remote_bash` `3c573a9`；#64 任务观察/完成事件账本/版本排空 `d72f50a`；#65 扩展唤醒 `ba06243`（合并 `8697559`）；#66 插件级 hook `14f5a26`；#67 ZCode setup 迁移 `fb0c848`（合并 `ac05801`）；#68 CLI 统一服务客户端 `c5708ad`；#69 传输等待与驱动迁入共享服务 `b8cc8f4`。
-- 扩展不是推送订阅，而是每 1 秒轮询服务可投递事件，同会话按 2 秒合并窗合并后调用 `sessions.sendToSession`（带 `requestId` 队列投递）；扩展只做服务客户端，不 ensure/托管服务。
+- 扩展不是推送订阅，而是每 1 秒轮询服务可投递事件，同会话按 2 秒合并窗合并、确认空闲后调用 `sessions.sendToSession`（带 `requestId` 队列投递）；扩展只做服务客户端，不 ensure/托管服务。
 - 共享服务托管后台传输驱动（`managedBy: "service"`）；MCP 与 CLI 不再派生每任务等待器或每传输独立驱动。任务观察按 1 秒轮询（失败退避 500ms–8s）；完成事件即时投递窗口 5 分钟，最多 5 次有界退避尝试（1s–30s），超窗或不可重试结果转 `deferred` 待恢复。
 - **事件账本只覆盖命令任务完成事件，不扩展传输完成唤醒**：传输终态仍由服务托管的驱动写传输记录，通过 CLI `transfer wait/status/ack`、MCP `remote_upload`/`remote_download` 与恢复提示处理。
 - 迁移 action 固化为 `migrate_zcode`（`remote_setup` 与手动脚本 `--zcode-migration --local-root <dir> [--apply --revision <rev>]`）；无 revision 只预览，同 revision 一次原子写入按 hooks→MCP 顺序清理归属旧条目。
@@ -170,7 +170,7 @@ CLI ssh-mcp-job
 1. MCP `remote_bash` 或 CLI `run`/`start` 完成远端 `task_register` + `task_start` 并写本机任务记录后，向 `~/.ssh-mcp-agent/service/inbox/` 写一个任务观察登记（含绑定 profile 路径、`workspaceId`、`bindingName`（若有）、`sessionId`、`jobId`、`intent`、创建时间、稳定登记 id）；若服务正在运行，在同一操作中经 IPC 注册（失败或服务忙时依赖 inbox 持久文件并返回可观察 warning/状态）。
 2. 插件 hook 或 CLI `ensure` 拉起服务；服务读取 inbox（每 1 秒扫描），按绑定加载配置并与既有 `TaskService`/远端执行器交互，轮询任务状态与输出偏移（复用现有 `TaskService.wait` 逻辑）；连接失败按 500ms–8s 指数退避。
 3. 任务到达终态后，服务写本地完成记录与完成事件（含 schemaVersion、稳定 64 位十六进制 `eventId`、`jobId`、`workspaceId`、`binding`、`sessionId`、`intent`、最多 200 字符命令预览、状态、退出码/原因、耗时、完成时间、输出与 ack 提示），更新唤醒账本为 `pending`。事件按稳定 `eventId` 幂等，不重复生成。`eventId` 沿用 `TaskService.status()` 的派生 `sha256(JSON.stringify([workspaceId, jobId, state, completedAt]))`；其中派生首项历史上标记为 `workspaceId`，实际是绑定本地身份 `WorkspaceConfig.identity` 而非 profile 的 `workspaceId`，规则保持不变以兼容既有事件。
-4. 扩展进程轮询服务可投递事件，服务将可投递事件按会话分组；扩展按 2 秒短窗合并后调用 `sessions.sendToSession`，投递前持久化尝试（`requestId`/`attemptAt`），接受后写 `delivered`（含 `inputId`/`commandId` 回执标识和 `queuedAt` 或 `startedAt`），同会话后续事件等待上一批释放，可重试拒绝按有界退避（1s–30s）重试，最多 5 次；未知结果/未回报尝试转为待恢复且不自动重发。
+4. 扩展进程轮询服务可投递事件，服务将可投递事件按会话分组；扩展按 2 秒短窗合并并确认空闲后调用 `sessions.sendToSession`，投递前持久化尝试（`requestId`/`attemptAt`），接受后写 `delivered`（含 `inputId`/`commandId` 回执标识和 `queuedAt` 或 `startedAt`），同会话后续事件等待上一批释放，可重试拒绝按有界退避（1s–30s）重试，最多 5 次；未知结果/未回报尝试转为待恢复且不自动重发。
 5. 等待上一批消费时暂停计时，释放后重开 5 分钟投递窗口。若窗口内无法送达（扩展未授权、会话不可达、会话已删除等），保留在账本并转为 `deferred` 待恢复；不阻止服务空闲退出，不向其他会话转发；下一次 `UserPromptSubmit` 或 `remote_pending` 读取账本并注入未确认结果。
 6. 任务终态后的 `remote_ack` 仍由现有工具/CLI 完成；只有 ack 后才从待处理语义中移除并确认事件，避免“只打印结果不等于已处理”。任务在完成事件可投递前已被 ack 时抑制/确认对应唤醒事件。
 7. 传输不写入上述完成事件账本：服务托管传输驱动并更新传输记录与 `transfers/` 登记，由传输工具/CLI 与恢复提示完成结果读取与确认；扩展不会因传输完成被唤醒。
@@ -197,7 +197,7 @@ CLI ssh-mcp-job
 
 ### 5.1 允许的插件 hook（仅插件级，非工作区）
 
-- `Stop`：钩子脚本保持薄入口（wrapper 超时 12 秒）；读取当前 `cwd` 与 `session_id`，离线发现当前会话/绑定的未确认任务、未完成观察登记、待恢复完成事件或待处理传输；存在工作时写入待接管传输登记并调用 `ssh-mcp-job service ensure`，立即返回，不阻塞等待器，也不启动每任务进程；另向已运行的同版本服务报告本会话回合结束（`sessionStopped`），失败静默。没有待接管工作时不启动服务，不创建服务目录。输入非法/无绑定/状态不可读时退出 0，不阻塞主回合。
+- `Stop`：钩子脚本保持薄入口（wrapper 超时 12 秒）；读取当前 `cwd` 与 `session_id`，离线发现当前会话/绑定的未确认任务、未完成观察登记、待恢复完成事件或待处理传输；存在工作时写入待接管传输登记并调用 `ssh-mcp-job service ensure`，立即返回，不阻塞等待器，也不启动每任务进程；不再推断宿主输入是否处理完毕。没有待接管工作时不启动服务，不创建服务目录。输入非法/无绑定/状态不可读时退出 0，不阻塞主回合。
 - `UserPromptSubmit`：恢复提示注入（wrapper 超时 15 秒）——由当前会话离线发现绑定的待确认任务、观察登记、未确认完成事件、待处理传输与服务状态，向模型注入真实会话标识、绑定列表与处理指引（`remote_bash`/`remote_wait`/`remote_output`/`remote_status`/`remote_ack`/`remote_bindings`/`remote_service` 与 CLI/传输指引）；离线可用的读取，不依赖 SSH；存在工作时 ensure 服务，否则只读状态。输出受 8 KiB 预算约束并提示截断后查询完整列表。
 - `SessionStart`：可选远端规则/技能目录注入（wrapper 超时 65 秒），保留现有 profile `sessionStart` 开关语义，默认关闭；仅对启用的绑定执行并受总输出预算限制（16 KiB，超出截断并提示），不作为必需路径。
 - 插件 hook 不需要工作区信任，自动启用 hook runner；不向项目 `.zcode/config.json` 写 hook。`hooks/entry.mjs` 是稳定、无依赖的包装器，动态导入 `build/cli/plugin-hook.js`，构建缺失或处理失败时静默退出 0。
@@ -233,11 +233,8 @@ CLI ssh-mcp-job
 
 ### 6.2 唤醒消息
 
-- 对同一会话，在一个默认 2 秒合并窗口（可配置）内到达的完成事件合并为一条唤醒输入；通过 `sessions.sendToSession` 的队列投递（带 `requestId`，沿用宿主扩展发的 `queue` 语义），不中断当前轮。扩展每会话暂存最多 50 个事件。跨窗口按[同会话单飞](wake-single-flight.md)限制在途通知：宿主接受后区分排队与立即执行，等待整批确认、Stop 推断消费或超时再合并补投。期间待投事件暂停过期，释放后重新计算 5 分钟窗口。
-- 消息为有界摘要（默认最多 10 条事件/批、总长度上限 4000 字符，超出截断并说明另有事件），不内嵌完整日志、stdout/stderr 或环境变量：
-  - 开头标识“这是来自 ssh-mcp 插件/共享服务的自动完成通知，不是用户的新指令”，并带 `sessionId`；
-  - 每个任务：`jobId`、`intent`（有界）、命令预览（有界）、状态、退出码/错误摘要、耗时、`eventId`、完成时间；
-  - 说明：使用 `remote_output`/`remote_status` 读取日志与状态，处理结果后调用 `remote_ack`（多项可 `jobIds` 批量），不得改变任务归属或转发给其他会话。
+- 默认合并 2 秒，`readSession` 确认空闲后再持锁认领。通过 `sessions.sendToSession` 发送固定短提示，引导按原编号查询，不含任务明细。用 `waitSessions` 跟踪具体操作；等待审批、排队或无法确认时不再发。只采信对应操作终态，不根据 Stop、任务确认或超时放行。
+- 全局 Prompt 钩子在 `additionalContext` 合并结果，优先失败，跨绑定共用 10 条、8 KiB 上限。服务按本次快照抑制多余提醒，处理结果后仍需 `remote_ack`。详见[唯一主动唤醒](wake-single-flight.md)。
 - 投递回执只表示 Host 接受提交；扩展/服务记录接受的 `inputId`/`commandId` 或投递状态用于幂等去重；状态未知时不重复自动重发（沿用宿主 `accepted`/`unknown` 纪律），记为待确认由恢复路径处理。投递前先在服务账本持久化本次尝试，等待回执期间同会话不能再次认领。崩溃、断线或自认领起 5 分钟仍无回执的尝试，转为待恢复且不自动重发。
 - 可重试结果（`rejected`/`not-granted`/`forbidden`/`unavailable`）按有界退避重试（默认最多 5 次，1s–30s），超过 5 分钟窗口或次数上限转 `deferred`；会话已删除、已归档或不可达不自动改投其他会话；下一次用户继续原会话时由恢复 hook 提示。
 - 扩展冷会话唤醒（对已去激活/未驻留会话）在真实 ZCode 4.2.1 上尚未验证（见 §12 与验收清单），票据中列为实测验收门槛。
@@ -271,7 +268,7 @@ CLI ssh-mcp-job
 
 - 本机 IPC 端点仅当前用户可访问；POSIX 状态目录 0700、`service.json`/`token` 等 0600（Windows 上 chmod 跳过，依赖用户主目录/命名管道访问控制，真实 ACL 待验收）；不监听网络端口。
 - 服务只读取 profile 指定的 SSH 配置路径与连接引用；密码/私钥不写入 `service.json`、日志或命令行参数。
-- 日志对命令与输出做必要脱敏；唤醒摘要中的命令预览与 intent/错误摘要均有界，不倾倒完整输出或环境变量；事件账本只存有界摘要字段。
+- 日志对命令与输出做必要脱敏；Prompt 摘要中的命令预览与 intent/错误摘要均有界，不倾倒完整输出或环境变量；事件账本只存有界摘要字段。
 - 每个请求校验令牌、协议/构建版本、客户端类型与会话/工作区/绑定归属；跨会话访问沿用现有拒绝语义；未知字段拒绝。
 - `remote_bash` 保持命令白名单/黑名单与宿主 MCP 审批；风险标注为高（destructiveHint）。
 - 扩展 `sessions.write` 授权是用户显式动作；未授权不视为服务故障，事件仍可恢复。
@@ -294,7 +291,7 @@ CLI ssh-mcp-job
 
 - 插件 MCP：`remote_bash` 参数顺序与校验、`sessionId` 从 `_meta` 推断、缺失时补充与冲突拒绝、多绑定默认/歧义拒绝、`binding` 选择、高风险标注、超时/取消/ack 归属、`remote_service` 只读约束、工具定义 20 KiB 预算。
 - 共享服务：单例竞争、命名管道/UDS 权限与令牌校验、状态文件/心跳、租约与 5 分钟空闲退出（可注入时钟）、任务登记 inbox 恢复、崩溃重启核对远端状态不重复执行、版本兼容/不兼容空闲/忙时行为、`service stop/reap` 清理与 PID 复用保护。
-- 唤醒：完成事件生成与 `eventId` 幂等、2 秒短窗合并且有界摘要内容、会话隔离、投递失败有界重试与账本补投、会话删除不改投、`sessions.write` 拒绝/未知结果待恢复。
+- 唤醒：完成事件生成与 `eventId` 幂等、空闲短提醒与有界 Prompt 摘要、会话隔离、投递失败有界重试与账本补投、会话删除不改投、`sessions.write` 拒绝/未知结果待恢复。
 - 插件 hook：Stop 薄入口条件与幂等、UserPromptSubmit 离线恢复上下文、SessionStart 开关与预算、待处理传输登记/恢复提示、旧 ZCode hook/MCP 条目 `migrate_zcode` 预览后按归属清理且保留 Codex/AGY。
 - CLI：`run`/`wait` 保持阻塞语义而等待走服务、服务未运行自动 ensure、`pending` 离线可读、`service` 子命令与 `transfer` 服务客户端输出/退出码兼容。
 - 传输服务托管：MCP/CLI 启动经服务托管驱动、服务崩溃/停止后只续传未确认数据、paused/unknown 不自动驱动/确认、`service reap` 清理旧驱动且保留可恢复记录。

@@ -3,10 +3,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   DEFAULT_EXTENSION_MERGE_WINDOW_MS,
-  DEFAULT_EXTENSION_MAX_PROMPT_CHARS,
   resolveExtensionWakeOptions,
 } from '../build/extension/config.js';
-import { buildWakePrompt } from '../build/extension/summary.js';
 import { classifySendError, classifySendResult } from '../build/extension/receipt.js';
 import { ExtensionWakeEngine } from '../build/extension/engine.js';
 
@@ -97,8 +95,9 @@ function createFakeService(timeline = []) {
   const client = {
     async listDeliverableEvents() {
       state.calls.push({ method: 'listDeliverableEvents' });
-      return { events: state.visible.map(event => JSON.parse(JSON.stringify(event))) };
+      return { watches: [], events: state.visible.map(event => JSON.parse(JSON.stringify(event))) };
     },
+    async wakeProgress(input) { state.calls.push({ method: 'wakeProgress', ...input }); },
     async beginDelivery(input) {
       state.calls.push({ method: 'beginDelivery', ...input });
       timeline.push(`begin:${input.requestId}`);
@@ -140,6 +139,10 @@ function createFakeContext(timeline, options = {}) {
       },
     },
     sessions: {
+      async readSession({sessionId}) {
+        return { view: 'summary', summary: { session: { sessionId }, status: 'idle' } };
+      },
+      async waitSessions() { return {status: 'unknown', operations: []}; },
       async sendToSession(input) {
         calls.sendToSession.push(input);
         timeline.push(`send:${input.sessionId}:${input.requestId}`);
@@ -166,113 +169,58 @@ function makeEngine(ctx, service, clock, overrides = {}) {
     pollIntervalMs: 60000,
     reconnectBaseMs: 1000,
     reconnectMaxMs: 4000,
-    maxEventsPerBatch: 10,
-    maxPromptChars: 4000,
     ...overrides,
   });
 }
 
 it('uses a 2 second default merge window and validates injectable wake options', () => {
   assert.equal(DEFAULT_EXTENSION_MERGE_WINDOW_MS, 2000);
-  assert.equal(DEFAULT_EXTENSION_MAX_PROMPT_CHARS, 4000);
   const defaults = resolveExtensionWakeOptions();
   assert.equal(defaults.mergeWindowMs, 2000);
   assert.equal(defaults.pollIntervalMs, 1000);
-  assert.equal(defaults.maxEventsPerBatch, 10);
-  assert.equal(defaults.maxPromptChars, 4000);
   assert.equal(defaults.reconnectBaseMs > 0, true);
   assert.equal(defaults.reconnectMaxMs >= defaults.reconnectBaseMs, true);
-  const custom = resolveExtensionWakeOptions({ mergeWindowMs: 0, maxEventsPerBatch: 2, maxPromptChars: 900 });
+  const custom = resolveExtensionWakeOptions({ mergeWindowMs: 0 });
   assert.equal(custom.mergeWindowMs, 0);
-  assert.equal(custom.maxEventsPerBatch, 2);
-  assert.equal(custom.maxPromptChars, 900);
   assert.throws(() => resolveExtensionWakeOptions({ mergeWindowMs: -1 }));
-  assert.throws(() => resolveExtensionWakeOptions({ maxEventsPerBatch: 0 }));
   assert.throws(() => resolveExtensionWakeOptions({ reconnectMaxMs: 10, reconnectBaseMs: 20 }));
 });
 
-it('builds a bounded wake prompt with required task fields, guidance and no logs or env', () => {
-  const event = summaryEvent('job-alpha', {
-    intent: 'run the acceptance suite',
-    commandPreview: 'npm test -- --grep acceptance',
-    state: 'exited',
-    exitCode: 0,
-    durationMs: 3456,
-    stdout: 'SECRET_STDOUT_SHOULD_NOT_APPEAR',
-    stderr: 'SECRET_STDERR_SHOULD_NOT_APPEAR',
-    env: { SECRET_TOKEN: 'do-not-leak' },
-    logTail: 'SECRET_LOG_TAIL',
-  });
-  const built = buildWakePrompt([event], { maxEventsPerBatch: 10, maxPromptChars: 4000 });
-  assert.equal(built.truncated, false);
-  assert.equal(built.omittedCount, 0);
-  assert.deepEqual(built.includedEventIds, [event.eventId]);
-  const prompt = built.prompt;
-  assert.ok(prompt.length <= 4000);
-  assert.equal(prompt.includes('不是用户的新指令'), true);
-  assert.equal(prompt.includes('ssh-mcp'), true);
-  assert.equal(prompt.includes('job-alpha'), true);
-  assert.equal(prompt.includes(event.eventId), true);
-  assert.equal(prompt.includes('sess-1'), true);
-  assert.equal(prompt.includes('run the acceptance suite'), true);
-  assert.equal(prompt.includes('npm test -- --grep acceptance'), true);
-  assert.equal(prompt.includes('exited'), true);
-  assert.equal(prompt.includes('0'), true);
-  assert.equal(prompt.includes('3456'), true);
-  assert.equal(prompt.includes('remote_output'), true);
-  assert.equal(prompt.includes('remote_status'), true);
-  assert.equal(prompt.includes('remote_ack'), true);
-  assert.equal(prompt.includes('jobIds'), true);
-  assert.equal(prompt.includes('SECRET'), false);
-  assert.equal(prompt.includes('do-not-leak'), false);
-
-  const failed = summaryEvent('job-beta', {
-    state: 'cancelled', exitCode: undefined, reason: 'cancelled by user', durationMs: 12,
-  });
-  delete failed.exitCode;
-  const failedPrompt = buildWakePrompt([failed]).prompt;
-  assert.equal(failedPrompt.includes('cancelled'), true);
-  assert.equal(failedPrompt.includes('cancelled by user'), true);
+it('never sends when session is busy, archived, unreadable, ambiguous or missing wait support', async () => {
+  const clock = new ManualClock();
+  const service = createFakeService();
+  service.state.visible = [summaryEvent('job-1')];
+  const { ctx, calls } = createFakeContext([]);
+  const engine = makeEngine(ctx, service, clock);
+  const check = async () => { await engine.pollOnce(); await clock.advance(2000); };
+  try {
+    for (const summary of [{status:'running'}, {status:'needs_attention'}, {status:'unknown'},
+      {status:'idle', archived:true}, {status:'idle', executionId:'active'}, {status:'idle',session:{sessionId:'elsewhere'}}]) {
+      ctx.sessions.readSession = async ({ sessionId }) => ({ view:'summary', summary: {session:{sessionId}, ...summary} });
+      await check();
+    }
+    ctx.sessions.readSession = async () => { throw Error('access denied'); };
+    await check();
+    ctx.sessions.waitSessions = undefined;
+    ctx.sessions.readSession = async ({sessionId}) => ({ view:'summary', summary:{session:{sessionId},status:'idle'} });
+    await check();
+    assert.equal(calls.sendToSession.length, 0);
+    assert.equal(service.state.claimed.length, 0);
+    assert.equal(service.state.calls.filter(c => c.method === 'wakeProgress').length, 2);
+  } finally { await engine.stop(); }
 });
 
-it('truncates fields, caps batch size and total prompt length with an explicit truncation notice', () => {
-  const longIntent = `INTENT-${'A'.repeat(800)}`;
-  const longCommand = `COMMAND-${'B'.repeat(800)}`;
-  const single = summaryEvent('job-long', { intent: longIntent, commandPreview: longCommand, reason: 'R'.repeat(800) });
-  const singlePrompt = buildWakePrompt([single], { maxPromptChars: 4000 }).prompt;
-  assert.ok(singlePrompt.length <= 4000);
-  assert.equal(singlePrompt.includes('A'.repeat(300)), false);
-  assert.equal(singlePrompt.includes('B'.repeat(300)), false);
-  assert.equal(singlePrompt.includes('R'.repeat(300)), false);
-  assert.equal(singlePrompt.includes('…'), true);
-
-  const many = Array.from({ length: 12 }, (_, index) => summaryEvent(`job-${index}`));
-  const capped = buildWakePrompt(many, { maxEventsPerBatch: 10, maxPromptChars: 4000 });
-  assert.equal(capped.truncated, true);
-  assert.equal(capped.includedEventIds.length, 10);
-  assert.equal(capped.omittedCount, 2);
-  assert.equal(capped.prompt.includes('已截断'), true);
-  assert.equal(capped.prompt.includes('另有 2 个未列出'), true);
-  assert.ok(capped.prompt.length <= 4000);
-  assert.equal(capped.prompt.includes(many[10].eventId), false);
-
-  const budgeted = buildWakePrompt(
-    Array.from({ length: 8 }, (_, index) => summaryEvent(`job-budget-${index}`)),
-    { maxEventsPerBatch: 10, maxPromptChars: 1200 },
-  );
-  assert.ok(budgeted.prompt.length <= 1200);
-  assert.equal(budgeted.truncated, true);
-  assert.ok(budgeted.includedEventIds.length < 8);
-  assert.ok(budgeted.omittedCount > 0);
-  assert.equal(budgeted.prompt.includes('已截断'), true);
-  for (const eventId of budgeted.includedEventIds) {
-    assert.equal(budgeted.prompt.includes(eventId), true);
-  }
-
-  assert.throws(
-    () => buildWakePrompt([summaryEvent('job-a', { sessionId: 'sess-1' }), summaryEvent('job-b', { sessionId: 'sess-2' })]),
-    /session/i,
-  );
+it('refuses active sends with an old service that cannot return durable watches', async () => {
+  const clock = new ManualClock();
+  const service = createFakeService();
+  service.client.listDeliverableEvents = async () => ({ events: [summaryEvent('unsafe')] });
+  const { ctx, calls } = createFakeContext([]);
+  const engine = makeEngine(ctx, service, clock);
+  try {
+    await engine.start();
+    await clock.advance(2000);
+    assert.equal(calls.sendToSession.length, 0);
+  } finally { await engine.stop(); }
 });
 
 it('classifies sendToSession results and thrown errors into delivery outcomes', () => {
@@ -353,9 +301,7 @@ it('merges same-session events inside the 2s window, splits at 2.1s, and isolate
     assert.equal(calls.sendToSession.length, 1);
     const firstSend = calls.sendToSession[0];
     assert.equal(firstSend.sessionId, 'sess-1');
-    assert.equal(firstSend.prompt.includes('job-A'), true);
-    assert.equal(firstSend.prompt.includes('job-B'), true);
-    assert.equal(firstSend.prompt.includes('job-C'), false);
+    assert.doesNotMatch(firstSend.prompt, /job-[ABC]/);
     const firstClaim = service.state.claimed[0];
     assert.deepEqual(firstClaim.eventIds, [eventA.eventId, eventB.eventId]);
     assert.equal(firstClaim.requestId, firstSend.requestId);
@@ -379,9 +325,7 @@ it('merges same-session events inside the 2s window, splits at 2.1s, and isolate
     assert.equal(calls.sendToSession.length, 2);
     const secondSend = calls.sendToSession[1];
     assert.equal(secondSend.sessionId, 'sess-1');
-    assert.equal(secondSend.prompt.includes('job-C'), true);
-    assert.equal(secondSend.prompt.includes('job-A'), false);
-    assert.equal(secondSend.prompt.includes('job-B'), false);
+    assert.equal(firstSend.prompt, secondSend.prompt);
     assert.deepEqual(service.state.claimed[1].eventIds, [eventC.eventId]);
     assert.notEqual(secondSend.requestId, firstSend.requestId);
   } finally {
@@ -406,12 +350,8 @@ it('keeps different sessions in independent windows and never merges or cross-se
     assert.equal(calls.sendToSession.length, 2);
     const bySession = Object.fromEntries(calls.sendToSession.map(input => [input.sessionId, input]));
     assert.deepEqual(Object.keys(bySession).sort(), ['sess-1', 'sess-2']);
-    assert.equal(bySession['sess-1'].prompt.includes('job-s1'), true);
-    assert.equal(bySession['sess-1'].prompt.includes('job-s2'), false);
-    assert.equal(bySession['sess-2'].prompt.includes('job-s2'), true);
-    assert.equal(bySession['sess-2'].prompt.includes('job-s1'), false);
-    assert.equal(bySession['sess-1'].prompt.includes('sess-1'), true);
-    assert.equal(bySession['sess-2'].prompt.includes('sess-2'), true);
+    assert.equal(bySession['sess-1'].prompt, bySession['sess-2'].prompt);
+    assert.doesNotMatch(bySession['sess-1'].prompt, /job-s1|job-s2/);
     assert.deepEqual(service.state.claimed.map(claim => [claim.sessionId, claim.eventIds]), [
       ['sess-1', [s1Event.eventId]],
       ['sess-2', [s2Event.eventId]],
@@ -421,37 +361,25 @@ it('keeps different sessions in independent windows and never merges or cross-se
   }
 });
 
-it('caps a batch, reports truncation and delivers omitted events in a follow-up batch', async () => {
-  const clock = new ManualClock(1_000_000);
-  const timeline = [];
-  const service = createFakeService(timeline);
-  const events = [summaryEvent('job-t1'), summaryEvent('job-t2'), summaryEvent('job-t3')];
+it('rings once for more than ten results without copying task data into the input queue', async () => {
+  const clock = new ManualClock();
+  const service = createFakeService();
+  const events = Array.from({ length: 25 }, (_, n) => summaryEvent('private-' + n, {reason:'private-error'}));
   service.state.visible = [...events];
-  const { ctx, calls } = createFakeContext(timeline);
-  const engine = makeEngine(ctx, service, clock, { maxEventsPerBatch: 2 });
+  const { ctx, calls } = createFakeContext([]);
+  const engine = makeEngine(ctx, service, clock);
   try {
     await engine.start();
     await clock.advance(2000);
     assert.equal(calls.sendToSession.length, 1);
-    const firstPrompt = calls.sendToSession[0].prompt;
-    assert.equal(firstPrompt.includes('job-t1'), true);
-    assert.equal(firstPrompt.includes('job-t2'), true);
-    assert.equal(firstPrompt.includes('job-t3'), false);
-    assert.equal(firstPrompt.includes('已截断'), true);
-    assert.equal(firstPrompt.includes('另有 1 个未列出'), true);
-    assert.deepEqual(service.state.claimed[0].eventIds, [events[0].eventId, events[1].eventId]);
-    assert.deepEqual(service.state.visible.map(event => event.jobId), ['job-t3']);
-
-    clock.setNow(clock.now() + 1000);
-    await engine.pollOnce();
-    await clock.advance(2000);
-    assert.equal(calls.sendToSession.length, 2);
-    assert.equal(calls.sendToSession[1].prompt.includes('job-t3'), true);
-    assert.equal(calls.sendToSession[1].prompt.includes('job-t1'), false);
-    assert.deepEqual(service.state.claimed[1].eventIds, [events[2].eventId]);
-  } finally {
-    await engine.stop();
-  }
+    assert.deepEqual(service.state.claimed[0].eventIds, events.map(e => e.eventId));
+    const { prompt } = calls.sendToSession[0];
+    assert.ok(prompt.length < 200);
+    assert.match(prompt, /不是用户的新指令/);
+    assert.match(prompt, /remote_pending/);
+    assert.doesNotMatch(prompt, /private-|jobId|eventId|commandPreview|intent/);
+    assert.equal(service.state.visible.length, 0);
+  } finally { await engine.stop(); }
 });
 
 it('reports not-granted and unknown send failures without crashing and keeps timers alive', async () => {

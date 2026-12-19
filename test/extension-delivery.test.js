@@ -72,6 +72,10 @@ function createHost(sendImpl) {
       },
     },
     sessions: {
+      async readSession({ sessionId }) { return { view: 'summary', summary: { session: { sessionId }, status: 'idle' } }; },
+      async waitSessions({ operations }) {
+        return { status: 'timed_out', operations: operations.map(operation => ({ operation, status: 'queued' })) };
+      },
       async sendToSession(input) {
         calls.send.push(input);
         return sendImpl(input, calls.send.length);
@@ -151,7 +155,7 @@ it('delivers an accepted wake end-to-end, persists the attempt before send and s
       assert.equal(calls.send.length, 1);
       assert.equal(calls.grants.length, 1);
       assert.equal(calls.send[0].sessionId, 'sess-1');
-      assert.equal(calls.send[0].prompt.includes('job-happy'), true);
+      assert.equal(calls.send[0].prompt.includes('job-happy'), false);
       assert.equal(calls.send[0].prompt.includes('不是用户的新指令'), true);
       const client = await connectWaitService({ stateDir, clientType: 'cli' });
       try {
@@ -174,34 +178,59 @@ it('delivers an accepted wake end-to-end, persists the attempt before send and s
   });
 });
 
-it('queues once across merge windows and sends one catch-up summary after consumption', async () => {
+it('rings only on idle and waits for the exact operation across reconnects without sending task details', async () => {
   await withService({}, async ({ stateDir, prepare }) => {
-    const first = await writeEvent(stateDir, 'initial');
+    const first = await writeEvent(stateDir, 'job-first');
     await prepare(() => {});
-    const { ctx, calls } = createHost((input, n) => acceptedResult(input, 'queued-' + n));
-    const engine = new ExtensionWakeEngine(ctx, engineOptions(stateDir));
-    const hook = await connectWaitService({ stateDir, clientType: 'hook' });
-    const delivered = async event => (await getCompletionEvent(event.eventId, { stateDir })).delivery.status === 'delivered';
+    let idle = false;
+    let status = 'queued';
+    let waits = 0;
+    let reads = 0;
+    let operation;
+    const { ctx, calls } = createHost((input, n) => {
+      const result = acceptedResult(input, 'watch-' + n);
+      operation = result.operation;
+      return result;
+    });
+    const targets = [];
+    ctx.sessions.readSession = async ({ sessionId, view }) => {
+      assert.equal(view, 'summary');
+      reads++;
+      return { view, summary: { session: { sessionId }, status: idle ? 'idle' : 'running' } };
+    };
+    ctx.sessions.waitSessions = async ({operations}) => {
+      targets.push(operations[0]);
+      waits++;
+      const target = status === 'different' ? { ...operation, commandId: 'wrong' } : operation;
+      return { status: 'completed', operations: [{ operation: target, status: status === 'different' ? 'completed' : status }] };
+    };
+    let engine = new ExtensionWakeEngine(ctx, engineOptions(stateDir));
     try {
       await engine.start();
-      await waitUntil(() => delivered(first));
-      const second = await writeEvent(stateDir, 'follow-up-a');
-      // Each independent delivery proves the engine polled and flushed a new window.
-      const independent = await writeEvent(stateDir, 'other-a', { sessionId: 'other-a' });
-      await waitUntil(() => delivered(independent));
-      await hook.sessionStopped(first.sessionId);
-      const third = await writeEvent(stateDir, 'follow-up-b');
-      const another = await writeEvent(stateDir, 'other-b', { sessionId: 'other-b' });
-      await waitUntil(() => delivered(another));
-      const own = () => calls.send.filter(input => input.sessionId === first.sessionId);
-      assert.equal(own().length, 1);
-      await hook.sessionStopped(first.sessionId);
-      await waitUntil(async () => await delivered(second) && await delivered(third));
-      assert.equal(own().length, 2);
-      assert.match(own()[1].prompt, /follow-up-a/);
-      assert.match(own()[1].prompt, /follow-up-b/);
-      assert.doesNotMatch(own()[1].prompt, /initial|other-a|other-b/);
-    } finally { hook.close(); await engine.stop(); }
+      await waitUntil(() => reads >= 2);
+      assert.equal(calls.send.length, 0);
+      assert.equal((await getCompletionEvent(first.eventId, { stateDir })).delivery.attempts, 0);
+      idle = true;
+      await waitUntil(() => waits > 0);
+      assert.deepEqual(targets[0], operation);
+      assert.match(calls.send[0].prompt, /remote_pending/);
+      assert.doesNotMatch(calls.send[0].prompt, /job-first|eventId|commandPreview/);
+      await writeEvent(stateDir, 'new-result');
+      await engine.stop();
+      engine = new ExtensionWakeEngine(ctx, engineOptions(stateDir));
+      await engine.start();
+      for (const state of ['queued','accepted','running','needs_attention','unknown','different']) {
+        const prev = waits;
+        status = state;
+        await waitUntil(() => waits > prev);
+        assert.equal(calls.send.length, 1);
+      }
+      assert.equal(targets.at(-1).commandId, 'watch-1');
+      assert.equal(targets.at(-1).sessionId, first.sessionId);
+      status = 'completed';
+      await waitUntil(() => calls.send.length === 2);
+      assert.equal((await getCompletionEvent(first.eventId, { stateDir })).delivery.wakeResult, 'completed');
+    } finally { await engine.stop(); }
   });
 });
 
@@ -241,9 +270,9 @@ it('retries rejected events with bounded backoff, defers them, and keeps session
       const sendsForS2 = calls.send.filter(input => input.sessionId === 'sess-2');
       assert.equal(sendsForS1.length, 2);
       assert.equal(sendsForS2.length, 1);
-      assert.equal(sendsForS2[0].prompt.includes('job-ok'), true);
+      assert.equal(sendsForS2[0].prompt.includes('job-ok'), false);
       assert.equal(sendsForS2[0].prompt.includes('job-rejected'), false);
-      assert.equal(sendsForS1.every(input => input.prompt.includes('job-rejected') && !input.prompt.includes('job-ok')), true);
+      assert.equal(sendsForS1.every(input => !input.prompt.includes('job-rejected') && !input.prompt.includes('job-ok')), true);
       await new Promise(resolve => setTimeout(resolve, 150));
       assert.equal(calls.send.filter(input => input.sessionId === 'sess-1').length, 2, 'no hot retry loop after deferral');
       const client = await connectWaitService({ stateDir, clientType: 'cli' });
@@ -447,7 +476,7 @@ it('does not start or create the service state directory when unavailable, then 
       assert.equal(stored.delivery.outcome, 'accepted');
       assert.equal(calls.send.length, 1);
       assert.equal(calls.send[0].sessionId, 'sess-1');
-      assert.equal(calls.send[0].prompt.includes('job-catchup'), true);
+      assert.equal(calls.send[0].prompt.includes('job-catchup'), false);
     } finally {
       await engine.stop();
     }
@@ -475,7 +504,7 @@ it('activate/deactivate entry exposes idempotent lifecycle and stops polling aft
 
       const second = await writeEvent(stateDir, 'job-entry-2');
       await new Promise(resolve => setTimeout(resolve, 120));
-      assert.equal(calls.send.filter(input => input.prompt.includes('job-entry-2')).length, 0);
+      assert.equal(calls.send.length, 1);
       const stored = await getCompletionEvent(second.eventId, { stateDir, env: {} });
       assert.equal(stored.delivery.status, 'pending');
       assert.equal(stored.delivery.attempts, 0);

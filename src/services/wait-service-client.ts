@@ -38,6 +38,7 @@ import {
   type WaitServiceWaitTaskParams,
   type WaitServiceWaitTaskResult,
 } from "./wait-service-protocol.js";
+import type { WakeProgress } from "./wait-service-events.js";
 import type { TransferOutcome } from "./transfer-service.js";
 import type { TaskObservationRegistration } from "./wait-service-inbox.js";
 
@@ -452,9 +453,12 @@ export class WaitServiceClient {
     );
   }
 
-  /** Hook-only: a turn ended, not an acknowledgement of task results. */
-  sessionStopped(sessionId: string): Promise<{ ok: true }> {
-    return this.request("sessionStopped", { sessionId });
+  promptCovered(sessionId: string, eventIds: string[]): Promise<{ ok: true }> {
+    return this.request("promptCovered", { sessionId, eventIds });
+  }
+
+  wakeProgress(input: WakeProgress): Promise<{ ok: true }> {
+    return this.request("wakeProgress", { ...input });
   }
 
   /** Extension-only: report the host sendToSession receipt for a persisted attempt. */

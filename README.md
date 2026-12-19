@@ -13,7 +13,7 @@
 
 1. **启动**：在线安装后重开 ZCode。离线用户将离线包完整解压到固定目录（例如 `D:/Tools/ssh-mcp`），保存工作并完全退出 ZCode（含托盘），双击 `ZCode-Offline.cmd`。核对目录和版本后输入 `y`，它会安装到当前用户并打开 ZCode。没有系统 Node 时，以后也从这里启动。
 2. **接入项目**：插件全局提供 `ssh-mcp-setup` 与 `ssh-mcp-workspace`。在项目对话中调用 `remote_setup`（或先让 setup 技能引导）；它只在项目根生成 `.ssh-mcp-workspace.json` / `.ssh-mcp-workspace.<名称>.json` 与连接配置，**不向项目 `.zcode/config.json` 写 hook/MCP 条目**，不需要 ZCode 工作区 hook 信任；全新项目不会创建 `.zcode` 目录。
-3. **日常命令**：用 `remote_bash`（第一参数 `intent`，第二参数 `command`）发起远端命令，它登记并启动持久任务后立即返回 `jobId`，不占用主回合，也不需要原生后台 Bash 挂等待器。共享等待服务持续观察任务，完成后插件扩展按 2 秒合并窗经 `sessions.sendToSession` 唤醒原会话；读取 `remote_output`/`remote_status` 并处理结果后用 `remote_ack` 确认（多项用 `jobIds` 批量）。`remote_wait` 只做最多 10 秒的短观察。
+3. **日常命令**：用 `remote_bash`（第一参数 `intent`，第二参数 `command`）发起远端命令，它登记并启动持久任务后立即返回 `jobId`，不占用主回合，也不需要原生后台 Bash 挂等待器。共享等待服务持续观察任务，完成结果先积攒，扩展只在原会话空闲时主动提醒；读取 `remote_output`/`remote_status` 并处理结果后用 `remote_ack` 确认（多项用 `jobIds` 批量）。`remote_wait` 只做最多 10 秒的短观察。
 4. **授权与服务**：插件清单声明 `sessions.write` 扩展授权；首次使用按 ZCode 提示授权，拒绝时完成事件仍保留在账本，由恢复提示与 `remote_pending` 接管。共享等待服务按需由插件 `Stop`/`UserPromptSubmit` hook 或 CLI 脱离启动，状态目录为 `~/.ssh-mcp-agent/service/`，空闲 5 分钟自动退出；用 `ssh-mcp-job service status|list|stop|reap` 排查或管理，MCP 的 `remote_service` 只读。
 5. **会话恢复**：`UserPromptSubmit` 插件 hook 离线注入真实会话标识、绑定、未确认任务/完成事件/传输与服务状态，不连 SSH；`SessionStart` 远端规则/技能注入沿用每绑定 `sessionStart` 开关，默认关闭。会话去激活后共享服务继续观察；冷会话唤醒是否拉起新轮仍待 ZCode 4.2.1 实测。
 6. **旧项目迁移**：若项目 `.zcode/config.json` 仍有旧 setup 写入的 `ssh-workspace-*` MCP 与 `recovery.js`/`session-start.js` hook，先调用 `remote_setup action="migrate_zcode"` 获取预览，再用返回的 `revision` 确认清理；只移除归属旧条目，保留空节点、外来/Codex/AGY 条目、旧 profile、任务/传输状态与 SSH 配置。手动入口见 `node scripts/setup-workspace.mjs --zcode-migration --local-root <项目绝对路径>`（加 `--revision <rev> [--apply]` 确认执行）。
@@ -258,9 +258,9 @@ ZCode 插件模式（推荐）：
 
 > 请用 remote_bash 在远端运行 make build，主回合先返回；收到完成唤醒后检查退出结果和日志，再确认处理。
 
-Agent 调用 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久远端任务后立即返回 `jobId`，主回合结束，不需要设置原生后台 Shell `run_in_background: true`，也不启动 `ssh-mcp-job run` 等待器。共享等待服务观察任务；完成后插件扩展按 2 秒合并窗经 `sessions.sendToSession` 唤醒原会话，摘要只含 `jobId`、`intent`、有界命令预览、状态、退出码/错误摘要、耗时与 `eventId`，不内嵌完整日志。Agent 收到唤醒后核对状态、读取日志并处理结果，再调用 `remote_ack`；一次处理多项结果时用 `jobIds` 批量确认，确认成功后任务从 `remote_pending` 移除。`remote_wait` 仅用于最多 10 秒的短观察，不替代完成投递。
+Agent 调用 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久远端任务后立即返回 `jobId`，主回合结束，不需要设置原生后台 Shell `run_in_background: true`，也不启动 `ssh-mcp-job run` 等待器。共享等待服务观察任务；插件扩展在会话空闲时发送一条短提醒，不把任务明细写进输入队列。Agent 收到唤醒后核对状态、读取日志并处理结果，再调用 `remote_ack`；一次处理多项结果时用 `jobIds` 批量确认，确认成功后任务从 `remote_pending` 移除。`remote_wait` 仅用于最多 10 秒的短观察，不替代完成投递。
 
-会话忙时，后续完成的任务先留在账本，不逐条排队。上一条通知处理完再合并补投；如果没有收到任务确认或回合结束信号，服务会在 5 分钟后放行。需要马上查看结果时，用 `remote_pending` 查询，别重复执行命令。
+会话忙碌或等待审批时，结果先记入账本。你主动发消息时，插件全局 `UserPromptSubmit` 钩子将未确认结果随本轮带入，失败优先，跨绑定合计最多 10 条、8 KiB。超出部分只报数量，可用 `remote_pending` 和 `remote_service action=list` 查询。即使你不发消息，扩展也会在确认空闲后主动提醒。同一会话只允许一条提醒在途；若无法确认上一条的状态，就保留结果等下次输入，不盲目重发。
 
 Codex、AGY 与未迁移旧项目：使用恢复钩子提供的真实 `sessionId` 与 job CLI 入口，按各自宿主后台流程运行 `run`/`wait`（Codex 本机命令会话续读，AGY `run_command` 异步通知与 `manage_task`，旧 ZCode 工作区原生后台 Shell）；CLI 自动 ensure 共享等待服务，结果仍按既有 `task-result` 格式交接并 `remote_ack`。旧工作区接入不再是 ZCode 的主流程，新项目请使用插件 `remote_bash`。
 

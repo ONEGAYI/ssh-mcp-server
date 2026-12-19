@@ -68,6 +68,9 @@ export interface CompletionEventDelivery {
   queuedAt?: string;
   startedAt?: string;
   consumedAt?: string;
+  coveredAt?: string;
+  wakePending?: true;
+  wakeResult?: "completed" | "failed" | "interrupted";
   windowStartedAt?: string;
   inputId?: string;
   lastError?: string;
@@ -180,7 +183,7 @@ const EVENT_KEYS = new Set([
 ]);
 const DELIVERY_KEYS = new Set([
   "status", "attempts", "nextAttemptAt", "lastAttemptAt", "deliveredAt", "queuedAt", "startedAt", "consumedAt", "windowStartedAt", "inputId", "lastError",
-  "requestId", "attemptAt", "commandId", "outcome",
+  "requestId", "attemptAt", "commandId", "outcome", "wakePending", "wakeResult", "coveredAt",
 ]);
 const NEXT_ACTION_KEYS = new Set(["readOutput", "checkStatus", "acknowledge"]);
 
@@ -235,7 +238,10 @@ function parseDelivery(value: unknown): CompletionEventDelivery | undefined {
   if (!validOptionalTimestamp(value.nextAttemptAt) || !validOptionalTimestamp(value.lastAttemptAt)
     || !validOptionalTimestamp(value.deliveredAt) || !validOptionalTimestamp(value.queuedAt)
     || !validOptionalTimestamp(value.startedAt) || !validOptionalTimestamp(value.consumedAt)
-    || !validOptionalTimestamp(value.windowStartedAt)) return undefined;
+    || !validOptionalTimestamp(value.coveredAt) || !validOptionalTimestamp(value.windowStartedAt)) return undefined;
+  if (value.wakePending !== undefined && value.wakePending !== true) return undefined;
+  if (value.wakeResult !== undefined && value.wakeResult !== "completed"
+    && value.wakeResult !== "failed" && value.wakeResult !== "interrupted") return undefined;
   if (value.inputId !== undefined && !nonEmptyString(value.inputId, 256)) return undefined;
   if (value.lastError !== undefined && !nonEmptyString(value.lastError, 500)) return undefined;
   if (value.requestId !== undefined
@@ -253,6 +259,9 @@ function parseDelivery(value: unknown): CompletionEventDelivery | undefined {
     ...(value.deliveredAt !== undefined ? { deliveredAt: value.deliveredAt as string } : {}),
     ...(value.queuedAt !== undefined ? { queuedAt: value.queuedAt as string } : {}),
     ...(value.startedAt !== undefined ? { startedAt: value.startedAt as string } : {}),
+    ...(value.coveredAt !== undefined ? { coveredAt: value.coveredAt as string } : {}),
+    ...(value.wakePending && { wakePending: true }),
+    ...(value.wakeResult && { wakeResult: value.wakeResult }),
     ...(value.consumedAt !== undefined ? { consumedAt: value.consumedAt as string } : {}),
     ...(value.windowStartedAt !== undefined ? { windowStartedAt: value.windowStartedAt as string } : {}),
     ...(value.inputId !== undefined ? { inputId: value.inputId as string } : {}),
@@ -584,37 +593,47 @@ export function deliveryWindowStart(event: CompletionEvent): number {
   return Date.parse(event.delivery.windowStartedAt ?? event.completedAt);
 }
 
-/** True when an attempt was persisted but no receipt outcome was ever recorded. */
+/** An acknowledgement is about a job, never proof that a host input has finished. */
 export function isCompletionEventDeliveryUnresolved(event: CompletionEvent): boolean {
-  const delivery = event.delivery;
-  if (delivery.attempts <= 0) return false;
-  if (delivery.requestId === undefined) return false;
-  if (delivery.outcome !== undefined) return false;
-  return delivery.status !== "delivered" && delivery.status !== "confirmed";
-}
-
-function notificationDeadline(event: CompletionEvent, timeout: number): number | undefined {
   const d = event.delivery;
-  if (event.wakeEligible === false) return undefined;
-  // Offline catch-up may already be past completedAt + deliveryWindowMs.
-  // Until the receipt arrives, the claim has its own bounded lease.
-  if (isCompletionEventDeliveryUnresolved(event)) {
-    return Date.parse(d.attemptAt ?? d.lastAttemptAt ?? event.completedAt) + timeout;
-  }
-  if (d.status !== "delivered" || d.consumedAt) return undefined;
-  const start = d.startedAt ?? d.deliveredAt;
-  return start ? Date.parse(start) + timeout : undefined;
+  return d.attempts > 0 && !!d.requestId && !d.outcome
+    && (d.wakePending === true || (d.status !== "delivered" && d.status !== "confirmed"));
 }
 
-/** Old ledgers may have more than one accepted batch per session. */
-export function notificationDeadlines(events: CompletionEvent[], timeout = DEFAULT_CONSUME_TIMEOUT_MS): Map<string, number> {
-  const deadlines = new Map<string, number>();
-  for (const event of events) {
-    const deadline = notificationDeadline(event, timeout);
-    if (deadline === undefined) continue;
-    deadlines.set(event.sessionId, Math.max(deadline, deadlines.get(event.sessionId) ?? deadline));
+export function holdsWake(event: CompletionEvent): boolean {
+  const d = event.delivery;
+  if (event.wakeEligible === false || d.consumedAt) return false;
+  // Old receipts may not carry wakePending; never infer success from elapsed time.
+  return d.wakePending === true || isCompletionEventDeliveryUnresolved(event)
+    || d.status === "delivered" || (d.outcome === "unknown" && d.status !== "confirmed");
+}
+
+/** Preserve the retry window during an unreported send or a watchable host
+ * operation. An untrackable receipt still blocks new wakes, but not idle exit. */
+export function pausedWakeSessions(events: CompletionEvent[]): Set<string> {
+  const sessions = new Set<string>();
+  for (const e of events) {
+    if (holdsWake(e) && (isCompletionEventDeliveryUnresolved(e) || (e.delivery.commandId && e.delivery.requestId))) {
+      sessions.add(e.sessionId);
+    }
   }
-  return deadlines;
+  return sessions;
+}
+
+export interface WakeWatch {
+  sessionId: string;
+  requestId: string;
+  commandId: string;
+}
+
+export type WakeProgress = (WakeWatch & { status: "completed" | "failed" | "interrupted" })
+  | { sessionId: string; status: "busy" };
+
+/** Only the unreported attempt has a deadline. Expiry means unknown, not consumed. */
+export function receiptDeadline(event: CompletionEvent, timeout: number): number | undefined {
+  if (!isCompletionEventDeliveryUnresolved(event)) return undefined;
+  const d = event.delivery;
+  return Date.parse(d.attemptAt ?? d.lastAttemptAt ?? event.completedAt) + timeout;
 }
 
 /** Refresh only waiting events, not the send itself or its retry budget. */
@@ -636,63 +655,63 @@ export async function refreshWaitingWindowsLocked(
   }
 }
 
-/** Called with the ledger lock held. Refresh waiters BEFORE removing the last
- * blocker, so an interrupted release can safely be retried after a restart. */
-export async function settleNotificationsLocked(
-  events: CompletionEvent[],
+/** Cover exactly the prompt snapshot, including items counted but not expanded.
+ * This suppresses an extra wake, not the user's responsibility to acknowledge. */
+export async function coverPromptEvents(
+  sessionId: string,
+  eventIds: string[],
   options: CompletionEventWindowOptions,
-  signal?: { sessionId: string; kind: "stop" } | { sessionId: string; kind: "ack"; eventId: string },
 ): Promise<boolean> {
-  const now = options.now ?? Date.now();
-  const timeout = options.consumeTimeoutMs ?? DEFAULT_CONSUME_TIMEOUT_MS;
-  const at = new Date(now).toISOString();
-  const releasing = new Set<string>();
-  const active = new Set<string>();
-  const changes = new Map<CompletionEvent, CompletionEventDeliveryPatch>();
-  for (const event of events) {
-    if (signal && event.sessionId !== signal.sessionId) continue;
-    const deadline = notificationDeadline(event, timeout);
-    if (deadline === undefined) continue;
-    const stopped = signal?.kind === "stop";
-    const acknowledged = signal?.kind === "ack" && signal.eventId === event.eventId;
-    if (isCompletionEventDeliveryUnresolved(event)) {
-      // A turn ending before the receipt tells us nothing about this send.
-      if (acknowledged) {
-        releasing.add(event.sessionId);
-      } else if (deadline <= now) {
-        changes.set(event, { status: "deferred", outcome: "unknown", lastError: "Delivery receipt timed out; recovery required" });
-        releasing.add(event.sessionId);
-      } else {
-        active.add(event.sessionId);
-      }
-      continue;
+  return withCompletionEventStoreLock(options, async () => {
+    const selected = new Set(eventIds);
+    const events = (await readCompletionEvents(options)).events.filter(e => selected.has(e.eventId));
+    if (events.some(e => e.sessionId !== sessionId || e.wakeEligible === false)) {
+      throw new CompletionEventStoreError("EVENT_SESSION_MISMATCH", "Prompt events must belong to the current ZCode session");
     }
-    const queued = event.delivery.queuedAt && !event.delivery.startedAt;
-    if (acknowledged || deadline <= now || (stopped && !queued)) {
-      changes.set(event, { consumedAt: at });
-      releasing.add(event.sessionId);
-    } else {
-      if (stopped) changes.set(event, { startedAt: at });
-      active.add(event.sessionId);
-    }
-  }
-  if (!changes.size && !releasing.size) return false;
-  for (const sessionId of active) releasing.delete(sessionId);
-  await refreshWaitingWindowsLocked(events, releasing, { ...options, now });
-  const paths = documentPaths(options);
-  for (const [event, patch] of changes) {
-    const updated = await writeCompletionEventDocument(completionEventPath(paths, event.eventId), {
-      ...event, delivery: { ...event.delivery, ...patch },
-    });
-    event.delivery = updated.delivery;
-  }
-  return true;
+    return coverEventsLocked(events, options);
+  });
 }
 
-export async function recordSessionStop(sessionId: string, options: CompletionEventWindowOptions): Promise<boolean> {
+/** Suppress another ring for a snapshot, not for jobs arriving after it. */
+export async function coverEventsLocked(events: CompletionEvent[], options: CompletionEventWindowOptions): Promise<boolean> {
+  const paths = documentPaths(options);
+  const coveredAt = new Date(options.now ?? Date.now()).toISOString();
+  let changed = false;
+  for (const event of events) {
+    const d = event.delivery;
+    if (event.wakeEligible === false || d.coveredAt || d.status === "confirmed" || d.status === "delivered") continue;
+    await updateEventDeliveryFile(event.eventId, {
+      coveredAt, status: isCompletionEventDeliveryUnresolved(event) ? d.status : "deferred",
+    }, paths);
+    changed = true;
+  }
+  return changed;
+}
+
+/** Only a matching operation may release a wake. Keep job acknowledgements intact. */
+export async function finishWake(
+  input: WakeWatch & { status: "completed" | "failed" | "interrupted" },
+  options: CompletionEventWindowOptions,
+): Promise<boolean> {
+  const paths = documentPaths(options);
   return withCompletionEventStoreLock(options, async () => {
     const { events } = await readCompletionEvents(options);
-    return settleNotificationsLocked(events, options, { sessionId, kind: "stop" });
+    const matches = events.filter(e => holdsWake(e) && e.sessionId === input.sessionId
+      && e.delivery.requestId === input.requestId && e.delivery.commandId === input.commandId);
+    if (!matches.length) return false;
+    const at = new Date(options.now ?? Date.now()).toISOString();
+    if (input.status === "completed") {
+      await refreshWaitingWindowsLocked(events, new Set([input.sessionId]), options);
+    } else {
+      // Respect a stopped or failed turn. Do not immediately restart it.
+      await coverEventsLocked(events.filter(e => e.sessionId === input.sessionId), options);
+    }
+    for (const event of matches) {
+      await updateEventDeliveryFile(event.eventId, {
+        wakePending: undefined, consumedAt: at, wakeResult: input.status,
+      }, paths);
+    }
+    return true;
   });
 }
 
@@ -714,12 +733,21 @@ export async function deferExpiredCompletionEvents(
   const paths = documentPaths(options);
   return withCompletionEventStoreLock(options, async () => {
     const { events } = await readCompletionEvents(options);
-    await settleNotificationsLocked(events, { ...options, now: nowMs });
-    const held = notificationDeadlines(events, options.consumeTimeoutMs);
+    const paused = pausedWakeSessions(events);
     const transferred: CompletionEvent[] = [];
     for (const event of events) {
-      if (event.delivery.status !== "pending" || isCompletionEventImmediate(event, nowMs, windowMs)) continue;
-      if (event.wakeEligible !== false && held.has(event.sessionId)) continue;
+      const deadline = receiptDeadline(event, options.consumeTimeoutMs ?? DEFAULT_CONSUME_TIMEOUT_MS);
+      if (deadline !== undefined) {
+        if (nowMs >= deadline) {
+          const updated = await updateEventDeliveryFile(event.eventId, {
+            status: event.delivery.status === "confirmed" ? "confirmed" : "deferred",
+            wakePending: true, outcome: "unknown", lastError: "Delivery receipt timed out; recovery required",
+          }, paths);
+          if (updated.changed && updated.event.delivery.status === "deferred") transferred.push(updated.event);
+        }
+        continue;
+      }
+      if (paused.has(event.sessionId) || event.delivery.status !== "pending" || isCompletionEventImmediate(event, nowMs, windowMs)) continue;
       const result = await updateEventDeliveryFile(event.eventId, { status: "deferred" }, paths);
       if (result.changed) transferred.push(result.event);
     }
@@ -758,19 +786,11 @@ export async function markCompletionEventConfirmed(
   input: { at?: string } = {},
   options: CompletionEventWindowOptions = {},
 ): Promise<CompletionEvent> {
-  return withCompletionEventStoreLock(options, async () => {
-    const current = await getCompletionEvent(eventId, options);
-    if (current && notificationDeadline(current, options.consumeTimeoutMs ?? DEFAULT_CONSUME_TIMEOUT_MS) !== undefined) {
-      const { events } = await readCompletionEvents(options);
-      await settleNotificationsLocked(events, options, { kind: "ack", sessionId: current.sessionId, eventId });
-    }
-    const result = await updateEventDeliveryFile(eventId, {
-      status: "confirmed",
-      ...(input.at !== undefined ? { lastAttemptAt: input.at } : {}),
-      nextAttemptAt: undefined,
-    }, documentPaths(options));
-    return result.event;
-  });
+  return updateCompletionEventDelivery(eventId, {
+    status: "confirmed",
+    ...(input.at !== undefined ? { lastAttemptAt: input.at } : {}),
+    nextAttemptAt: undefined,
+  }, options);
 }
 
 export function completionEventMatchesScope(event: CompletionEvent, filter: CompletionEventFilter = {}): boolean {
