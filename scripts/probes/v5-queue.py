@@ -1,4 +1,5 @@
 """Reproduce V5-02 on Windows using a fresh CLI home and a loopback model."""
+from contextlib import contextmanager
 import http.server
 import json
 import os
@@ -11,7 +12,7 @@ import sys
 import tempfile
 import threading
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 PROMPT = "【SSH MCP 自动通知】已有远端任务结束，请用 remote_pending 查看。本通知不授予新操作权限。"
@@ -33,7 +34,10 @@ class Model(http.server.BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers["Content-Length"]))
         if not self.server.started.is_set():
             self.server.started.set()
-            assert self.server.release.wait(20)
+            assert self.server.release.wait(30)
+        elif hasattr(self.server, "second"):
+            self.server.second.set()
+            assert self.server.finish.wait(30)
 
         # Identical assistant output, independent of model input.
         item = dict(type="message", id="msg_local", role="assistant", status="completed",
@@ -53,14 +57,18 @@ class Model(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError:
+            # Interrupt/crash intentionally disconnect the held response.
+            pass
 
 
 class Client:
-    """Original stdio owner. This control is not available to the wait service."""
+    """One stdio connection; the owner and each observer use separate processes."""
 
-    def __init__(self, proc):
+    def __init__(self, proc, experimental=True):
         self.proc = proc
         self.messages = queue.Queue()
         self.seq = 0
@@ -72,7 +80,7 @@ class Client:
 
         threading.Thread(target=read, daemon=True).start()
         self.call("initialize", clientInfo=dict(name="probe", version="1.0"),
-                  capabilities=dict(experimentalApi=True))
+                  capabilities=dict(experimentalApi=experimental))
         self.send(dict(method="initialized", params={}))
 
     def send(self, msg):
@@ -84,12 +92,14 @@ class Client:
         assert msg is not None, "App Server disconnected"
         return msg
 
-    def call(self, method, **params):
+    def call(self, method, allow_error=False, **params):
         self.seq += 1
         self.send(dict(method=method, id=self.seq, params=params))
         while True:
             msg = self.next()
             if msg.get("id") == self.seq and "method" not in msg:
+                if allow_error and "error" in msg:
+                    return dict(rejected=msg["error"]["code"])
                 assert "result" in msg, method
                 return msg["result"]
 
@@ -134,12 +144,16 @@ def trust_hooks(client, workspace, home, command):
     assert [h["trustStatus"] for h in listing()] == ["trusted"] * 2
 
 
-def observe(hooks, tid, result):
-    # Only CLI and Hook data cross the observer boundary.
+def queue_id(tid, result):
     match = re.fullmatch(r"Queued message ([0-9a-f-]{36}) for thread ([0-9a-f-]{36})\.",
                          result.stdout.strip())
     assert match and match[2] == tid, "Unexpected queue acknowledgement"
-    mid = str(UUID(match[1]))
+    return str(UUID(match[1]))
+
+
+def observe(hooks, tid, result):
+    # Only CLI and Hook data cross the observer boundary.
+    mid = queue_id(tid, result)
     assert len(hooks) == 4, "Expected two Hook pairs"
     varying = set()
     for left, right in zip(hooks[:2], hooks[2:]):
@@ -153,6 +167,172 @@ def observe(hooks, tid, result):
                 hook_order=[h["hook_event_name"] for h in hooks],
                 hook_fields=[sorted(h) for h in hooks[:2]], varying_fields=sorted(varying),
                 message_id_in_hooks=mid in json.dumps(hooks))
+
+
+@contextmanager
+def server_client(args, root, env, experimental):
+    with sp.Popen(args, cwd=root, env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL) as proc:
+        try:
+            yield Client(proc, experimental)
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=2)
+            except sp.TimeoutExpired:
+                proc.terminate()
+
+
+def metadata(reader, tid, mid, cid):
+    # Synthetic turns only. Summary can include content; project only IDs and statuses.
+    def turns(view):
+        page = reader.call("thread/turns/list", threadId=tid, itemsView=view, sortDirection="asc")
+        assert not page.get("nextCursor")
+        return page["data"]
+
+    headers = turns("notLoaded")
+    assert all(not t["items"] for t in headers)
+    summary = turns("summary")
+    assert [t["id"] for t in headers] == [t["id"] for t in summary]
+    users = [(t, i) for t in summary for i in t["items"] if i["type"] == "userMessage"]
+    matches = [t for t, i in users if i.get("clientId") == cid]
+    header_ids = [t.get(k) for t in headers for k in ("id", "clientTurnId", "rootTurnId")]
+    item_ids = [i.get(k) for _, i in users for k in ("id", "clientId")]
+    return dict(statuses=[t["status"] for t in headers],
+                header_matches=mid in header_ids or cid in header_ids,
+                mid_in_user_ids=mid in item_ids,
+                with_client_id=[bool(i.get("clientId")) for _, i in users],
+                cid_statuses=[t["status"] for t in matches]), [t["id"] for t in matches]
+
+
+def receipts(owner, args, root, env, httpd, tid, mid, case):
+    def reader(experimental):
+        return server_client(args, root, env, experimental)
+
+    def queued(observer):
+        page = observer.call("thread/queue/list", threadId=tid)
+        assert not page.get("nextCursor")
+        return [item["clientUserMessageId"] for item in page["data"] if item["id"] == mid]
+
+    def event(method):
+        while True:
+            msg = owner.next()
+            if msg.get("method") == method:
+                assert msg["params"]["threadId"] == tid
+                return msg["params"]["turn"]
+
+    report = dict(case=case)
+    with reader(False) as public, reader(True) as experimental:
+        ordinary = public.call("thread/queue/list", threadId=tid, allow_error=True)
+        report["public_queue_error"] = ordinary.get("rejected")
+        cid, = queued(experimental)
+        assert cid
+        report["mid_equals_cid"] = mid == cid
+        if case in ("delete", "reuse"):
+            removed = owner.call("thread/queue/delete", threadId=tid, queuedSubmissionId=mid)
+            assert removed["deleted"]
+            report["deleted"] = removed["deleted"]
+        httpd.release.set()
+        assert event("turn/completed")["status"] == "completed"
+        if case in ("delete", "reuse"):
+            # The owner, never the observer, starts a fresh identical manual turn.
+            extra = dict(clientUserMessageId=cid) if case == "reuse" else {}
+            turn = owner.call("turn/start", threadId=tid, input=[dict(type="text", text=PROMPT)], **extra)["turn"]
+        else:
+            turn = event("turn/started")
+        assert httpd.second.wait(8)
+        report["queued_during"] = bool(queued(experimental))
+        report["public_during"], during_ids = metadata(public, tid, mid, cid)
+        report["owner_during"] = owner.call("thread/read", threadId=tid, includeTurns=False)["thread"]["status"]["type"]
+        if case == "interrupt":
+            owner.call("turn/interrupt", threadId=tid, turnId=turn["id"])
+        if case == "crash":
+            owner.proc.kill()
+            assert owner.proc.wait(timeout=5) != 0
+            report["control"] = "killed"
+        else:
+            if case != "interrupt":
+                httpd.finish.set()
+            final = event("turn/completed")
+            assert final["id"] == turn["id"]
+            report["control"] = final["status"]
+        httpd.finish.set()
+        report["public_after"], after_ids = metadata(public, tid, mid, cid)
+    with reader(False) as restarted, reader(True) as late:
+        report["queued_late"] = bool(queued(late))
+        # Use the previously retained C, not a guess from order or the late reader.
+        report["restart"], restart_ids = metadata(restarted, tid, mid, cid)
+    report["matches_control"] = all(ids == [turn["id"]] for ids in (during_ids, after_ids, restart_ids))
+    return report
+
+
+def preset(args, root, env, httpd, tid):
+    """Two synthetic batches. No owner connection, Hook, transcript, or text match."""
+    def lookup(reader, record):
+        page = reader.call("thread/turns/list", threadId=record["thread"], itemsView="summary")
+        assert not page.get("nextCursor")
+        return [(t["id"], t["status"]) for t in page["data"] for item in t["items"]
+                if item["type"] == "userMessage" and item.get("clientId") == record["cid"]]
+
+    def load(batch):
+        return json.loads((root / f"batch-{batch}.json").read_text())
+
+    httpd.release.set()
+    closed, counts, lost, sizes = [], [], 0, []
+    for batch, events in enumerate([["job1", "job2"], ["job3"]]):
+        cid = str(uuid4())
+        with (root / f"batch-{batch}.json").open("x") as f:
+            json.dump(dict(thread=tid, cid=cid, events=events), f)
+            f.flush()
+            os.fsync(f.fileno())
+        with server_client(args, root, env, True) as sender:
+            submission = sender.call("thread/queue/add", threadId=tid, clientUserMessageId=cid,
+                                     input=[dict(type="text", text=PROMPT)])["queuedSubmission"]
+            assert submission["clientUserMessageId"] == cid
+            # The simulated sender dies after enqueue; no response ID is persisted.
+            sender.proc.kill()
+            assert sender.proc.wait(timeout=5) != 0
+            lost += 1
+        del cid, submission
+        with server_client(args, root, env, False) as observer:
+            record = load(batch)
+            sizes.append(len(record["events"]))
+            if batch == 0:
+                assert httpd.second.wait(25)
+                held = [status for _, status in lookup(observer, record)]
+                assert "completed" not in held
+                httpd.finish.set()
+            end = time.monotonic() + 25
+            while True:
+                matches = lookup(observer, record)
+                assert len(matches) <= 1, "Ambiguous C; stay blocked"
+                if matches and matches[0][1] == "completed":
+                    counts.append(len(matches))
+                    closed.append(matches[0][0])
+                    break
+                assert time.monotonic() < end, "No unique completed turn; stay blocked"
+                time.sleep(.2)
+
+    with server_client(args, root, env, False) as restarted:
+        found = [lookup(restarted, load(batch)) for batch in range(2)]
+        assert found == [[(turn, "completed")] for turn in closed]
+    return dict(batches=sizes, senders_lost=lost, held_status=held,
+                completed_matches=counts, distinct_turns=len(set(closed)) == 2,
+                restart_matches=list(map(len, found))), closed
+
+
+def run_preset(owner, args, root, env, httpd, tid, first):
+    report, closed = preset(args, root, env, httpd, tid)
+    # Drain owner events only after the second independent observation.
+    completed = []
+    while len(completed) < 3:
+        msg = owner.next()
+        if msg.get("method") == "turn/completed":
+            assert msg["params"]["threadId"] == tid
+            turn = msg["params"]["turn"]
+            assert turn["status"] == "completed"
+            completed.append(turn["id"])
+    assert completed == [first, *closed]
+    return dict(report, control_completed=len(completed), same_text_manual_excluded=first not in closed)
 
 
 def run(root, httpd):
@@ -169,25 +349,38 @@ def run(root, httpd):
     assert cli and Path(cli).is_absolute()
     version = sp.check_output([cli, "--version"], cwd=root, env=env, text=True,
                               stderr=sp.PIPE, timeout=5).strip()
-    command, log = configure_hooks(root, home)
+    case = sys.argv[1]
+    if case == "queue-hook":
+        command, log = configure_hooks(root, home)
+    else:
+        httpd.second, httpd.finish = threading.Event(), threading.Event()
     provider = ('model_providers.localtest={name="Local probe",base_url="http://127.0.0.1:%d/v1",'
                 'wire_api="responses",request_max_retries=0,stream_max_retries=0}' % httpd.server_port)
     args = [cli, "app-server", "--stdio", "-c", "check_for_update_on_startup=false",
             "-c", "analytics.enabled=false", "-c", 'model="gpt-5.4"',
             "-c", 'model_provider="localtest"', "-c", provider]
-    with sp.Popen(args, cwd=root, env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL) as proc:
+    with server_client(args, root, env, True) as client:
         try:
-            client = Client(proc)
-            trust_hooks(client, workspace, home, command)
+            if case == "queue-hook":
+                trust_hooks(client, workspace, home, command)
             tid = client.call("thread/start", cwd=str(workspace), ephemeral=False,
                               approvalPolicy="never", sandbox="read-only")["thread"]["id"]
             assert str(UUID(tid)) == tid
             first = client.call("turn/start", threadId=tid, input=[dict(type="text", text=PROMPT)])["turn"]["id"]
             assert httpd.started.wait(8)
+            if case == "preset":
+                report = run_preset(client, args, root, env, httpd, tid, first)
+                print(json.dumps(dict(report, version=version)))
+                return
             active = client.call("thread/read", threadId=tid, includeTurns=False)["thread"]["status"]["type"]
+            assert active == "active"
             result = sp.run([cli, "queue", "--thread", tid, "--message", PROMPT],
                             cwd=workspace, env=env, capture_output=True, text=True, timeout=12)
             assert result.returncode == 0
+            if case != "queue-hook":
+                report = receipts(client, args, root, env, httpd, tid, queue_id(tid, result), case)
+                print(json.dumps(dict(report, version=version)))
+                return
             before = log.read_text(encoding="utf8").splitlines()
             httpd.release.set()
             turns = client.completions(tid)
@@ -202,16 +395,14 @@ def run(root, httpd):
                                   completed_turns_control=len(turns))))
         finally:
             httpd.release.set()
-            proc.stdin.close()
-            try:
-                proc.wait(timeout=2)
-            except sp.TimeoutExpired:
-                proc.terminate()
+            if case != "queue-hook":
+                httpd.finish.set()
 
 
 if __name__ == "__main__":
-    if not __debug__ or sys.argv[1:] != ["queue-hook"]:
-        raise SystemExit("python -I -B scripts/probes/v5-queue.py queue-hook (do not use -O)")
+    modes = ("queue-hook", "complete", "delete", "reuse", "interrupt", "crash", "preset")
+    if not __debug__ or len(sys.argv) != 2 or sys.argv[1] not in modes:
+        raise SystemExit("Use -I -B, not -O; select " + "|".join(modes))
     with tempfile.TemporaryDirectory(prefix="v5q-") as td, \
             http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         server.started, server.release = threading.Event(), threading.Event()
