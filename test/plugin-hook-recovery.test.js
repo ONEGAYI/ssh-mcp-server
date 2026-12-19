@@ -268,6 +268,9 @@ it('collects multi-binding pending tasks, inbox registrations and completion eve
     await offlineTask(alphaProfile, {
       sessionId: 'session-other', jobId: 'job-alpha-other', command: 'other-secret-command', cwd: '/work/other',
     });
+    // v1 records alone do not prove which project owned these tasks.
+    await writeInbox(stateDir, mainProfile, { jobId: 'job-main-own' });
+    await writeInbox(stateDir, alphaProfile, { jobId: 'job-alpha-own' });
     await writeInbox(stateDir, alphaProfile, {
       sessionId: 'session-own', jobId: 'job-alpha-inbox', intent: 'alpha inbox observe',
     });
@@ -378,6 +381,7 @@ it('bounds many pending tasks and tells the model to query remote_pending', asyn
       await offlineTask(profile, {
         sessionId: 'session-own', jobId: `job-many-${i}`, command: `task-${i} ${'b'.repeat(80)}`,
       });
+      await writeInbox(stateDir, profile, { jobId: `job-many-${i}` });
     }
     const run = runHook('user-prompt-submit', { input: promptInput(root), env, timeoutMs: 20000 });
     const context = assertPromptOutput(run, 'many tasks');

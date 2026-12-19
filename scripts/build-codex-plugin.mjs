@@ -28,14 +28,22 @@ export async function buildCodexCandidate(output) {
     await copyFile(join(source, file), join(skill, file));
   }
   await mkdir(join(output, 'hooks'));
-  await put('hooks/hooks.json', { hooks: { PreToolUse: [{
-    matcher: '^mcp__ssh_mcp_workspace__remote_[a-z_]+$',
-    hooks: [{ type: 'command', command: 'node "${PLUGIN_ROOT}/build/cli/codex-pretool.js"', timeout: 5 }],
-  }] } });
+  const recovery = (event, timeout) => [{ hooks: [{
+    type: 'command', command: 'node "${PLUGIN_ROOT}/build/cli/codex-hook.js" ' + event,
+    timeout, additionalContextLimit: 0,
+  }] }];
+  await put('hooks/hooks.json', { hooks: {
+    PreToolUse: [{
+      matcher: '^mcp__ssh_mcp_workspace__remote_[a-z_]+$',
+      hooks: [{ type: 'command', command: 'node "${PLUGIN_ROOT}/build/cli/codex-pretool.js"', timeout: 5 }],
+    }],
+    SessionStart: recovery('session-start', 65),
+    UserPromptSubmit: recovery('user-prompt-submit', 15),
+  } });
   await put('.mcp.json', { mcpServers: {
     'ssh-mcp-workspace': { command: 'node', args: ['build/core/codex-server.js'], cwd: '.', env_vars: ['CODEX_HOME'] },
   } });
-  return buildPluginRuntime(output, manifest, ['core/codex-server', 'cli/codex-pretool']);
+  return buildPluginRuntime(output, manifest, ['core/codex-server', 'cli/codex-pretool', 'cli/codex-hook']);
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

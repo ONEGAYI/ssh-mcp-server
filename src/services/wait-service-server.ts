@@ -968,8 +968,8 @@ export class WaitService {
         if (envelope.request.method !== "taskStatus") this.touchActivity();
       } else if (envelope.request.method === "promptCovered") {
         if (session.hello?.clientType !== "hook") throw new WaitServiceError("SERVICE_FORBIDDEN", "Only hooks may report prompt coverage");
-        const { sessionId, eventIds } = params.promptCovered!;
-        if (await coverPromptEvents(sessionId, eventIds, this.deliveryOptions())) await this.observer.reloadLedger();
+        const { sessionId, eventIds, origin } = params.promptCovered!;
+        if (await coverPromptEvents(sessionId, eventIds, this.deliveryOptions(), origin)) await this.observer.reloadLedger();
         result = { ok: true };
       } else if (envelope.request.method === "wakeProgress") {
         if (!delivering) throw new WaitServiceError("SERVICE_FORBIDDEN", "Only extensions may report wake progress");

@@ -11,12 +11,14 @@ interface ContextRuntime { files: Pick<FileService, "call">; close(): void }
 /** Multi-binding callers (plugin SessionStart) must isolate SSH managers per profile. */
 export interface SessionStartContextOptions {
   isolated?: boolean;
+  /** Snapshot already selected for this host and canonical project. */
+  pluginConfig?: WorkspaceConfig;
 }
 
 const skillFrontmatter = /^\ufeff?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 
-async function openWorkspace(profilePath: string, options: WorkspaceRuntimeOptions = {}): Promise<ContextRuntime> {
-  const runtime = await createWorkspaceRuntime(profilePath, options);
+async function openWorkspace(config: WorkspaceConfig, options: WorkspaceRuntimeOptions = {}): Promise<ContextRuntime> {
+  const runtime = await createWorkspaceRuntime(config, options);
   return { files: new FileService(runtime.remote, runtime.config), close: runtime.close };
 }
 
@@ -121,12 +123,12 @@ export async function sessionStartContext(profilePath: string, client: Workspace
   clientSchema.parse(client);
   const parsed = parseSessionStartInput(client, input);
   if (!parsed) return {};
-  const config = await loadWorkspaceConfig(profilePath);
-  if (!config.sessionStart.enabled || !config.clients.includes(client)) return {};
+  const config = options.pluginConfig ?? await loadWorkspaceConfig(profilePath, client);
+  if (!config?.sessionStart.enabled || !config.clients.includes(client)) return {};
+  if (client === "codex" && !!options.pluginConfig !== (config.codexIntegration === "plugin")) return {};
   const within = relative(await realpath(config.localRoot), await realpath(resolve(parsed.cwd)));
   if (isAbsolute(within) || within === ".." || within.startsWith(".." + sep)) return {};
-  const opener = open ?? (profile => openWorkspace(profile, options.isolated ? { isolated: true } : {}));
-  const runtime = await opener(profilePath);
+  const runtime = open ? await open(profilePath) : await openWorkspace(config, options.isolated ? { isolated: true } : {});
   let timer: NodeJS.Timeout | undefined;
   let stopped = false;
   const deadline = Date.now() + config.sessionStart.timeoutMs;

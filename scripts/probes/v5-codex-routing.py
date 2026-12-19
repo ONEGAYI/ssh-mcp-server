@@ -29,8 +29,10 @@ class Model(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         assert self.path.endswith("/responses")
-        self.rfile.read(int(self.headers["Content-Length"]))
+        request = self.rfile.read(int(self.headers["Content-Length"]))
         if self.server.call:
+            self.server.recovered = "SSH 远端工作区恢复提示" in json.dumps(
+                json.loads(request)["input"], ensure_ascii=False)
             self.server.call = False
             item = dict(type="function_call", id="fc_lab", namespace="mcp__" + NAME.replace("-", "_"), name=TOOL,
                         call_id="call_lab", arguments="{}", status="completed")
@@ -82,12 +84,15 @@ def run(root, model):
 
             def listing():
                 entries = client.call("hooks/list", cwds=[str(a)])["data"][0]
-                [hook] = entries["hooks"]
-                assert hook["eventName"].lower() == "pretooluse"
-                assert Path(hook["sourcePath"]) == cache / "hooks" / "hooks.json"
-                assert hook["command"] == f'node "{cache}/build/cli/codex-pretool.js"'
-                assert hook["source"] == "plugin" and hook["pluginId"] == "ssh-mcp-server@ssh-lab"
-                return hook
+                hooks = entries["hooks"]
+                commands = dict(pretooluse='codex-pretool.js"', sessionstart='codex-hook.js" session-start',
+                                userpromptsubmit='codex-hook.js" user-prompt-submit')
+                assert sorted(h["eventName"].lower() for h in hooks) == sorted(commands)
+                for hook in hooks:
+                    assert Path(hook["sourcePath"]) == cache / "hooks" / "hooks.json"
+                    assert hook["command"] == f'node "{cache}/build/cli/' + commands[hook["eventName"].lower()]
+                    assert hook["source"] == "plugin" and hook["pluginId"] == "ssh-mcp-server@ssh-lab"
+                return hooks
 
             def start(folder, parent=None):
                 kwargs = dict(cwd=str(folder), ephemeral=False, approvalPolicy="on-request", sandbox="read-only")
@@ -101,6 +106,7 @@ def run(root, model):
 
             def turn(tid, **kwargs):
                 model.call = True
+                model.recovered = None
                 kwargs.setdefault("input", [dict(type="text", text="call remote_bindings")])
                 turn_id = client.call("turn/start", threadId=tid, **kwargs)["turn"]["id"]
                 result = None
@@ -121,24 +127,29 @@ def run(root, model):
                         assert p["turn"]["status"] == "completed" and result, p["turn"]
                         return result
 
-            hook = listing()
-            assert hook["trustStatus"] == "untrusted"
+            hooks = listing()
+            assert all(h["trustStatus"] == "untrusted" for h in hooks)
+            (a / "ssh.json").write_text(json.dumps(dict(conn=dict(
+                host="127.0.0.1", port=1, username="tester", password="fake"))), encoding="utf8")
+            (a / ".ssh-mcp-workspace.same.json").write_text(json.dumps(dict(
+                workspaceId="ws", clients=["codex"], codexIntegration="plugin", sshConfigFile="ssh.json",
+                connectionName="conn", remoteRoot="/work/A", remoteStateDir="/state")), encoding="utf8")
             denied = turn(start(a))
             assert denied.get("code") == "CODEX_HOOK_REQUIRED", denied
+            assert model.recovered is False
             with (home / "config.toml").open("a", encoding="utf8") as f:
-                f.write(f'\n[hooks.state.{json.dumps(hook["key"])}]\ntrusted_hash = {json.dumps(hook["currentHash"].split("/")[0])}\n')
-            assert listing()["trustStatus"] == "trusted"
+                for hook in hooks:
+                    f.write(f'\n[hooks.state.{json.dumps(hook["key"])}]\ntrusted_hash = {json.dumps(hook["currentHash"].split("/")[0])}\n')
+            assert all(h["trustStatus"] == "trusted" for h in listing())
             trusted_config = (home / "config.toml").read_bytes()
-            empty = turn(start(a))
-            assert empty.get("bindings") == [] and not list(a.iterdir()), empty
-            print("untrusted refused; trusted empty project clean")
-            for folder in (a, b):
-                (folder / "ssh.json").write_text(json.dumps(dict(conn=dict(
-                    host="127.0.0.1", port=1, username="tester", password="fake"))), encoding="utf8")
-                profile = dict(workspaceId="ws", clients=["codex"], codexIntegration="plugin",
-                               sshConfigFile="ssh.json", connectionName="conn",
-                               remoteRoot="/work/" + folder.name, remoteStateDir="/state")
-                (folder / ".ssh-mcp-workspace.same.json").write_text(json.dumps(profile), encoding="utf8")
+            empty = turn(start(b))
+            assert empty.get("bindings") == [] and not list(b.iterdir()), empty
+            assert model.recovered is False
+            print("3 plugin hooks; untrusted bound prompt silent and refused; trusted empty project clean")
+            (b / "ssh.json").write_bytes((a / "ssh.json").read_bytes())
+            profile = json.loads((a / ".ssh-mcp-workspace.same.json").read_text(encoding="utf8"))
+            profile["remoteRoot"] = "/work/B"
+            (b / ".ssh-mcp-workspace.same.json").write_text(json.dumps(profile), encoding="utf8")
             pids = set()
 
             def check(tid, folder, **kwargs):
@@ -155,6 +166,8 @@ def run(root, model):
             assert len(set(threads)) == 3
             for tid, folder in zip(threads, (a, b, a)):
                 check(tid, folder)
+                assert model.recovered is True
+            print("trusted UserPromptSubmit context received by synthetic model on A/B/A")
             fork = start(b, threads[0])
             assert fork not in threads
             direct = client.call("mcpServer/tool/call", threadId=fork, server=NAME, tool=TOOL,

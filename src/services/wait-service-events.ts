@@ -323,7 +323,7 @@ export function parseCompletionEvent(value: unknown): CompletionEvent | undefine
   // results are valid; a ZCode receipt must never attach to a Codex task.
   if (value.origin?.host === "codex" && (delivery.attempts !== 0
     || (delivery.status !== "deferred" && delivery.status !== "confirmed")
-    || Object.keys(delivery).some(key => key !== "status" && key !== "attempts"))) return undefined;
+    || Object.keys(delivery).some(key => key !== "status" && key !== "attempts" && key !== "coveredAt"))) return undefined;
   const backlog = value.wakeBacklog;
   if (backlog !== undefined && (!delivery.requestId || !Array.isArray(backlog)
     || !backlog.every(id => typeof id === "string" && EVENT_ID_PATTERN.test(id)))) return undefined;
@@ -735,26 +735,28 @@ export async function coverPromptEvents(
   sessionId: string,
   eventIds: string[],
   options: CompletionEventWindowOptions,
+  origin?: TaskOrigin,
 ): Promise<boolean> {
   return withCompletionEventStoreLock(options, async () => {
     const selected = new Set(eventIds);
     const events = (await readCompletionEvents(options)).events.filter(e => selected.has(e.eventId));
-    if (events.some(e => e.sessionId !== sessionId || e.wakeEligible === false)) {
-      throw new CompletionEventStoreError("EVENT_SESSION_MISMATCH", "Prompt events must belong to the current ZCode session");
+    if (events.some(e => e.sessionId !== sessionId || !sameOrigin(e.origin, origin)
+      || (origin?.host !== "codex" && e.wakeEligible === false))) {
+      throw new CompletionEventStoreError("EVENT_SESSION_MISMATCH", "Prompt events must belong to this session and origin");
     }
     for (const event of events) await assertCompletionOwner(event);
-    return coverEventsLocked(events, options);
+    return coverEventsLocked(events, options, origin?.host);
   });
 }
 
 /** Suppress another ring for a snapshot, not for jobs arriving after it. */
-async function coverEventsLocked(events: CompletionEvent[], options: CompletionEventWindowOptions): Promise<boolean> {
+async function coverEventsLocked(events: CompletionEvent[], options: CompletionEventWindowOptions, host: TaskOrigin["host"] = "zcode"): Promise<boolean> {
   const paths = documentPaths(options);
   const coveredAt = new Date(options.now ?? Date.now()).toISOString();
   let changed = false;
   for (const event of events) {
     const d = event.delivery;
-    if (event.wakeEligible === false || d.coveredAt || d.status === "confirmed" || d.status === "delivered") continue;
+    if ((host === "zcode" && event.wakeEligible === false) || d.coveredAt || d.status === "confirmed" || d.status === "delivered") continue;
     const updated = await updateEventDeliveryFile(event.eventId, {
       coveredAt, status: isCompletionEventDeliveryUnresolved(event) ? d.status : "deferred",
     }, paths);

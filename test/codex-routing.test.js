@@ -199,7 +199,7 @@ test('two MCPs racing on one record, duplicate hooks and stale registrations can
 });
 
 test('canonical paths, not directory spellings or a parent thread, determine scope', async t => {
-  const { a, b, home, register, connect } = await fixture(t);
+  const { a, b, home, register, connect, plugin, env } = await fixture(t);
   const call = await connect();
   const alias = join(home, 'alias');
   await symlink(a, alias, 'junction');
@@ -215,6 +215,14 @@ test('canonical paths, not directory spellings or a parent thread, determine sco
   await symlink(b, alias, 'junction');
   assert.equal((await call(redirected)).code, 'CODEX_WORKSPACE_CONFLICT');
   const second = await connect();
+  await profile(b);
+  const prompt = spawnSync(process.execPath, [join(plugin, 'build/cli/codex-hook.js'), 'user-prompt-submit'], {
+    env: { ...process.env, ...env, SSH_MCP_SERVICE_STATE_DIR: join(home, 'service') },
+    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'threadA', cwd: b }),
+    encoding: 'utf8', timeout: 8000,
+  });
+  assert.equal(prompt.status, 0, prompt.stderr);
+  assert.deepEqual(JSON.parse(prompt.stdout), {});
   const switched = hook(b, 'threadA', 'switched');
   register(switched);
   assert.equal((await second(switched)).code, 'CODEX_WORKSPACE_CONFLICT');

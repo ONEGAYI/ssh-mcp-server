@@ -1,8 +1,8 @@
 import type { Dirent } from "node:fs";
-import { readdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { readFile, readdir, realpath } from "node:fs/promises";
+import { join, relative, resolve } from "node:path";
 import { ZodError } from "zod";
-import { bindingNamePattern, loadWorkspaceConfig } from "../config/workspace.js";
+import { bindingNamePattern, loadWorkspaceConfig, profileSchema, type WorkspaceConfig } from "../config/workspace.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 
 const UNNAMED_PROFILE_FILE = ".ssh-mcp-workspace.json";
@@ -174,14 +174,26 @@ async function inspectProfileFile(
   fileName: string,
   suffix: string | undefined,
   host: "zcode" | "codex",
+  hookConfigs?: Map<string, WorkspaceConfig>,
 ): Promise<{ kind: "valid"; base: ValidBase } | { kind: "invalid"; base: InvalidBase } | undefined> {
   const profilePath = join(workspaceRoot, fileName);
   let config;
   try {
+    // Automatic hooks must check a declared project root before following
+    // even an otherwise valid pointer to its SSH connection library.
+    if (hookConfigs) {
+      const { localRoot, clients, codexIntegration } = profileSchema.parse(JSON.parse(await readFile(profilePath, "utf8")));
+      if (!(clients ?? ["zcode"]).includes(host) || (host === "codex" && codexIntegration !== "plugin")) return;
+      if (localRoot && relative(workspaceRoot, await realpath(resolve(workspaceRoot, localRoot)))) return;
+    }
     config = host === "codex"
       ? await loadWorkspaceConfig(profilePath, "codex", "plugin")
       : await loadWorkspaceConfig(profilePath, "zcode");
     if (!config) return undefined;
+    if (hookConfigs) {
+      if (relative(workspaceRoot, await realpath(config.localRoot))) return;
+      hookConfigs.set(profilePath, config);
+    }
   } catch (error) {
     return {
       kind: "invalid",
@@ -241,8 +253,22 @@ async function inspectProfileFile(
 }
 
 /** Discover `.ssh-mcp-workspace.json` and `.ssh-mcp-workspace.<name>.json` profiles locally. */
-export async function discoverWorkspaceBindings(workspaceRoot: string, host: "zcode" | "codex" = "zcode"): Promise<WorkspaceBindingDiscovery> {
-  const root = resolve(workspaceRoot);
+export function discoverWorkspaceBindings(workspaceRoot: string, host: "zcode" | "codex" = "zcode") {
+  return discover(workspaceRoot, host);
+}
+
+/** Keep a single per-invocation snapshot, never expose connection settings in
+ * the serializable MCP discovery result. */
+export async function discoverHookBindings(workspaceRoot: string, host: "zcode" | "codex") {
+  const configs = new Map<string, WorkspaceConfig>();
+  const discovery = await discover(workspaceRoot, host, configs);
+  const bindings = discovery.bindings.map(binding => ({ binding, config: configs.get(binding.profilePath)! }));
+  return { discovery, bindings };
+}
+
+async function discover(workspaceRoot: string, host: "zcode" | "codex",
+  hookConfigs?: Map<string, WorkspaceConfig>): Promise<WorkspaceBindingDiscovery> {
+  const root = hookConfigs ? await realpath(workspaceRoot) : resolve(workspaceRoot);
   let entries: Dirent[];
   try {
     entries = await readdir(root, { withFileTypes: true });
@@ -252,14 +278,14 @@ export async function discoverWorkspaceBindings(workspaceRoot: string, host: "zc
     else throw new RemoteAgentError("WORKSPACE_UNREADABLE", "Could not read the workspace directory");
   }
   const profileFiles = entries
-    .filter(entry => entry.isFile() || entry.isSymbolicLink())
+    .filter(entry => entry.isFile() || (!hookConfigs && entry.isSymbolicLink()))
     .map(entry => ({ name: entry.name, match: matchProfileFile(entry.name) }))
     .filter((entry): entry is { name: string; match: { named: boolean; suffix?: string } } => entry.match !== undefined)
     .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
 
   const items: Array<{ kind: "valid"; base: ValidBase } | { kind: "invalid"; base: InvalidBase }> = [];
   for (const entry of profileFiles) {
-    const item = await inspectProfileFile(root, entry.name, entry.match.named ? entry.match.suffix : undefined, host);
+    const item = await inspectProfileFile(root, entry.name, entry.match.named ? entry.match.suffix : undefined, host, hookConfigs);
     if (item) items.push(item);
   }
 

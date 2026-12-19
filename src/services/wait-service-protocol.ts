@@ -341,7 +341,7 @@ export type ParamsValidation =
     ok: true;
     scope?: WaitServiceScope;
     stop?: WaitServiceStopParams;
-    promptCovered?: { sessionId: string; eventIds: string[] };
+    promptCovered?: { sessionId: string; eventIds: string[]; origin?: TaskOrigin };
     wakeProgress?: WakeProgress;
     registration?: TaskObservationRegistration;
     deliveryClaim?: WaitServiceDeliveryClaimParams;
@@ -685,11 +685,13 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
     };
   }
   if (method === "promptCovered") {
-    const { sessionId, eventIds } = params;
-    if (Object.keys(params).length !== 2 || typeof sessionId !== "string" || !IDENTITY_FIELD_PATTERN.test(sessionId)
+    const { sessionId, eventIds, origin } = params;
+    if (Object.keys(params).length !== (origin === undefined ? 2 : 3)
+      || (origin !== undefined && !isTaskOrigin(origin))
+      || typeof sessionId !== "string" || !IDENTITY_FIELD_PATTERN.test(sessionId)
       || !Array.isArray(eventIds) || !eventIds.length || eventIds.length > 1024
       || !eventIds.every(id => typeof id === "string" && /^[0-9a-f]{64}$/.test(id))) return invalidParams("Invalid prompt snapshot");
-    return { ok: true, promptCovered: { sessionId, eventIds } };
+    return { ok: true, promptCovered: { sessionId, eventIds, origin } };
   }
   if (method === "wakeProgress") {
     const { sessionId, requestId, commandId, status } = params;
