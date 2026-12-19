@@ -12,20 +12,38 @@ const capabilities = 'io.modelcontextprotocol/clientCapabilities';
 const metadata = { [protocol]: version, [capabilities]: {} };
 const serverInfo = { name: 'ssh-mcp-workspace', version: 'test' };
 
-async function setup(t, handler) {
+async function setup(t, handler, authorize) {
   const server = new McpServer(serverInfo);
   server.registerTool('echo', { inputSchema: { value: z.string() } }, handler ?? (() => ({ content: [] })));
   const [client, wire] = InMemoryTransport.createLinkedPair();
   const output = [];
   client.onmessage = message => output.push(message);
   await client.start();
-  await server.connect(new CodexMcpTransport(wire, serverInfo, new Set(['echo'])));
+  await server.connect(new CodexMcpTransport(wire, serverInfo, new Set(['echo']), authorize));
   t.after(() => server.close());
   const send = (id, method, params = {}) => client.send({
     jsonrpc: '2.0', id, method, params: { _meta: metadata, ...params },
   });
   return { output, send, client };
 }
+
+test('a cancelled claim cannot dispatch late or answer a reused request ID', async t => {
+  const pending = [];
+  const calls = [];
+  const { send, client, output } = await setup(t, input => {
+    calls.push(input.value);
+    return { content: [] };
+  }, (_, forward) => new Promise(resolve => pending.push(() => { forward(); resolve(); })));
+  await send(0, 'tools/call', { name: 'echo', arguments: { value: 'old' } });
+  await client.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 0 } });
+  await send(0, 'tools/call', { name: 'echo', arguments: { value: 'current' } });
+  await tick();
+  assert.equal(pending.length, 2);
+  for (const complete of pending) complete();
+  await tick();
+  assert.deepEqual(calls, ['current']);
+  assert.deepEqual(output.map(m => m.id), [0]);
+});
 
 test('modern discovery is optional; version and capabilities are checked on every request', async t => {
   const { send, output } = await setup(t);

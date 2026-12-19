@@ -173,11 +173,14 @@ async function inspectProfileFile(
   workspaceRoot: string,
   fileName: string,
   suffix: string | undefined,
+  host: "zcode" | "codex",
 ): Promise<{ kind: "valid"; base: ValidBase } | { kind: "invalid"; base: InvalidBase } | undefined> {
   const profilePath = join(workspaceRoot, fileName);
   let config;
   try {
-    config = await loadWorkspaceConfig(profilePath, "zcode");
+    config = host === "codex"
+      ? await loadWorkspaceConfig(profilePath, "codex", "plugin")
+      : await loadWorkspaceConfig(profilePath, "zcode");
     if (!config) return undefined;
   } catch (error) {
     return {
@@ -238,7 +241,7 @@ async function inspectProfileFile(
 }
 
 /** Discover `.ssh-mcp-workspace.json` and `.ssh-mcp-workspace.<name>.json` profiles locally. */
-export async function discoverWorkspaceBindings(workspaceRoot: string): Promise<WorkspaceBindingDiscovery> {
+export async function discoverWorkspaceBindings(workspaceRoot: string, host: "zcode" | "codex" = "zcode"): Promise<WorkspaceBindingDiscovery> {
   const root = resolve(workspaceRoot);
   let entries: Dirent[];
   try {
@@ -256,7 +259,7 @@ export async function discoverWorkspaceBindings(workspaceRoot: string): Promise<
 
   const items: Array<{ kind: "valid"; base: ValidBase } | { kind: "invalid"; base: InvalidBase }> = [];
   for (const entry of profileFiles) {
-    const item = await inspectProfileFile(root, entry.name, entry.match.named ? entry.match.suffix : undefined);
+    const item = await inspectProfileFile(root, entry.name, entry.match.named ? entry.match.suffix : undefined, host);
     if (item) items.push(item);
   }
 
