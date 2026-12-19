@@ -12,7 +12,7 @@ import { checkIntegrationPath, migrateZcodeProject, setupWorkspaceIntegration, r
 import { bindingNamePattern, profileSchema, clientsSchema, sessionStartSchema, sessionStartDefaults } from "../config/workspace.js";
 import { policyPatchSchema, policySectionSchema, resolvePolicy, StoredPolicy } from "../config/policy.js";
 import { SERVER_CONFIG } from "../config/server.js";
-import { previewCodexMigration } from "../services/codex-migration.js";
+import { migrateCodexProject } from "../services/codex-migration.js";
 import type { ToolRegistrar } from "./workspace-tools.js";
 
 const optionalPath = z.string().min(1).optional();
@@ -39,7 +39,10 @@ const inputSchema = {
   localStateDir: optionalPath.describe("Absolute local state directory; defaults to private user state."),
 };
 // The independent v4 --setup entry keeps its published schema.
-const pluginInputSchema = { ...inputSchema, action: z.enum([...inputSchema.action.unwrap().options, "migrate_codex"]).optional() };
+const pluginInputSchema = { ...inputSchema,
+  action: z.enum([...inputSchema.action.unwrap().options, "migrate_codex"]).optional(),
+  migration: z.enum(["apply", "rollback"]).optional(),
+};
 const setupSchema = z.object(pluginInputSchema);
 type SetupInput = z.infer<typeof setupSchema>;
 type PluginHost = "zcode" | "codex";
@@ -368,15 +371,15 @@ async function listConnectionsFromTool(input: SetupInput, defaultSshConfigFile?:
 /** Single entry the MCP tool calls; dispatches on the optional action field. */
 export async function setupFromTool(input: SetupInput, defaultSshConfigFile?: string, defaultsPath: string = setupDefaultsPath(), host?: PluginHost) {
   const action = input.action ?? "configure";
+  if (input.migration && action !== "migrate_codex") throw new RemoteAgentError("SETUP_CONFLICT", "migration requires migrate_codex");
   if (action === "list_connections") return listConnectionsFromTool(input, defaultSshConfigFile, defaultsPath);
   if (action === "inspect") return inspectFromTool(input, host);
   if (action === "update") return updateFromTool(input, host);
   if (action === "remove") return removeFromTool(input, host);
   if (action === "migrate_zcode") return migrateZcodeFromTool(input);
   if (action === "migrate_codex") {
-    if (input.revision !== undefined) throw new RemoteAgentError("SETUP_CONFLICT", "Codex migration is preview-only; omit revision");
     if (!input.localRoot) return askLocalRoot;
-    return previewCodexMigration(input.localRoot, input.bindingName);
+    return migrateCodexProject(input.localRoot, input.bindingName, input.migration, input.revision);
   }
   return configureFromTool(input, defaultSshConfigFile, defaultsPath, host);
 }

@@ -1628,8 +1628,8 @@ export class TransferService {
   }
 
   /** Binding removal must see all sessions, including other hosts and legacy rows. */
-  async pendingAcross(): Promise<PendingTransfer[]> {
-    return this.unacknowledged();
+  async pendingAcross(includeOrigin = false): Promise<PendingTransfer[]> {
+    return this.unacknowledged(undefined, includeOrigin);
   }
 
   private async unacknowledged(accept?: (record: LocalTransferRecord) => boolean, includeOrigin = false): Promise<PendingTransfer[]> {
