@@ -434,6 +434,13 @@
 - [发布准备 PR #78](https://github.com/ONEGAYI/ssh-mcp-server/pull/78) 的 `5661a24` 与标签提交 `be6bb08` 文件一致。Windows x64、Node 24.20.0：`npm test` 共 705 项，683 通过、21 环境跳过、1 项失败（退出码 1，`node-full.log`）。下载恢复用例在 1 秒预算内持久化 2 块而非预期的 3 块；同构建单项复测通过（退出码 0，`transfer-isolated.log`）。`npm run test:py` 在 WSL 运行 8 套共 223 项通过（退出码 0，`wsl-python.log`）。
 - [v4.0.2](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.2) 的两份资产与本地成品大小和 SHA-256 一致。离线包完整解压后校验 4,444 个清单文件；从候选市场 URL 重新下载的 ZIP 匹配清单摘要。ZCode 4.2.1 CLI 在独立用户目录完成离线安装、重复运行及公开来源安装，缓存、原生 ZIP 与离线插件 61 个文件逐一相符。插件双 MCP 和外层三个入口均返回 4.0.2；三个全局钩子、setup 建库和双绑定、服务启停及模拟扩展激活验证通过（`integrity.log`、`public-market.log`、`offline-install.log`、`online-install.log`，退出码均为 0）。
 
+### 7.10 v4.0.3 发布验证
+
+- [PR #101](https://github.com/ONEGAYI/ssh-mcp-server/pull/101) 与 [PR #102](https://github.com/ONEGAYI/ssh-mcp-server/pull/102) 的集成验证：本机 SSH 回环下，79 条登记分两批确认 10 条、50 条，共发出 2 个批量请求，两端 60 份回执一致，剩 19 条。模拟启动前异常退出，显式取消后 `prepared` 转为 `cancelled`，确认后待办清零，未发送启动请求。
+- [发布准备 PR #103](https://github.com/ONEGAYI/ssh-mcp-server/pull/103) 的 `06d2e05` 与 [v4.0.3](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.3) 标签提交 `3cdfba1` 文件一致。Windows x64、Node 24.20.0：全量 726 项，703 通过、21 环境跳过、2 项失败（`node-full.log`，退出码 1）。下载恢复用例在 1 秒内持久化 2 块而非 3 块；Windows 维护锁的第二个竞争者命中间隔而非忙锁。同一构建两项原样串行复测均通过（`node-isolated.log`，退出码 0）。WSL Python 8 套 236 项全过（`wsl-python.log`，退出码 0）。
+- 两项发布资产的名称、大小、上传状态与 SHA-256 已核对。完整解压后验证 4,455 个清单文件，原生 ZIP 直接包含插件根，与离线插件逐文件一致。公开 URL 下载的 ZIP 摘要与候选清单一致。
+- ZCode Desktop 4.2.1 附带 CLI 0.18.4 使用独立用户目录、包内便携 Node 完成离线安装及重复运行。在线验证遇到网络断开，使用本机代理重试公开来源安装成功。两个缓存各 61 个文件与离线插件相同；两个渠道的插件 setup、工作区 MCP 和离线包的三个独立入口均报告 4.0.3。三个钩子、setup 测试连接建库和模拟扩展启停通过。真实桌面唤醒与 CentOS 7 仍需现场验收。
+
 ## 8. 验收结论（待填写）
 
 | 项目 | 结论 |
@@ -441,5 +448,5 @@
 | 真实 ZCode Desktop 4.2.1（Windows） | 未验收 / 待填写 |
 | CentOS 7 远端 | 未验收 / 待填写 |
 | 代码审查 | 交接后的 4 轮双轴审查修复与回归结果见第 7.3 节；AGY 严格校验修复见第 7.6 节 |
-| 合入与发布 | v4.0.2 已发布，自动化证据见第 7.7–7.9 节，实机验收单独记录 |
+| 合入与发布 | v4.0.3 已发布，自动化证据见第 7.7–7.10 节，实机验收单独记录 |
 | 阻塞项与备注 | 待填写 |
