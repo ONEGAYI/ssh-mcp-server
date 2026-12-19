@@ -1260,7 +1260,9 @@ export class TransferService {
         ...(snapshot.state === "failed" && !resumeAttempted ? {
           message: "This is the previously stored failed result. Resume did not start a new attempt. Resolve the cause and create a new transfer if needed; acknowledge only after handling this result." } : {}),
         ...(resumeAttempted && snapshot.state === "paused" ? {
-          message: "A new background driver was dispatched; this is its previous paused snapshot. Observe status or attach transfer wait for new progress." } : {}) };
+          message: this.options.origin
+            ? `Driver dispatched; this paused snapshot predates the restart. Check remote_${record.direction} action=status in this session with the same transferId.`
+            : "A new background driver was dispatched; this is its previous paused snapshot. Observe status or attach transfer wait for new progress." } : {}) };
     }
     if (record.direction === "download") return this.resumeDownload(record, sessionId, budget, signal);
     // The local source must still be the exact registered object before any
@@ -1394,7 +1396,9 @@ export class TransferService {
       await atomicJson(join(this.directory, transferId, "cancel.json"), { requestedAt: Date.now() });
       await this.ensureDriver(sessionId, transferId, true);
       return { ...this.stoppedOutcome(record), state: "cancelling",
-        message: "Cancellation requested; inspect status or attach transfer wait until the driver confirms a terminal outcome" };
+        message: this.options.origin
+          ? `Cancellation requested; check remote_${record.direction} action=status in this session with the same transferId until cancellation or completion is confirmed.`
+          : "Cancellation requested; inspect status or attach transfer wait until the driver confirms a terminal outcome" };
     }
     if (record.initialRequest) {
       if (record.registrationPending) {

@@ -388,6 +388,30 @@ async function dualHarness(t, options) {
   return { ...h, config, connect };
 }
 
+it('plugin transfers keep paused and cancelling follow-ups in-session; legacy can attach CLI wait', async t => {
+  const h = await dualHarness(t);
+  const remote = createFakeTransferRemote(h.root, {});
+  const legacy = new TransferService(remote, h.config, new FileService(remote, h.config), { driverRequest: async () => true });
+  const plugin = legacy.forOrigin(await taskOriginFor(h.config, 'codex', h.root));
+  for (const service of [legacy, plugin]) {
+    const started = await service.start('shared', 'download', { path: 'source', localPath: 'target' });
+    const { transferId } = started;
+    await writeFile(join(h.transferDir(transferId), 'driver.json'), JSON.stringify({ error: { phase: 'transfer-state' } }));
+    const resumed = await service.resume('shared', transferId);
+    const cancelled = await service.cancel('shared', transferId);
+    assert.equal(resumed.state, 'paused');
+    assert.equal(resumed.resumeAttempted, true);
+    assert.equal(cancelled.state, 'cancelling');
+    for (const { message } of [started, resumed, cancelled]) {
+      if (service === legacy) assert.match(message, /transfer wait/);
+      else {
+        assert.doesNotMatch(message, /transfer wait/);
+        assert.match(message, /remote_download action=status/);
+      }
+    }
+  }
+});
+
 it('dual transfer: identical sessions cannot borrow host, home, project or legacy authority', async t => {
   const h = await dualHarness(t);
   const other = join(h.root, 'other');
