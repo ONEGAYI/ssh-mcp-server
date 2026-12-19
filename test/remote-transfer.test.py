@@ -649,10 +649,50 @@ class RemoteTransferTest(unittest.TestCase):
         # The temp file lost its tail (crash before flush).
         with self.temp_path(transfer_id).open('r+b') as stream:
             stream.truncate(CHUNK + 10)
+        directory = self.state / 'transfers' / transfer_id
+        pending = directory / '.manifest-pending'
+        pending.write_bytes(b'unrelated')
+        before = set(directory.iterdir())
         resumed = self.call('transfer_resume', {'protocol': 2, 'transferId': transfer_id,
                                                 'sourceIdentity': self.source(len(data))})
+        self.assertTrue(resumed['ok'], resumed)
         self.assertEqual(resumed['result']['confirmedOffset'], CHUNK)
         self.assertEqual(self.temp_path(transfer_id).stat().st_size, CHUNK)
+        self.assertEqual(len(self.chunks(transfer_id)), 1)
+        self.assertEqual(set(directory.iterdir()), before)
+        self.assertEqual(pending.read_bytes(), b'unrelated')
+
+    def test_resume_cleans_up_failed_manifest_replacement_and_can_retry(self):
+        from unittest import mock
+        with mock.patch.object(sys, 'path', [str(HELPER.parent)] + sys.path):
+            import transfer
+
+        data = b'x' * CHUNK
+        transfer_id = self.register(data)['result']['transferId']
+        self.start(transfer_id)
+        self.assertTrue(self.block(transfer_id, 0, 0, data)['ok'])
+        self.temp_path(transfer_id).unlink()
+        directory = self.state / 'transfers' / transfer_id
+        manifest = directory / 'chunks.jsonl'
+        original = manifest.read_bytes()
+        before = set(directory.iterdir())
+        request = {'protocol': 2, 'transferId': transfer_id, 'sessionId': 'session-one',
+                   'workspaceRoot': str(self.work), 'sourceIdentity': self.source(len(data))}
+        replace = os.replace
+
+        def fail_manifest(source, target):
+            if Path(target) == manifest:
+                self.assertEqual(Path(source).parent, directory)
+                raise OSError('manifest replace failed')
+            return replace(source, target)
+
+        with mock.patch.object(os, 'replace', fail_manifest):
+            with self.assertRaisesRegex(OSError, 'manifest replace failed'):
+                transfer.resume(self.state, request)
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertEqual(set(directory.iterdir()), before)
+        self.assertEqual(transfer.resume(self.state, request)['confirmedOffset'], 0)
+        self.assertEqual(self.chunks(transfer_id), [])
 
     def test_resume_after_full_confirmation_keeps_a_short_tail_intact(self):
         # 短尾块传输（totalBytes 非 chunkSize 整除）全部确认后断线，resume
