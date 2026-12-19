@@ -8,6 +8,7 @@
  * up on their next invocation.
  */
 import { isAbsolute, join, resolve } from "node:path";
+import { pinZcodeProject, zcodeProject } from "../services/zcode-identity.js";
 import { codexHookIdentity } from "../services/codex-identity.js";
 import { canWakeZcode, identityStateDirectory, type WorkspaceConfig } from "../config/workspace.js";
 import {
@@ -153,9 +154,23 @@ async function parseHookInput(raw: unknown, expected: string, deps: PluginHookDe
   }
   const eventName = pickHookString(raw, "hook_event_name", "hookEventName");
   const sessionId = pickHookString(raw, "session_id", "sessionId");
-  if (eventName !== expected || !sessionId || sessionId.length > 256 || sessionId.includes("\0")) return undefined;
+  if (eventName !== expected || !sessionId?.trim() || sessionId.length > 256 || sessionId.includes("\0")) return undefined;
   if (typeof raw.cwd !== "string" || !isAbsolute(raw.cwd)) return undefined;
   return { host: "zcode", sessionId, cwd: raw.cwd, raw };
+}
+
+/** Do not pin unrelated projects. Once bound, every hook must agree with
+ * the plugin MCP before opening a runtime, scanning work or ensuring service. */
+async function ownedHookBindings(input: ParsedHookInput, env?: NodeJS.ProcessEnv) {
+  const result = await discoverHookBindings(input.cwd, input.host);
+  if (input.host === "zcode" && result.bindings.length) {
+    try {
+      await pinZcodeProject(input.sessionId, await zcodeProject(result.discovery.workspaceRoot), env);
+    } catch {
+      return { discovery: result.discovery, bindings: [] };
+    }
+  }
+  return result;
 }
 
 function sameLocalPath(left: string, right: string): boolean {
@@ -193,13 +208,14 @@ function parseJsonRecord(text: string | undefined): JsonRecord | undefined {
 /**
  * Offline per-session work scan: local unacknowledged task records, inbox
  * observation registrations and unconfirmed completion events belonging to the
- * current session and binding. Never connects to SSH and never creates state.
+ * current session and binding. No SSH or creation of task/service state.
  */
 async function collectBindingWork(
-  { host, cwd, sessionId, codexHome }: ParsedHookInput,
+  input: ParsedHookInput,
   stateOptions: WaitServiceStateDirOptions,
 ): Promise<BindingWorkScan> {
-  const { discovery, bindings: selected } = await discoverHookBindings(cwd, host);
+  const { host, sessionId, codexHome } = input;
+  const { discovery, bindings: selected } = await ownedHookBindings(input, stateOptions.env);
   if (selected.length === 0) {
     return { discovery, bindings: [], inboxIssues: [], ledgerIssues: [], workFound: false };
   }
@@ -686,7 +702,7 @@ export async function runPluginSessionStartInput(
   const parsed = await parseHookInput(input, "SessionStart", deps);
   if (!parsed) return {};
   const { host } = parsed;
-  const { bindings } = await discoverHookBindings(parsed.cwd, host);
+  const { bindings } = await ownedHookBindings(parsed, deps.env);
   if (bindings.length === 0) return {};
   const normalized = {
     ...parsed.raw,

@@ -1,4 +1,4 @@
-import { realpath, stat } from "node:fs/promises";
+import { pinZcodeProject, zcodeProject } from "../services/zcode-identity.js";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -16,18 +16,7 @@ const request = z.object({
 });
 const metadata = request.extend({ "com.zcode/request-context": request });
 
-async function directory(path: string) {
-  try {
-    const root = await realpath(path);
-    const info = await stat(root, { bigint: true });
-    if (info.isDirectory()) return { root, key: `${info.dev}:${info.ino}:${info.birthtimeNs}` };
-  } catch { /* Never surface an untrusted path in an identity error. */ }
-  throw new RemoteAgentError("WORKSPACE_UNREADABLE", "Reopen the local project in ZCode and retry");
-}
-
 export function runZcodePluginServer(): Promise<void> {
-  // Never use this association to supply missing metadata on a later call.
-  const roots = new Map<string, string>();
   return runPluginWorkspaceServer(server => registerCandidatePluginTools(server, {
     host: "zcode",
     async resolveIdentity(_, extra) {
@@ -45,15 +34,11 @@ export function runZcodePluginServer(): Promise<void> {
           || (top.root_session_id && nested.root_session_id && top.root_session_id !== nested.root_session_id)
           || ((top.runtime_scope ?? nested.runtime_scope) === "subagent"
               && top.session_id === (top.root_session_id ?? nested.root_session_id))) throw conflict();
-      const project = await directory(top.workspace_path);
-      if (top.workspace_path !== nested.workspace_path && project.key !== (await directory(nested.workspace_path)).key) {
+      const project = await zcodeProject(top.workspace_path);
+      if (top.workspace_path !== nested.workspace_path && project.key !== (await zcodeProject(nested.workspace_path)).key) {
         throw conflict();
       }
-      const previous = roots.get(top.session_id);
-      if (previous && previous !== project.key) {
-        throw new RemoteAgentError("WORKSPACE_MISMATCH", "This session changed projects. Open a new conversation in the target project.");
-      }
-      roots.set(top.session_id, project.key);
+      await pinZcodeProject(top.session_id, project);
       return { workspaceRoot: project.root, sessionId: top.session_id };
     },
   }));
