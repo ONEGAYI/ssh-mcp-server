@@ -19,7 +19,7 @@
 4. **授权与服务**：插件清单声明 `sessions.write` 扩展授权；首次使用按 ZCode 提示授权，拒绝时完成事件仍保留在账本，由恢复提示与 `remote_pending` 接管。共享等待服务按需由插件 `Stop`/`UserPromptSubmit` hook 或 CLI 脱离启动，状态目录为 `~/.ssh-mcp-agent/service/`，空闲 5 分钟自动退出；用 `ssh-mcp-job service status|list|stop|reap` 排查或管理，MCP 的 `remote_service` 只读。
 5. **会话恢复**：`UserPromptSubmit` 插件 hook 离线注入真实会话标识、绑定、未确认任务/完成事件/传输与服务状态，不连 SSH；`SessionStart` 远端规则/技能注入沿用每绑定 `sessionStart` 开关，默认关闭。会话去激活后共享服务继续观察；冷会话唤醒是否拉起新轮仍待 ZCode 4.2.1 实测。
 6. **旧项目迁移**：若项目 `.zcode/config.json` 仍有旧 setup 写入的 `ssh-workspace-*` MCP 与 `recovery.js`/`session-start.js` hook，先调用 `remote_setup action="migrate_zcode"` 获取预览，再用返回的 `revision` 确认清理；只移除归属旧条目，保留空节点、外来/Codex/AGY 条目、旧 profile、任务/传输状态与 SSH 配置。手动入口见 `node scripts/setup-workspace.mjs --zcode-migration --local-root <项目绝对路径>`（加 `--revision <rev> [--apply]` 确认执行）。
-7. **传输**：`remote_upload` / `remote_download` 的后台驱动由共享等待服务托管，不由 MCP 派生；传输不进入扩展唤醒完成事件账本，仍需用对应工具的 `status`/`ack` 或 CLI `transfer ...` 读取终态并确认。
+7. **传输**：`remote_upload` / `remote_download` 由共享等待服务托管，不触发任务唤醒。在原会话用发起传输的工具查 `status`，处理终态结果后再 `ack`。
 
 ### Codex
 
@@ -40,13 +40,13 @@ codex plugin add ssh-mcp-server@ssh-mcp-server
 
 ## 大文件传输
 
-MCP 的 `remote_upload` / `remote_download` 先在本机登记并返回 `preparing` 与 `transferId`，摘要计算和传输由共享等待服务托管的后台驱动执行（不是 MCP 派生进程）。启动返回不代表传输完成；首次准备下载时 `totalBytesKnown=false`，不能把未知总量按零字节完成处理。传输完成不会触发扩展唤醒，结果需通过上传/下载工具的 `status`/`nextAction`/`ack` 或 CLI 读取与确认。
+MCP 的 `remote_upload` / `remote_download` 先在本机登记并返回 `preparing` 与 `transferId`，摘要计算和传输由共享等待服务托管的后台驱动执行（不是 MCP 派生进程）。启动返回不代表传输完成；首次准备下载时 `totalBytesKnown=false`，不能把未知总量按零字节完成处理。传输完成不会触发扩展唤醒。
 
-ZCode 插件模式下，`Stop`/`UserPromptSubmit` 会发现待处理传输并 ensure 共享服务接管驱动；用插件全局 MCP 的 `remote_upload`/`remote_download` 或 CLI `ssh-mcp-job transfer wait --transfer-id {{原传输编号}} --workspace {{配置文件}} --session {{真实会话标识}}` 获取终态。项目模式 Codex/AGY 与旧工作区项目继续使用各自恢复钩子与宿主后台流程运行同一 CLI（CLI 自动 ensure 服务，保持既有阻塞结果、输出格式与退出码）。
+**ZCode 和 Codex 插件**：回到发起传输的宿主、原会话和原绑定，用对应的 `remote_upload` 或 `remote_download` 携原 `transferId` 查 `action=status`。需要续传时用 `action=resume`，核实并处理终态后按 `nextAction` 执行 `action=ack`。编号丢失用 `remote_transfer_pending` 离线查找，不要重新 `start`。
 
-CLI `transfer start` 会经服务分段驱动并输出 `transfer-started`/`transfer-result` 等既有结果；需要自定义分块/预算时使用 `--chunk-size {{字节数}}` / `--budget {{毫秒数}}`，或 `transfer resume` 的 `--budget {{毫秒数}}`。MCP 不再接收 `chunkSize` / `budgetMs`，旧调用仍传这些参数时会提示改用 CLI。
+**CLI 和旧工作区**：`transfer wait`、`transfer pending` 等命令仅适用于 CLI 发起或未记录宿主归属的旧传输。CLI `transfer start` 会经服务分段驱动并输出 `transfer-started`/`transfer-result` 等既有结果；需要自定义分块/预算时使用 `--chunk-size {{字节数}}` / `--budget {{毫秒数}}`，或 `transfer resume` 的 `--budget {{毫秒数}}`。MCP 不再接收 `chunkSize` / `budgetMs`，旧调用仍传这些参数时会提示改用 CLI。
 
-启动超时或编号丢失时，调用 `remote_transfer_pending`（无需 SSH），或 CLI `transfer pending` 找回原编号；不要重复创建传输。结果处理完成后按返回的 `nextAction` 执行 `ack`。`pending` 表示尚未确认结果，已经完成的传输也会列出。
+即使会话标识相同，CLI 也不能接管插件传输。遇到 `TRANSFER_SCOPE_MISMATCH`，请核对原宿主、会话和绑定。`pending` 表示结果尚未确认，已完成的传输也会列出。
 
 本机路径须位于工作区或 SSH 配置的 `allowedLocalPaths` 内。工作区外的临时包应移入工作区暂存目录，或配置明确的允许根目录。Windows Git Bash 的 GNU tar 归档路径用 `/c/...` 等 MSYS 路径，或加 `--force-local`，避免把盘符冒号识别成远端主机前缀。
 
@@ -308,15 +308,17 @@ Codex 插件：在原家目录和线程通过 `remote_pending` 或 `remote_trans
 
 大文件上传/下载（`remote_upload` / `remote_download`，或 job CLI 的 `transfer start`）返回持久传输编号；启动返回 `preparing`/`transferId` 不代表完成。后台传输驱动由共享等待服务托管，MCP 与 CLI 不再派生独立驱动进程；传输不进入扩展唤醒完成事件账本。
 
-两个插件都可用对应工具的 `action=status`/`resume`/`ack`，或按需运行 CLI（CLI 自动 ensure 服务，按当前宿主命令工具等待）：
+**插件发起的传输**：在原会话用对应工具的 `action=status` 查看进度，按需 `resume`。若共享服务未启动，可在同版离线包根运行 `node build/cli/job.js service ensure`，再回插件接续原编号。不要将插件编号交给 CLI 等待。
+
+**CLI 发起或无宿主归属的旧传输**：可在原工作区、原会话按以下方式等待，CLI 自动确保服务运行：
 
 ```text
 node <安装目录>/build/cli/job.js transfer wait --transfer-id <传输编号> --workspace <配置文件> --session <会话标识>
 ```
 
-`Stop`/`UserPromptSubmit` 会发现待处理传输并写入服务登记、ensure 服务接管；恢复提示会列出未确认传输与接续指引。等待器静默驱动至完成，只在结束时输出一行结果（不逐块报告进度）；断线自动退避重试。ZCode 重启或服务恢复后用同一编号继续（只补未确认数据），不要对同一目标重新 `start`。项目模式 Codex/AGY/旧项目继续按恢复钩子与当前宿主后台流程运行同一 CLI。
+CLI 等待时不逐块输出进度，断线后自动退避重试。项目模式 Codex、AGY 和旧工作区可按恢复钩子提示使用宿主后台命令。服务恢复后用原编号继续，只补未确认数据，不要对同一目标重新 `start`。
 
-取消传输用 `action=cancel` 或 `transfer cancel`：确认停止后，未提交的临时数据立即释放；已完成的提交不回滚。处理完结果后同样用 `action=ack` / `transfer ack` 确认。
+插件传输用对应工具的 `action=cancel`，CLI 传输用 `transfer cancel`。先核实终态；确认停止后回收未提交的数据，已完成的提交不回滚。处理结果后分别用原工具的 `action=ack` 或 CLI 的 `transfer ack` 确认。
 
 ## 7. 常见问题
 

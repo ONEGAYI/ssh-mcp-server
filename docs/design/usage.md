@@ -24,7 +24,7 @@ Windows x64 内网电脑请完整解压离线包到固定目录，退出 ZCode�
 - `remote_setup` 管理项目绑定和迁移，新 ZCode 绑定只写绑定和必要连接配置，不写项目级 MCP 或钩子。
 - `ssh-mcp-workspace`（`build/core/plugin-zcode.js`）按工作区发现绑定配置与请求 `_meta.session_id` 推断会话；主命令入口是 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId`；每用户单例共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒，处理结果后用 `remote_ack` 确认。
 - 插件级 `Stop`/`UserPromptSubmit` hook 负责按需 ensure 共享服务与离线恢复提示（不连 SSH，无需工作区信任）；`SessionStart` 按每绑定 `sessionStart` 开关注入远端规则/技能，默认关闭。
-- 传输（`remote_upload`/`remote_download`）的后台驱动由共享等待服务托管，不进入扩展唤醒完成事件账本；`remote_transfer_pending` / CLI `transfer ...` 用于找回与接续，处理终态后 `ack`。
+- 传输（`remote_upload`/`remote_download`）的后台驱动由共享等待服务托管，不进入扩展唤醒完成事件账本；在原会话用 `remote_transfer_pending` 找回编号，用原工具查 `status`、按需 `resume`，处理终态后 `ack`。
 - 旧项目迁移：`remote_setup action="migrate_zcode"` 无 revision 只预览，带同一 revision 确认后按 hooks→MCP 顺序清理归属旧条目；Codex/AGY、外来条目、profile、任务/传输状态与 SSH 配置保留。手动入口见 `scripts/setup-workspace.mjs --zcode-migration`。
 
 ### Codex 插件
@@ -289,26 +289,25 @@ node <安装目录>/build/cli/job.js run --workspace <配置文件> --session <�
 
 `remote_upload` 使用默认 1 MiB 分块与两端 SHA-256，文件字节不经模型。当前 MCP `action=start` 先验证本机路径与源元数据，持久化编号，然后快速返回 `state=preparing` 与 `transferId`；摘要、远端登记和后台传输由共享等待服务托管的后台驱动完成（不是 MCP 派生的独立驱动），服务不可用时保留持久登记待插件 hook/CLI ensure 接管。启动调用不触发在线维护，也不等待全文传完。
 
-- 两端插件用对应工具的 `action=status`/`ack`，或按需用 CLI `transfer wait`（CLI 自动 ensure 共享服务，按当前宿主命令工具等待）；旧工作区/项目模式 Codex/AGY 按恢复钩子与宿主后台流程使用 CLI。MCP `status` 返回本机登记/驱动快照（`observation=local-driver-snapshot`），包括状态、已确认偏移与摘要；`completed` 结果要求确认。传输不进入扩展唤醒完成事件账本。
-- 网络中断时保留原编号与已确认数据。`driverRunning=false`、`resumeRequired=true` 表示需要接回；`resume` 或 `transfer wait` 会重启/接回原驱动（服务托管）。源文件在首次本机登记后变化则拒绝，不混合版本。
+- 两端插件在原宿主、原会话和原绑定用 `remote_upload` 的 `action=status` 查询，处理终态后用 `action=ack` 确认。MCP `status` 返回本机登记/驱动快照（`observation=local-driver-snapshot`），包括状态、已确认偏移与摘要；`completed` 结果要求确认。传输不进入扩展唤醒完成事件账本。
+- 网络中断时保留原编号与已确认数据。`driverRunning=false`、`resumeRequired=true` 表示需要接回；用原工具执行 `action=resume` 会重启/接回原驱动（服务托管）。源文件在首次本机登记后变化则拒绝，不混合版本。
 - Windows 状态文件替换在有限重试后仍被拒绝时，新驱动报告 `paused`，保留原编号和数据，返回 `error`、`diagnosticLog` 与 `retryAfter`。解除访问问题后按原编号接回；暂停不能 ack，CLI 等待返回 `transfer-wait-paused`（退出码 1）。实际目标发布拒绝及其他 I/O 错误仍为终态失败。
 - `resumeAttempted` 表示本次是否派发新驱动，不表示已完成新的传输。对 `failed` 调用 resume 只返回已保存的失败结果，明确没有开始新尝试；重复错误和同一临时文件名不能证明仍在占用。
-- MCP 错误响应保留已有编号；后台错误在登记的 `error` 字段中可查。编号丢失时用 `remote_transfer_pending` 或 CLI `transfer pending`，不再 start。
+- MCP 错误响应保留已有编号；后台错误在登记的 `error` 字段中可查。编号丢失时用 `remote_transfer_pending` 离线查找，不再 start。
 - `action=status` 不启动驱动，也不确认结果；本机登记列表属于快照，不等于实时远端状态。
 - 覆盖已有远端目标须先 `remote_read metadataOnly` 拿版本，再带 `overwrite=true` 与 `expectedVersion`；默认目标必须不存在。
 - 新传输的 `action=cancel` 可先返回 `cancelling`，只表示请求已保存；待驱动确认 `cancelled` / `completed` 后才算取消流程结束。未提交数据按原停止核实契约回收，已完成的提交不回滚，unknown 不猜。旧同步记录保留原取消行为。
 - `action=ack` 在检查并处理完终态结果后确认消费（与 status 分离；`unknown` 结果不可确认）。
 
-命令任务的 `remote_cancel` 使用 `jobId`，传输取消使用对应 `remote_upload` / `remote_download` 的 `action=cancel` 和 `transferId`。切换传输通道前先确认原驱动已停止；ack 不负责取消。
+命令任务的 `remote_cancel` 使用 `jobId`，传输取消使用对应 `remote_upload` / `remote_download` 的 `action=cancel` 和 `transferId`。取消后仍需核实原驱动已停止；ack 不负责取消。
 
 ### 下载大文件（可续传传输事务）
 
 `remote_download` 的远端源绑定 `m1-` 观察版本，每块校验并持久化后才确认，全文摘要匹配后原子提交。**不签发 readToken**，下载不授予已读范围。MCP `start` 同样先返回 `preparing` 与本机持久编号，远端摘要由共享服务托管的后台驱动准备。
 
-- 准备期 `totalBytesKnown=false`，总量暂未知；登记远端源后变为 true。按原编号用 MCP `status`/ack 或 CLI `transfer wait` 获取终态与摘要。
+- 准备期 `totalBytesKnown=false`，总量暂未知；登记远端源后变为 true。在原会话用 `remote_download` 携原编号查 `action=status` 获取终态与摘要，处理后再 `action=ack`。
 - 未 completed 前的 `sha256` 是预期源文件摘要，不能证明接收文件已经完成整文件校验；须核对完成状态、总大小与回执。Windows 状态保存暂停及旧失败快照语义与上传一致，详见 [状态文件访问失败修复](windows-transfer-state.md)。
-- 新驱动被中断后通过 `resume` 或 `transfer wait` 接回；接收临时文件与块清单持久化在本机，恢复时先重校验，只补未确认数据。
-- 断线或本机进程退出后，同样以 resume 接回；错误响应携带 `transferId`。
+- 断线、驱动中断或本机进程退出后，在原会话用 `remote_download` 的 `action=resume` 接回原 `transferId`。接收临时文件与块清单持久化在本机，恢复时先重校验，只补未确认数据。
 - 远端源文件在传输期间变化（`m1-` 版本不符）则拒绝原传输并置 `failed`（`TRANSFER_SOURCE_CHANGED`），需重新 start。
 - 本机目标默认必须不存在；覆盖须带 `overwrite=true` 与本机目标观察版本 `l1-<size>:<mtimeMs>`（首次拒绝的 `FILE_CONFLICT` 消息会给出该值），提交前复核，目标变化拒绝覆盖。
 - 本机磁盘写满（`STORAGE_FULL`）时清理接收临时文件后可重试，续传从零开始。
@@ -318,7 +317,11 @@ node <安装目录>/build/cli/job.js run --workspace <配置文件> --session <�
 
 ### 传输的后台等待与恢复（#15/#69）
 
-大文件传输的后台体验与任务同模式：durable `transferId` 跨进程有效；后台驱动由每用户单例共享等待服务托管，**不再由 MCP 或 CLI 派生独立驱动进程**，服务停止/崩溃后可从已确认偏移续传。传输不写入扩展唤醒完成事件账本。
+插件的 `transferId` 跨进程有效，但不能跨宿主或会话使用。后台驱动由共享等待服务托管，服务停止或崩溃后可从已确认偏移续传。传输不触发任务唤醒。
+
+**插件编号**：回到发起传输的宿主、原会话和原绑定，用 `remote_transfer_pending` 找回编号，按方向用 `remote_upload` 或 `remote_download` 查询 `status`、按需 `resume`。若共享服务未运行，可在同版离线包根执行 `node build/cli/job.js service ensure`，再回插件接续。即使指定相同会话标识，CLI 也不能接管插件编号（`TRANSFER_SCOPE_MISMATCH`）。
+
+**CLI 编号和无宿主归属的旧编号**：仅这两类传输使用以下 CLI 命令。
 
 ```text
 node <安装目录>/build/cli/job.js transfer start --direction download --remote <远端源> --local <本机目标> --workspace <配置文件> --session <会话标识> [--budget <毫秒>]
@@ -328,12 +331,12 @@ node <安装目录>/build/cli/job.js transfer pending --workspace <配置文件>
 ```
 
 - CLI `transfer start|wait|status|resume|cancel|ack` 均为共享服务客户端，服务未运行时自动 ensure；`transfer pending` 保持离线读取本机登记，不创建服务状态。`transfer start` 输出 `transfer-started`（未结束）或 `transfer-result`（终态），默认 55 秒 budget 是步骤间检查的软预算，前置摘要/登记及在途 SSH 交换可越过它，不是客户端等待时限。
-- ZCode 插件模式：`remote_upload`/`remote_download` 的 start 只持久登记并返回 `preparing`/`transferId`，服务托管驱动；`Stop`/`UserPromptSubmit` 离线发现待接管传输后写入服务登记并 ensure 服务；用对应工具 `action=status/resume/ack` 或按需用当前宿主命令工具运行 CLI `transfer wait` 获取结果。传输完成后不会触发扩展唤醒，需显式读取终态并 ack。 同一个后台驱动连续持有执行权时，逐块记录进度，不因前台 55 秒预算重新校验整个前缀；断线恢复或接管仍执行恢复校验。
+- 同一个后台驱动连续持有执行权时，逐块记录进度，不因前台 55 秒预算重新校验整个前缀；断线恢复或接管仍执行恢复校验。
 - 项目模式 Codex/AGY/旧项目：按恢复钩子与当前宿主后台流程运行同一 CLI（Codex 命令会话续读、AGY `run_command`/`manage_task`、旧 ZCode 原生后台 Shell）；CLI 自动接入服务，结果格式与退出码保持兼容。
 - `transfer wait` 静默驱动/等待至终态，**期间不输出块级进度**，只在完成/失败/取消时输出一行 `transfer-result`（含 `acknowledgementRequired`；暂停输出 `transfer-wait-paused`）；`--wait-timeout` 到点输出 `transfer-wait-paused` 并以 0 退出（durable 进度保留，服务继续或可重新 wait 接续）。断线按有界退避重试。
 - 等待客户端被结束不取消传输；MCP 进程、会话去激活或本机服务重启后，用同一 `transferId` 重挂/接续即可继续（只重传未确认数据），服务崩溃恢复/停止不重传已确认块。
 - 继续原对话时，两端插件 `UserPromptSubmit` 提示与旧恢复钩子都会列出同会话未确认传输（离线读取本机登记），给出接续/重挂指引；不要对同一目标重新 start 创建新传输。
-- 传输结果同样保持 pending 直到显式 `transfer ack`（或 MCP `action=ack`）；cancelled 结果也需要确认消费。`paused` 不能 ack；`unknown` 不可确认且不自动猜测。
+- 传输结果同样保持 pending 直到在原入口确认（插件用对应工具的 `action=ack`，CLI 用 `transfer ack`）；cancelled 结果也需要确认消费。`paused` 不能 ack；`unknown` 不可确认且不自动猜测。
 - MCP 终态结果包含 `acknowledgementRequired=true` 与具体 `nextAction`；运行中及 unknown 不可确认。`remote_transfer_pending` 按会话分页（每页 50 条），不连接 SSH 或触发维护。 传输确认最多等待 25 秒；收到 `ACK_OUTCOME_UNKNOWN` 时先查 `remote_transfer_pending`，仅对仍待确认且已核实的原 `transferId` 重试确认。
 - 服务崩溃/停止后 `service reap` 清理陈旧驱动与失效登记，但不误杀存活托管驱动/服务、不删除可恢复记录（含 paused 元数据）；核对启动时间/命令行防止 PID 复用误杀。
 - 本机源/目标须处于工作区或 `allowedLocalPaths`；不自动允许 `%TEMP%`。GNU tar 的 Windows 归档路径使用 `/c/...` 等 MSYS 路径或 `--force-local`，该规则不泛化到其他 tar 实现。

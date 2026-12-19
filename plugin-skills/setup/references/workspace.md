@@ -27,3 +27,5 @@
 2. 调整前用 `remote_setup({"action":"inspect","bindingName":"lab"})`。未命名绑定省略 `bindingName`，不要用 workspaceId 代替。读取 `config`、`updatable` 和 `revision`。
 3. `update` 只传同一目标、当前 revision 及需要调整的 `policy`、`directoryScope`、`pythonPath`、`sessionStart` 或 `clients`。例如从仅 ZCode 增加 Codex 时传 `"clients":["zcode","codex"]`；这是**完整列表**，不要漏掉要保留的宿主。`inspect` 复核实际值。若 `SETUP_CONFLICT`，重新检查差异后再决定。更换服务器、认证、工程目录、持久状态位置或 workspaceId 应建新绑定，不就地改身份。
 4. 只有明确要求解绑才执行 `remove`。先说明将删除本机 profile、自动生成的连接文件和绑定状态目录，清理归属明确的接入条目；外部连接库与远端状态保留。先结束共用该绑定的会话、任务和传输，处理未确认结果。需要精确预览时用同版离线包执行 `node "<离线包根>/scripts/setup-workspace.mjs" --workspace "<profile绝对路径>" --remove`（不带 revision）。核对范围获确认后再用 `remote_setup` 传 `action:"remove"`、相同目标及 `inspect` 的 revision；MCP 的 remove 不是预览。遇到 `SETUP_PENDING_OPERATIONS`，不代替用户确认或删除记录。
+
+若未确认传输阻止解绑，在发起传输的宿主、原会话和原绑定用 `remote_transfer_pending` 找回编号，按方向用 `remote_upload` 或 `remote_download` 查 `status`、按需 `resume`，处理终态后再 `ack`。CLI `transfer wait` 只适用于 CLI 发起或无宿主归属的旧传输，不能接管插件编号。
