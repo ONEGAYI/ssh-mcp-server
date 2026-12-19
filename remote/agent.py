@@ -202,6 +202,19 @@ def task_register(root, request):
     return {'jobId': job_id, 'state': 'prepared', 'registeredAt': registration['registeredAt']}
 
 
+def _cancel_prepared_locked(root, path, job_id):
+    # task_start writes state.json before spawning. A request.json alone
+    # can be the result of a crash and does not mean a worker was launched.
+    if (path / 'state.json').exists() or (path / 'worker.claim').exists():
+        raise AgentError('START_STATE_UNKNOWN', 'Cannot prove this task never started')
+    registration = read_json(path / 'registration.json')
+    state = {'schemaVersion': 1, 'jobId': job_id, 'state': 'cancelled',
+             'reason': 'CANCELLED_BEFORE_START', 'createdAt': registration['registeredAt'],
+             'completedAt': time.time(), 'requestHash': registration['requestHash']}
+    atomic_json(path / 'state.json', state)
+    return describe(root, job_id)
+
+
 def task_start(root, request):
     require_protocol(request)
     job_id = request.get('jobId')
@@ -214,6 +227,10 @@ def task_start(root, request):
             # Unknown or removed identifiers never fall back to creation.
             raise AgentError('REQUEST_EXPIRED_OR_UNKNOWN',
                              'No registration for this task identifier; register it explicitly first')
+        # A prior cancel (including a crash after writing its marker) wins
+        # over both normal launch and the request-only crash recovery below.
+        if (path / 'cancel.json').exists() and not (path / 'state.json').is_file():
+            return _cancel_prepared_locked(root, path, job_id)
         if (path / 'request.json').is_file():
             # At most one execution per registration, including lost responses.
             if not (path / 'state.json').is_file():
@@ -230,6 +247,10 @@ def task_start(root, request):
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
             return describe(root, job_id)
         if (path / 'state.json').is_file():
+            state = describe(root, job_id)
+            if (state.get('jobId') == job_id and state['state'] == 'cancelled'
+                    and state.get('reason') == 'CANCELLED_BEFORE_START'):
+                return state
             raise AgentError('START_STATE_UNKNOWN', 'Existing task has an incomplete startup record; do not rerun')
         registration = read_json(path / 'registration.json')
         if not os.path.isdir(registration['cwd']):
@@ -454,13 +475,23 @@ def output(root, request):
 
 
 def cancel(root, request):
-    state = describe(root, request.get('jobId'))
-    if state['state'] in TERMINAL:
-        return state
-    if state['state'] == 'unknown':
-        raise AgentError('WORKER_UNAVAILABLE', 'Cannot confirm task control; do not signal an unverified PID')
-    atomic_json(job_path(root, request['jobId']) / 'cancel.json', {'requestedAt': time.time()})
-    return describe(root, request['jobId'])
+    job_id = request.get('jobId')
+    path = job_path(root, job_id)
+    if not path.is_dir():
+        raise AgentError('JOB_NOT_FOUND', 'Task record not found')
+    locks = root / 'locks'
+    locks.mkdir(mode=0o700, exist_ok=True)
+    with (locks / job_id).open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = describe(root, job_id)
+        if state['state'] in TERMINAL:
+            return state
+        if state['state'] == 'unknown':
+            raise AgentError('WORKER_UNAVAILABLE', 'Cannot confirm task control; do not signal an unverified PID')
+        atomic_json(path / 'cancel.json', {'requestedAt': time.time()})
+        if state['state'] == 'prepared':
+            return _cancel_prepared_locked(root, path, job_id)
+        return describe(root, job_id)
 
 
 def acknowledge_task(root, job_id):
