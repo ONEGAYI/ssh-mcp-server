@@ -1,7 +1,9 @@
+import { isTaskOrigin, type TaskOrigin } from "./task-origin.js";
 import type { Socket } from "node:net";
 import { isAbsolute } from "node:path";
 import {
   WAIT_SERVICE_CLIENT_TYPES,
+  WaitServiceError,
   WaitServiceClientType,
   waitServiceTokenMatches,
 } from "./wait-service-common.js";
@@ -83,9 +85,21 @@ export interface WaitServiceHelloError {
 }
 
 export interface WaitServiceScope {
+  origin?: TaskOrigin;
   workspaceId?: string;
   binding?: string;
   sessionId?: string;
+}
+
+/** MCPs and hooks derive the trusted scope before IPC. Require it even when
+ * falling back to the offline ledger; only administrative queries can omit it. */
+export function assertListScope(clientType: WaitServiceClientType, scope: WaitServiceScope): void {
+  if ((clientType === "mcp" || clientType === "hook") && (!scope.workspaceId || !scope.binding || !scope.sessionId)) {
+    throw new WaitServiceError(
+      "SERVICE_FORBIDDEN",
+      "MCP and hook list requests require a complete workspaceId, binding and sessionId scope",
+    );
+  }
 }
 
 export interface WaitServiceStopParams {
@@ -95,6 +109,7 @@ export interface WaitServiceStopParams {
 }
 
 export interface WaitServiceIssueSummary {
+  origin?: TaskOrigin;
   source: "inbox" | "ledger" | "observation";
   code: string;
   message?: string;
@@ -184,6 +199,7 @@ export interface WaitServiceDeliveryReportResult {
 }
 
 export interface WaitServiceStartTaskParams {
+  origin?: TaskOrigin;
   profilePath: string;
   sessionId: string;
   command: string;
@@ -195,6 +211,7 @@ export interface WaitServiceStartTaskParams {
 }
 
 export interface WaitServiceWaitTaskParams {
+  origin?: TaskOrigin;
   profilePath: string;
   sessionId: string;
   jobId: string;
@@ -203,6 +220,7 @@ export interface WaitServiceWaitTaskParams {
 }
 
 export interface WaitServiceTaskRefParams {
+  origin?: TaskOrigin;
   profilePath: string;
   sessionId: string;
   jobId: string;
@@ -525,9 +543,9 @@ function validateTaskRef(
   method: string,
   params: Record<string, unknown>,
   allowed: readonly string[],
-): { ok: true; profilePath: string; sessionId: string; jobId: string } | { ok: false; error: WaitServiceRequestError } {
+): { ok: true; profilePath: string; sessionId: string; origin?: TaskOrigin; jobId: string } | { ok: false; error: WaitServiceRequestError } {
   for (const key of Object.keys(params)) {
-    if (!allowed.includes(key)) {
+    if (key !== "origin" && !allowed.includes(key)) {
       return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message: `Unknown ${method} parameter: ${key}` } };
     }
   }
@@ -537,7 +555,10 @@ function validateTaskRef(
   if (!sessionId) return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message: `Invalid ${method} sessionId` } };
   const jobId = parseTaskJobId(params.jobId);
   if (!jobId) return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message: `Invalid ${method} jobId` } };
-  return { ok: true, profilePath, sessionId, jobId };
+  if (params.origin !== undefined && !isTaskOrigin(params.origin)) {
+    return { ok: false, error: { code: "SERVICE_INVALID_PARAMS", message: "Invalid task origin" } };
+  }
+  return { ok: true, profilePath, sessionId, origin: params.origin, jobId };
 }
 
 const TRANSFER_ID_FIELD_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
@@ -603,6 +624,11 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
   if (method === "list") {
     const scope: WaitServiceScope = {};
     for (const key of Object.keys(params)) {
+      if (key === "origin") {
+        if (!isTaskOrigin(params.origin)) return invalidParams("Invalid origin filter");
+        scope.origin = params.origin;
+        continue;
+      }
       if (key !== "workspaceId" && key !== "binding" && key !== "sessionId") {
         return invalidParams(`Unknown list parameter: ${key}`);
       }
@@ -717,7 +743,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
   }
   if (method === "startTask") {
     const allowed = [
-      "profilePath", "sessionId", "command", "cwd", "env",
+      "profilePath", "sessionId", "origin", "command", "cwd", "env",
       "executionTimeoutMs", "maxOutputBytes", "intent",
     ];
     for (const key of Object.keys(params)) {
@@ -727,6 +753,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
     if (!profilePath) return invalidParams("Invalid startTask profilePath");
     const sessionId = parseTaskIdentity(params.sessionId);
     if (!sessionId) return invalidParams("Invalid startTask sessionId");
+    if (params.origin !== undefined && !isTaskOrigin(params.origin)) return invalidParams("Invalid startTask origin");
     if (typeof params.command !== "string" || params.command.length === 0
       || params.command.length > MAX_COMMAND_LENGTH || params.command.includes("\0")) {
       return invalidParams("Invalid startTask command");
@@ -752,6 +779,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
       startTask: {
         profilePath,
         sessionId,
+        ...(params.origin ? { origin: params.origin } : {}),
         command: params.command,
         ...(cwd !== undefined ? { cwd } : {}),
         ...(env !== undefined ? { env } : {}),
@@ -775,6 +803,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
       waitTask: {
         profilePath: parsed.profilePath,
         sessionId: parsed.sessionId,
+        ...(parsed.origin ? { origin: parsed.origin } : {}),
         jobId: parsed.jobId,
         ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
         ...(intent !== undefined ? { intent } : {}),
@@ -789,6 +818,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
       taskRef: {
         profilePath: parsed.profilePath,
         sessionId: parsed.sessionId,
+        ...(parsed.origin ? { origin: parsed.origin } : {}),
         jobId: parsed.jobId,
       },
     };

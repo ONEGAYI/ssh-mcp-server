@@ -15,6 +15,7 @@ import {
   type WorkspaceBindingSummary,
 } from "../services/plugin-bindings.js";
 import { readAckFile } from "../services/wait-service-observation.js";
+import { sameOrigin, taskOriginFor, type TaskOrigin } from "../services/task-origin.js";
 import { TaskService, type TaskRecord } from "../services/task-service.js";
 import { TransferService, type PendingTransfer } from "../services/transfer-service.js";
 import {
@@ -193,10 +194,12 @@ async function collectBindingWork(
   const bindings: DiscoveredBindingWork[] = [];
   for (const binding of discovery.bindings) {
     let config: WorkspaceConfig;
+    let origin: TaskOrigin;
     try {
       const selected = await loadWorkspaceConfig(binding.profilePath, "zcode");
       if (!selected) continue;
       config = selected;
+      origin = await taskOriginFor(config, "zcode");
     } catch {
       // Discovery validated the profile; a concurrent edit may still remove it.
       continue;
@@ -204,7 +207,7 @@ async function collectBindingWork(
     const tasks = new TaskService(OFFLINE_REMOTE, config.localStateDir, config.identity);
     let pendingTasks: TaskRecord[] = [];
     try {
-      pendingTasks = await tasks.pending(sessionId);
+      pendingTasks = await tasks.pendingForZcode(sessionId, origin);
     } catch {
       pendingTasks = [];
     }
@@ -215,8 +218,8 @@ async function collectBindingWork(
     } catch {
       pendingTransfers = [];
     }
-    const matchesScope = (subject: { sessionId: string; workspaceId: string; profilePath: string }): boolean =>
-      subject.sessionId === sessionId
+    const matchesScope = (subject: { origin?: TaskOrigin; sessionId: string; workspaceId: string; profilePath: string }): boolean =>
+      (!subject.origin || sameOrigin(subject.origin, origin)) && subject.sessionId === sessionId
       && subject.workspaceId === config.workspaceId
       && sameLocalPath(subject.profilePath, config.profilePath);
     const owned = new Set(pendingTasks.filter(task => canWakeZcode(config, task)).map(task => task.jobId));

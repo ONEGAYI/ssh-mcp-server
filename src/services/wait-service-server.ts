@@ -1,9 +1,11 @@
+import { originMatchesBinding, sameOrigin, type TaskOrigin } from "./task-origin.js";
 import { chmod, stat } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import { SERVER_CONFIG } from "../config/server.js";
 import {
+  WAIT_SERVICE_PROTOCOL_VERSION,
   acquireWaitServiceStartLock,
   DEFAULT_WAIT_SERVICE_HEARTBEAT_INTERVAL_MS,
   DEFAULT_WAIT_SERVICE_IDLE_TIMEOUT_MS,
@@ -23,6 +25,7 @@ import {
 } from "./wait-service-common.js";
 import {
   WAIT_SERVICE_MAX_LINE_BYTES,
+  assertListScope,
   attachWaitServiceLineReader,
   encodeWaitServiceLine,
   validateWaitServiceHello,
@@ -277,7 +280,7 @@ export class WaitService {
     this.paths = waitServicePaths(options.stateDir);
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_WAIT_SERVICE_IDLE_TIMEOUT_MS;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_WAIT_SERVICE_HEARTBEAT_INTERVAL_MS;
-    this.protocolVersion = options.protocolVersion ?? 1;
+    this.protocolVersion = options.protocolVersion ?? WAIT_SERVICE_PROTOCOL_VERSION;
     this.buildVersion = options.buildVersion ?? SERVER_CONFIG.version;
     this.clock = options.clock ?? realClock;
     this.authorizeScope = options.authorizeScope;
@@ -574,7 +577,8 @@ export class WaitService {
 
   async list(scope: WaitServiceScope = {}): Promise<WaitServiceListResult> {
     const result = await this.observer.list(scope);
-    const transfers = await this.transferManager.listActive(scope);
+    // Legacy transfer rows have no verified host/environment; a session string alone is insufficient.
+    const transfers = scope.origin ? [] : await this.transferManager.listActive(scope);
     this.notifyWorkChanged();
     return transfers.length > 0 ? { ...result, transfers } : result;
   }
@@ -920,6 +924,7 @@ export class WaitService {
           workspaceId: registration.workspaceId,
           binding: registration.bindingName ?? registration.workspaceId,
           sessionId: registration.sessionId,
+          ...(registration.origin && { origin: registration.origin }),
         };
         if (this.authorizeScope) {
           try {
@@ -992,7 +997,7 @@ export class WaitService {
         }
       } else {
         const scope = params.scope ?? {};
-        this.assertListScope(session.hello, scope);
+        assertListScope(session.hello!.clientType, scope);
         try {
           if (this.authorizeScope) await this.authorizeScope(session.hello!, scope, envelope.request.method);
         } catch (error) {
@@ -1120,25 +1125,6 @@ export class WaitService {
     }
   }
 
-  /**
-   * Non-CLI list callers (plugin MCP and hooks) share the per-user service
-   * token and do not carry an independently verifiable session identity, so
-   * the service cannot prove a caller's claimed session. It does require a
-   * complete workspaceId/binding/sessionId scope so partial filters can never
-   * dump every workspace/session, and exact matching prevents cross-scope
-   * rows from being returned.
-   */
-  private assertListScope(hello: WaitServiceHello | undefined, scope: WaitServiceScope): void {
-    const clientType = hello?.clientType;
-    if (clientType !== "mcp" && clientType !== "hook") return;
-    if (!scope.workspaceId || !scope.binding || !scope.sessionId) {
-      throw new WaitServiceError(
-        "SERVICE_FORBIDDEN",
-        "MCP and hook list requests require a complete workspaceId, binding and sessionId scope",
-      );
-    }
-  }
-
   private async validateRegistrationOwnership(registration: TaskObservationRegistration): Promise<TaskOperationRuntime> {
     const runtime = await this.runtimeForTask(registration.profilePath);
     const config = runtime.config;
@@ -1163,7 +1149,8 @@ export class WaitService {
     }
     // TaskService records the binding identity (WorkspaceConfig.identity) as
     // their local workspace ownership key, not the profile workspaceId.
-    if (record.workspaceId !== runtime.config.identity || record.sessionId !== registration.sessionId) {
+    if (record.workspaceId !== runtime.config.identity || record.sessionId !== registration.sessionId
+      || !sameOrigin(record.origin, registration.origin) || !await originMatchesBinding(record.origin, config)) {
       throw new WaitServiceError(
         "TASK_SCOPE_MISMATCH",
         "Task observation registration does not match the task record owner",
@@ -1219,9 +1206,11 @@ export class WaitService {
     runtime: TaskOperationRuntime,
     sessionId: string,
     jobId: string,
+    origin?: TaskOrigin,
   ): Promise<TaskRecord> {
     const record = await runtime.tasks.record(jobId);
-    if (record.sessionId !== sessionId) {
+    if (record.sessionId !== sessionId || !sameOrigin(record.origin, origin)
+      || !await originMatchesBinding(origin, runtime.config)) {
       throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another session");
     }
     return record;
@@ -1239,6 +1228,7 @@ export class WaitService {
       workspaceId: runtime.config.workspaceId,
       ...(runtime.config.bindingName !== undefined ? { bindingName: runtime.config.bindingName } : {}),
       sessionId,
+      origin: record.origin,
       jobId: record.jobId,
       intent,
       createdAt: record.createdAt,
@@ -1285,7 +1275,7 @@ export class WaitService {
       registration.workspaceId === workspaceId && registration.jobId === record.jobId
     ));
     if (existing) {
-      if (existing.sessionId !== sessionId) {
+      if (existing.sessionId !== sessionId || !sameOrigin(existing.origin, record.origin)) {
         throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task observation belongs to another session");
       }
       try {
@@ -1303,7 +1293,7 @@ export class WaitService {
     }
     const ledger = await readCompletionEvents({ stateDir: this.paths.stateDir });
     const existingEvent = ledger.events.find(event => (
-      event.workspaceId === workspaceId && event.jobId === record.jobId && event.sessionId === sessionId
+      event.workspaceId === workspaceId && event.jobId === record.jobId && event.sessionId === sessionId && sameOrigin(event.origin, record.origin)
     ));
     if (existingEvent) return undefined;
     return this.writeAndObserveRegistration(runtime, profilePath, record, sessionId, intent);
@@ -1316,14 +1306,19 @@ export class WaitService {
     const runtime = await this.runtimeForTask(params.profilePath);
     const profilePath = runtime.config.profilePath;
     const binding = runtime.config.bindingName ?? runtime.config.workspaceId;
+    if (!await originMatchesBinding(params.origin, runtime.config)) {
+      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task origin does not match the binding");
+    }
     await this.authorizeTaskScope(session, {
       workspaceId: runtime.config.workspaceId,
       binding,
       sessionId: params.sessionId,
+      ...(params.origin && { origin: params.origin }),
     }, "startTask");
     const request: TaskRequest = {
       // A CLI task on a mixed-host profile has no authenticated ZCode origin.
-      ...(runtime.config.clients.some(client => client !== "zcode") ? { wakeEligible: false } : {}),
+      ...(params.origin ? { origin: params.origin, wakeEligible: params.origin.host === "zcode" }
+        : runtime.config.clients.some(client => client !== "zcode") ? { wakeEligible: false } : {}),
       sessionId: params.sessionId,
       command: params.command,
       cwd: params.cwd !== undefined
@@ -1335,7 +1330,7 @@ export class WaitService {
     };
     const record = await (runtime.start ? runtime.start(request) : runtime.tasks.start(request))
       .catch(error => observeUnconfirmedStart(error, runtime.config, params.sessionId,
-        params.intent ?? DEFAULT_TASK_INTENT, { stateDir: this.paths.stateDir }));
+        params.intent ?? DEFAULT_TASK_INTENT, { stateDir: this.paths.stateDir }, params.origin));
     const intent = params.intent ?? DEFAULT_TASK_INTENT;
     const observation = await this.writeAndObserveRegistration(runtime, profilePath, record, params.sessionId, intent);
     // A maintenance pass may take longer than the entire CLI response budget.
@@ -1363,18 +1358,19 @@ export class WaitService {
     ref: WaitServiceTaskRefParams,
   ): Promise<RemoteTask | WaitServiceTaskAckResult> {
     const runtime = await this.runtimeForTask(ref.profilePath);
-    const record = await this.loadTaskRecord(runtime, ref.sessionId, ref.jobId);
+    const record = await this.loadTaskRecord(runtime, ref.sessionId, ref.jobId, ref.origin);
     await this.authorizeTaskScope(session, {
       workspaceId: runtime.config.workspaceId,
       binding: runtime.config.bindingName ?? runtime.config.workspaceId,
       sessionId: record.sessionId,
+      ...(record.origin && { origin: record.origin }),
     }, method);
     await this.runMaintenance(runtime);
     if (method === "taskStatus") return runtime.tasks.status(ref.jobId);
     if (method === "taskCancel") return runtime.tasks.cancel(ref.jobId);
-    await runtime.tasks.acknowledge(ref.jobId, ref.sessionId);
+    await runtime.tasks.acknowledge(ref.jobId, ref.sessionId, undefined, ref.origin);
     try {
-      await this.observer.reconcileTaskAcknowledgement(runtime.config.workspaceId, ref.jobId, ref.sessionId);
+      await this.observer.reconcileTaskAcknowledgement(runtime.config.workspaceId, ref.jobId, ref.sessionId, ref.origin);
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : String(error);
     }
@@ -1395,12 +1391,13 @@ export class WaitService {
     const runtime = await this.runtimeForTask(params.profilePath);
     abortIfNeeded();
     const profilePath = runtime.config.profilePath;
-    const record = await this.loadTaskRecord(runtime, params.sessionId, params.jobId);
+    const record = await this.loadTaskRecord(runtime, params.sessionId, params.jobId, params.origin);
     abortIfNeeded();
     await this.authorizeTaskScope(session, {
       workspaceId: runtime.config.workspaceId,
       binding: runtime.config.bindingName ?? runtime.config.workspaceId,
       sessionId: record.sessionId,
+      ...(record.origin && { origin: record.origin }),
     }, "waitTask");
     await this.runMaintenance(runtime);
     const intent = params.intent ?? DEFAULT_TASK_INTENT;

@@ -88,7 +88,8 @@ export interface WorkspaceConfig {
 }
 
 /** Legacy tasks can be attributed to ZCode only on a single-host ZCode binding. */
-export function canWakeZcode(config: WorkspaceConfig, item: { wakeEligible?: boolean }): boolean {
+export function canWakeZcode(config: WorkspaceConfig, item: { wakeEligible?: boolean; origin?: { host: string } }): boolean {
+  if (item.origin) return item.origin.host === "zcode" && config.clients.includes("zcode") && item.wakeEligible !== false;
   return config.clients.includes("zcode") && (item.wakeEligible ?? config.clients.length === 1);
 }
 

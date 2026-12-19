@@ -31,6 +31,7 @@ import {
   connectWaitService,
   type WaitServiceClientOptions,
 } from "./wait-service-client.js";
+import { assertListScope } from "./wait-service-protocol.js";
 import type {
   WaitServiceIssueSummary,
   WaitServiceListResult,
@@ -222,6 +223,7 @@ export interface WaitServiceListAdminResult extends WaitServiceListResult {
 
 export async function listWaitService(options: WaitServiceListAdminOptions = {}): Promise<WaitServiceListAdminResult> {
   const scope = options.scope ?? {};
+  assertListScope(options.clientType ?? "cli", scope);
   const paths = adminPaths(options);
   const registryRead = await readWaitServiceRegistry(paths.registryPath);
   if (registryRead.status === "valid") {
@@ -253,16 +255,10 @@ export async function listWaitService(options: WaitServiceListAdminOptions = {})
   // any state directory; filters are applied with the same strict scope rules.
   const ledger = await readCompletionEvents(options);
   const inbox = await readTaskObservations(options);
-  const eventsByJob = new Map<string, (typeof ledger.events)[number]>();
-  for (const event of ledger.events) eventsByJob.set(`${event.workspaceId}\u0000${event.jobId}`, event);
-  const scopeFiltered = scope.workspaceId !== undefined || scope.binding !== undefined || scope.sessionId !== undefined;
   const events = ledger.events.filter(event => completionEventMatchesScope(event, scope)).map(summarizeCompletionEvent);
-  const tasks = inbox.registrations.filter(registration => {
-    if (scope.workspaceId !== undefined && registration.workspaceId !== scope.workspaceId) return false;
-    if (scope.binding !== undefined && (registration.bindingName ?? registration.workspaceId) !== scope.binding) return false;
-    if (scope.sessionId !== undefined && registration.sessionId !== scope.sessionId) return false;
-    return true;
-  }).map(registration => {
+  const eventsByJob = new Map(events.map(event => [`${event.workspaceId}\u0000${event.jobId}`, event]));
+  const scopeFiltered = Object.values(scope).some(value => value !== undefined);
+  const tasks = inbox.registrations.filter(row => completionEventMatchesScope(row, scope)).map(registration => {
     const event = eventsByJob.get(`${registration.workspaceId}\u0000${registration.jobId}`);
     return {
       registrationId: registration.registrationId,
@@ -270,6 +266,7 @@ export async function listWaitService(options: WaitServiceListAdminOptions = {})
       workspaceId: registration.workspaceId,
       binding: registration.bindingName ?? registration.workspaceId,
       sessionId: registration.sessionId,
+      ...(registration.origin && { origin: registration.origin }),
       intent: registration.intent,
       state: "recorded",
       createdAt: registration.createdAt,

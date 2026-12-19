@@ -1,3 +1,4 @@
+import { isTaskOrigin, sameOrigin, type TaskOrigin } from "./task-origin.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
@@ -19,6 +20,7 @@ export interface RemoteTask {
 }
 
 export interface TaskRequest {
+  origin?: TaskOrigin;
   /** Local-only eligibility; never sent to the remote executor. */
   wakeEligible?: boolean;
   sessionId: string;
@@ -30,7 +32,7 @@ export interface TaskRequest {
 }
 
 export interface TaskRecord extends TaskRequest {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   /** Marker for tasks created through the register-then-execute protocol (v2). */
   protocol?: 2;
   jobId: string;
@@ -136,19 +138,29 @@ export class TaskService {
   }
 
   async record(jobId: string): Promise<TaskRecord> {
+    return TaskService.readRecord(this.taskPath(jobId), jobId, this.workspaceId);
+  }
+
+  static async readRecord(taskDirectory: string, jobId: string, workspaceId: string): Promise<TaskRecord> {
     let record: TaskRecord;
-    try { record = JSON.parse(await readFile(join(this.taskPath(jobId), "record.json"), "utf8")); }
+    try { record = JSON.parse(await readFile(join(taskDirectory, "record.json"), "utf8")); }
     catch (error) {
       if (isMissing(error)) throw new RemoteAgentError("JOB_NOT_FOUND", "No local registration for this task");
       throw new RemoteAgentError("REGISTRY_CORRUPT", "Could not read the task registration");
     }
-    if (record.schemaVersion !== 1 || record.jobId !== jobId || record.workspaceId !== this.workspaceId) {
+    if (!record || (record.origin === undefined ? record.schemaVersion !== 1
+      : record.schemaVersion !== 2 || record.protocol !== 2 || !isTaskOrigin(record.origin))
+      || record.jobId !== jobId || record.workspaceId !== workspaceId) {
       throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task registration does not match this workspace");
     }
     return record;
   }
 
   async start(request: TaskRequest): Promise<TaskRecord> {
+    if (request.origin !== undefined && (!isTaskOrigin(request.origin)
+      || (request.origin.host === "codex" && request.wakeEligible === true))) {
+      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Invalid task origin");
+    }
     if (!request.sessionId || request.sessionId.includes("\0")) throw new RemoteAgentError("INVALID_SESSION", "A real owner session identifier is required");
     // Register before executing: the remote side durably assigns the task
     // identifier first, so a lost response cannot anchor a duplicate retry.
@@ -161,7 +173,7 @@ export class TaskService {
     if (!registration?.jobId || typeof registration.jobId !== "string") {
       throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Registration did not return a task identifier");
     }
-    const record: TaskRecord = { ...request, env: request.env ?? {}, schemaVersion: 1, protocol: 2,
+    const record: TaskRecord = { ...request, env: request.env ?? {}, schemaVersion: request.origin ? 2 : 1, protocol: 2,
       jobId: registration.jobId, workspaceId: this.workspaceId, createdAt: new Date().toISOString() };
     const directory = this.taskPath(record.jobId);
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -224,8 +236,14 @@ export class TaskService {
     return task;
   }
 
-  async pending(sessionId: string): Promise<TaskRecord[]> {
-    return this.unacknowledged(record => record.sessionId === sessionId);
+  async pending(sessionId: string, origin?: TaskOrigin): Promise<TaskRecord[]> {
+    return this.unacknowledged(record => record.sessionId === sessionId && sameOrigin(record.origin, origin));
+  }
+
+  /** ZCode's recovery hook also checks the pre-v2 eligibility of legacy rows. */
+  async pendingForZcode(sessionId: string, origin: TaskOrigin): Promise<TaskRecord[]> {
+    return this.unacknowledged(record => record.sessionId === sessionId && origin.host === "zcode"
+      && (!record.origin || sameOrigin(record.origin, origin)));
   }
 
   /** Binding-level (every session) unacknowledged registrations. The remove
@@ -261,9 +279,11 @@ export class TaskService {
     return records.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
-  async acknowledge(jobId: string, sessionId: string, signal?: AbortSignal): Promise<void> {
+  async acknowledge(jobId: string, sessionId: string, signal?: AbortSignal, origin?: TaskOrigin): Promise<void> {
     const record = await this.record(jobId);
-    if (record.sessionId !== sessionId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another session");
+    if (record.sessionId !== sessionId || !sameOrigin(record.origin, origin)) {
+      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another session");
+    }
     signal?.throwIfAborted();
     const task = await this.status(jobId);
     if (!TERMINAL.has(task.state)) throw new RemoteAgentError("TASK_NOT_FINISHED", "Only a finished task result can be acknowledged");

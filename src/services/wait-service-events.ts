@@ -1,3 +1,6 @@
+import { originMatchesBinding, isTaskOrigin, sameOrigin, originInScope, type TaskOrigin } from "./task-origin.js";
+import { identityStateDirectory, loadWorkspaceConfig, type WorkspaceConfig } from "../config/workspace.js";
+import { TaskService } from "./task-service.js";
 import { randomUUID } from "node:crypto";
 import { open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
@@ -15,7 +18,7 @@ import {
  * Wake ledger for command-task completion events (#64, consumed by #65).
  *
  * Files live in `~/.ssh-mcp-agent/service/events/<eventId>.json` (0600, atomic
- * temp-file + rename) and use a strict schemaVersion 1 shape. `eventId` is
+ * temp-file + rename) and use a strict legacy v1 or origin-bound v2 shape. `eventId` is
  * always produced by TaskService.status() from
  * sha256(JSON.stringify([workspaceId, jobId, state, completedAt])) — here
  * `workspaceId` in that historical derivation is the binding-local identity
@@ -85,7 +88,8 @@ export interface CompletionEventDelivery {
 }
 
 export interface CompletionEvent {
-  schemaVersion: 1;
+  origin?: TaskOrigin;
+  schemaVersion: 1 | 2;
   eventId: string;
   jobId: string;
   /** Private claim-time overflow snapshot, stored once per request and never sent over IPC. */
@@ -114,6 +118,7 @@ export interface CompletionEvent {
 }
 
 export interface CreateCompletionEventInput {
+  origin?: TaskOrigin;
   wakeEligible?: boolean;
   eventId: string;
   jobId: string;
@@ -149,6 +154,7 @@ export interface CompletionEventReadResult {
 }
 
 export interface CompletionEventFilter {
+  origin?: TaskOrigin;
   workspaceId?: string;
   /** Effective binding name (bindingName when named, otherwise workspaceId). */
   binding?: string;
@@ -156,6 +162,7 @@ export interface CompletionEventFilter {
 }
 
 export interface CompletionEventSummary {
+  origin?: TaskOrigin;
   eventId: string;
   jobId: string;
   workspaceId: string;
@@ -184,7 +191,7 @@ export class CompletionEventStoreError extends Error {
 const EVENT_ID_PATTERN = /^[0-9a-f]{64}$/;
 const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 const EVENT_KEYS = new Set([
-  "schemaVersion", "eventId", "jobId", "workspaceId", "bindingName", "profilePath", "wakeEligible", "wakeBacklog",
+  "schemaVersion", "origin", "eventId", "jobId", "workspaceId", "bindingName", "profilePath", "wakeEligible", "wakeBacklog",
   "sessionId", "intent", "commandPreview", "state", "exitCode", "reason",
   "createdAt", "completedAt", "durationMs", "outputHint", "nextAction", "delivery",
 ]);
@@ -286,7 +293,9 @@ export function parseCompletionEvent(value: unknown): CompletionEvent | undefine
   for (const key of Object.keys(value)) {
     if (!EVENT_KEYS.has(key)) return undefined;
   }
-  if (value.schemaVersion !== COMPLETION_EVENT_SCHEMA_VERSION) return undefined;
+  if (value.origin !== undefined && !isTaskOrigin(value.origin)) return undefined;
+  if (value.schemaVersion !== (value.origin ? 2 : COMPLETION_EVENT_SCHEMA_VERSION)) return undefined;
+  if (value.origin?.host === "codex" && value.wakeEligible !== false) return undefined;
   if (value.wakeEligible !== undefined && typeof value.wakeEligible !== "boolean") return undefined;
   if (typeof value.eventId !== "string" || !EVENT_ID_PATTERN.test(value.eventId)) return undefined;
   if (typeof value.jobId !== "string" || !JOB_ID_PATTERN.test(value.jobId)) return undefined;
@@ -309,11 +318,17 @@ export function parseCompletionEvent(value: unknown): CompletionEvent | undefine
   if (!nextAction) return undefined;
   const delivery = parseDelivery(value.delivery);
   if (!delivery) return undefined;
+  // Until a Codex delivery contract exists, only passive and acknowledged
+  // results are valid; a ZCode receipt must never attach to a Codex task.
+  if (value.origin?.host === "codex" && (delivery.attempts !== 0
+    || (delivery.status !== "deferred" && delivery.status !== "confirmed")
+    || Object.keys(delivery).some(key => key !== "status" && key !== "attempts"))) return undefined;
   const backlog = value.wakeBacklog;
   if (backlog !== undefined && (!delivery.requestId || !Array.isArray(backlog)
     || !backlog.every(id => typeof id === "string" && EVENT_ID_PATTERN.test(id)))) return undefined;
   return {
-    schemaVersion: 1,
+    schemaVersion: value.origin ? 2 : 1,
+    ...(value.origin ? { origin: value.origin } : {}),
     eventId: value.eventId,
     ...(backlog !== undefined ? { wakeBacklog: [...backlog] } : {}),
     ...(value.wakeEligible !== undefined ? { wakeEligible: value.wakeEligible } : {}),
@@ -343,7 +358,8 @@ export function createCompletionEvent(input: CreateCompletionEventInput): Comple
     ? Math.max(0, Math.round(completed - created))
     : NaN;
   const event: CompletionEvent = {
-    schemaVersion: 1,
+    schemaVersion: input.origin ? 2 : 1,
+    ...(input.origin !== undefined ? { origin: input.origin } : {}),
     eventId: input.eventId,
     ...(input.wakeEligible !== undefined ? { wakeEligible: input.wakeEligible } : {}),
     jobId: input.jobId,
@@ -446,10 +462,15 @@ export async function writeCompletionEvent(
       } catch {
         existing = undefined;
       }
-      if (existing) {
-        await chmodPrivateFile(target);
-        return { event: existing, path: target, created: false };
+      if (!existing || existing.eventId !== event.eventId) {
+        throw new CompletionEventStoreError("EVENT_INVALID", "Preserve the damaged completion event for recovery");
       }
+      if (existing.sessionId !== event.sessionId || existing.jobId !== event.jobId
+        || existing.workspaceId !== event.workspaceId || !sameOrigin(existing.origin, event.origin)) {
+        throw new CompletionEventStoreError("EVENT_SCOPE_MISMATCH", "Completion event already belongs to another task owner");
+      }
+      await chmodPrivateFile(target);
+      return { event: existing, path: target, created: false };
     } catch (error) {
       if (!isMissingError(error)) throw error;
     }
@@ -505,11 +526,29 @@ export async function readCompletionEvents(
   return { events, issues };
 }
 
+/** Recheck the current binding and durable owner, not just the profile alias.
+ * Legacy rows retain their original wake eligibility and receipt semantics. */
+export async function assertCompletionOwner(event: CompletionEvent, config?: WorkspaceConfig): Promise<void> {
+  if (!event.origin) return;
+  try {
+    const current = config ?? await loadWorkspaceConfig(event.profilePath);
+    if (current.workspaceId === event.workspaceId && await originMatchesBinding(event.origin, current)) {
+      const directory = join(identityStateDirectory(current.localStateDir, current.identity), "tasks", event.jobId);
+      const record = await TaskService.readRecord(directory, event.jobId, current.identity);
+      if (record.sessionId === event.sessionId && sameOrigin(record.origin, event.origin)
+        && !(record.wakeEligible === false && event.wakeEligible !== false)) return;
+    }
+  } catch {
+    // A missing profile or record is not evidence that ownership changed hands.
+  }
+  throw new CompletionEventStoreError("EVENT_SCOPE_MISMATCH", "Cannot verify completion ownership; restore the original profile and task");
+}
+
 /** A temporarily unreadable file could hold the only proof of an in-flight input.
  * Keep passive queries available, but never decide on a wake from a partial scan. */
 export async function readWakeLedger(options: WaitServiceStateDirOptions): Promise<CompletionEventReadResult> {
   const read = await readCompletionEvents(options);
-  const missing = read.issues.find(issue => issue.code === "EVENT_UNREADABLE");
+  const missing = read.issues[0];
   if (missing) throw new CompletionEventStoreError(missing.code, completionEventIssueMessage(missing));
   return read;
 }
@@ -695,6 +734,7 @@ export async function coverPromptEvents(
     if (events.some(e => e.sessionId !== sessionId || e.wakeEligible === false)) {
       throw new CompletionEventStoreError("EVENT_SESSION_MISMATCH", "Prompt events must belong to the current ZCode session");
     }
+    for (const event of events) await assertCompletionOwner(event);
     return coverEventsLocked(events, options);
   });
 }
@@ -850,7 +890,12 @@ export async function markCompletionEventConfirmed(
   }), options);
 }
 
-export function completionEventMatchesScope(event: CompletionEvent, filter: CompletionEventFilter = {}): boolean {
+/** Inbox rows and events use the same wire scope online and offline. */
+export function completionEventMatchesScope(
+  event: Pick<CompletionEvent, "workspaceId" | "bindingName" | "sessionId" | "origin">,
+  filter: CompletionEventFilter = {},
+): boolean {
+  if (!originInScope(event.origin, filter)) return false;
   if (filter.workspaceId !== undefined && event.workspaceId !== filter.workspaceId) return false;
   if (filter.binding !== undefined && (event.bindingName ?? event.workspaceId) !== filter.binding) return false;
   if (filter.sessionId !== undefined && event.sessionId !== filter.sessionId) return false;
@@ -879,6 +924,7 @@ export async function listImmediateCompletionEvents(
 export function summarizeCompletionEvent(event: CompletionEvent): CompletionEventSummary {
   return {
     eventId: event.eventId,
+    ...(event.origin && { origin: event.origin }),
     jobId: event.jobId,
     workspaceId: event.workspaceId,
     binding: event.bindingName ?? event.workspaceId,
