@@ -19,13 +19,15 @@ import {
   writeTransferServiceRegistration,
 } from "../services/wait-service-transfer-registry.js";
 import type { WorkspaceRuntime } from "../services/workspace-runtime.js";
+import type { TaskOrigin } from "../services/task-origin.js";
 
 export interface WorkspaceToolContext {
   runtime: WorkspaceRuntime;
+  origin?: TaskOrigin;
   files: FileService;
   transfers: TransferService;
   maintain(): Promise<unknown>;
-  release?(): void;
+  release?(error?: unknown, maintenance?: Promise<unknown>): void;
 }
 
 export interface WorkspaceToolRequestExtra {
@@ -121,6 +123,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     server.registerTool(name, { description, inputSchema: schema }, async (rawInput: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
       let context: WorkspaceToolContext | undefined;
       let maintain = false;
+      let failure: unknown;
       try {
         context = await options.resolveContext(rawInput, extra);
         const session = options.resolveSessionId(rawInput, extra);
@@ -142,15 +145,13 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
         return toolSuccess(result);
       }
       catch (error) {
+        failure = error;
         return toolFailure(error, rawInput);
       } finally {
         // Start routine work only after the foreground operation; keep its
         // binding alive in case the profile is replaced while maintenance runs.
-        if (context && maintain) {
-          const current = context;
-          const release = () => current.release?.();
-          void current.maintain().then(release, release);
-        } else context?.release?.();
+        const maintenance = maintain ? context?.maintain() : undefined;
+        context?.release?.(failure, maintenance);
       }
     });
   };

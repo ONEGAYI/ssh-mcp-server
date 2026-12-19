@@ -1,13 +1,17 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { posix, resolve as resolvePath } from "node:path";
+import { dirname, posix, resolve as resolvePath } from "node:path";
+import { stat } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { SERVER_CONFIG } from "../config/server.js";
-import { createWorkspaceRuntime } from "../services/workspace-runtime.js";
 import type { TaskStartOptions } from "../services/task-service.js";
+import { createConfiguredWorkspaceRuntime } from "../services/workspace-runtime.js";
+import { FileService } from "../services/file-service.js";
+import { sameOrigin, type TaskOrigin } from "../services/task-origin.js";
 import { loadWorkspaceConfig, type WorkspaceConfig } from "../config/workspace.js";
-import { WaitServiceRuntimeCache } from "../services/wait-service-task-runtime.js";
+import { taskRuntimeCacheKey } from "../services/wait-service-task-runtime.js";
 import {
   discoverWorkspaceBindings,
   resolvePluginSessionId,
@@ -67,38 +71,109 @@ export interface PluginWorkspaceToolOptions {
   guide?: string;
   discoverBindings?(extra: WorkspaceToolRequestExtra): Promise<WorkspaceBindingDiscovery>;
   resolveSessionId?: WorkspaceToolsetOptions["resolveSessionId"];
+  resolveOrigin?(config: WorkspaceConfig): Promise<TaskOrigin>;
   loadBindingConfig?(binding: WorkspaceBindingSummary): Promise<WorkspaceConfig | undefined>;
+}
+
+type Generation = {
+  key: string;
+  profileId: string;
+  context: WorkspaceToolContext;
+  active: number;
+};
+
+// Unlike the wait service, a shared MCP may never reach global quiescence.
+// Lease each generation independently; retain only the eight most recently
+// used idle connections, never the threads or request objects.
+class PluginRuntimePool {
+  private readonly current = new Map<string, Generation>();
+  private readonly idle = new Set<Generation>();
+  private closed = false;
+
+  private retire(entry: Generation) {
+    if (this.current.get(entry.key) === entry) this.current.delete(entry.key);
+    this.idle.delete(entry);
+    if (!entry.active) entry.context.runtime.close();
+  }
+
+  reconcile(discovery: WorkspaceBindingDiscovery) {
+    const root = taskRuntimeCacheKey(discovery.workspaceRoot);
+    const valid = new Set(discovery.bindings.map(b => taskRuntimeCacheKey(b.profilePath)));
+    for (const entry of this.current.values()) {
+      if (dirname(entry.key) === root && !valid.has(entry.key)) this.retire(entry);
+    }
+  }
+
+  acquire(config: WorkspaceConfig, profileId: string, origin?: TaskOrigin, signal?: AbortSignal): WorkspaceToolContext {
+    if (this.closed) throw new RemoteAgentError("SERVER_CLOSED", "Workspace server has closed");
+    const key = taskRuntimeCacheKey(config.profilePath);
+    let entry = this.current.get(key);
+    if (entry && (entry.profileId !== profileId || !sameOrigin(origin, entry.context.origin)
+        || !isDeepStrictEqual(config, entry.context.runtime.config))) {
+      this.retire(entry);
+      entry = undefined;
+    }
+    if (!entry) {
+      const runtime = createConfiguredWorkspaceRuntime(config, { isolated: true });
+      const context: WorkspaceToolContext = { ...createWorkspaceContext(runtime), origin };
+      entry = { key, profileId, context, active: 0 };
+      this.current.set(key, entry);
+    }
+    this.idle.delete(entry);
+    entry.active++;
+    // Request-local cancellation and read grants never reach the cached transfer service.
+    const files = origin ? new FileService(entry.context.runtime.remote, config, origin, signal) : entry.context.files;
+    return { ...entry.context, files, release: (error, maintenance) => this.release(entry, error, maintenance) };
+  }
+
+  private release(entry: Generation, error?: unknown, maintenance?: Promise<unknown>) {
+    // Stop sharing a broken connection immediately. The outstanding lease
+    // still protects it until all background maintenance has settled.
+    const code = (error as { code?: string })?.code ?? "";
+    if (/^(SSH_CONNECTION_|COMMAND_(EXECUTION_ERROR|TIMEOUT|STATE_UNKNOWN)|HELPER_|INVALID_HELPER_RESPONSE)/.test(code)) {
+      this.retire(entry);
+    }
+    const finish = () => {
+      if (--entry.active) return;
+      if (this.current.get(entry.key) !== entry) return this.retire(entry);
+      this.idle.add(entry);
+      if (this.idle.size > 8) this.retire(this.idle.values().next().value!);
+    };
+    if (maintenance) void maintenance.then(finish, finish);
+    else finish();
+  }
+
+  close() {
+    this.closed = true;
+    for (const entry of this.current.values()) this.retire(entry);
+  }
 }
 
 /** Register on the caller's server. close() releases only this registration's runtime cache. */
 export function registerPluginWorkspaceTools(server: ToolRegistrar, {
   hostSession = false,
   guide = zcodeGuide(hostSession),
-  discoverBindings = extra => discoverWorkspaceBindings(resolveWorkspaceRoot(extra?._meta)),
+  discoverBindings: discover = extra => discoverWorkspaceBindings(resolveWorkspaceRoot(extra?._meta)),
   resolveSessionId = (input, extra) => resolvePluginSessionId(input.sessionId, extra?._meta),
+  resolveOrigin,
   loadBindingConfig = binding => loadWorkspaceConfig(binding.profilePath, "zcode"),
 }: PluginWorkspaceToolOptions = {}): { close(): Promise<void> } {
-  const runtimeCache = new WaitServiceRuntimeCache(async (path, snapshot) => {
-    const runtime = await createWorkspaceRuntime(snapshot ?? path, { isolated: true });
-    return { ...createWorkspaceContext(runtime), config: runtime.config };
-  });
-  let active = 0;
-  const release = () => {
-    if (--active === 0) runtimeCache.releaseRetired();
+  const pool = new PluginRuntimePool();
+  const discoverBindings = async (extra: WorkspaceToolRequestExtra) => {
+    const discovery = await discover(extra);
+    pool.reconcile(discovery);
+    return discovery;
   };
-  const runtimeFor = async (binding: WorkspaceBindingSummary): Promise<WorkspaceToolContext> => {
+  const runtimeFor = async (binding: WorkspaceBindingSummary, signal?: AbortSignal): Promise<WorkspaceToolContext> => {
     const config = await loadBindingConfig(binding);
     if (!config || config.workspaceId !== binding.workspaceId || config.remoteRoot !== binding.remoteRoot
         || config.connectionName !== binding.connectionName || (config.bindingName ?? null) !== binding.bindingName) {
       throw new RemoteAgentError("BINDING_CHANGED", "Binding changed during selection; check remote_bindings");
     }
-    active++;
-    try {
-      return { ...await runtimeCache.get(binding.profilePath, config), release };
-    } catch (error) {
-      release();
-      throw error;
-    }
+    const origin = await resolveOrigin?.(config);
+    const info = await stat(config.profilePath, { bigint: true });
+    signal?.throwIfAborted();
+    return pool.acquire(config, `${info.dev}:${info.ino}:${info.birthtimeNs}`, origin, signal);
   };
 
   const sessionId = z.string().min(1).max(256).optional()
@@ -114,7 +189,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     resolveContext: async (input, extra) => {
       const discovery = await discoverBindings(extra);
       const selected = selectWorkspaceBinding(discovery, typeof input.binding === "string" ? input.binding : undefined);
-      return runtimeFor(selected);
+      return runtimeFor(selected, extra.signal);
     },
     resolveSessionId,
     waitDescription: PLUGIN_WAIT_DESCRIPTION,
@@ -324,7 +399,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     }
   });
 
-  return { close: () => runtimeCache.closeAll() };
+  return { close: async () => pool.close() };
 }
 
 export async function runPluginWorkspaceServer(
