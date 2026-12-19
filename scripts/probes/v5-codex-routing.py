@@ -39,6 +39,9 @@ class Model(http.server.BaseHTTPRequestHandler):
         else:
             item = dict(type="message", id="msg_lab", role="assistant", status="completed",
                         content=[dict(type="output_text", text="OK", annotations=[])])
+        self.respond(item)
+
+    def respond(self, item):
         resp = dict(id="resp_lab", object="response", model="gpt-5.4",
                     created_at=int(time.time()), status="completed", output=[item],
                     usage=dict(input_tokens=10, output_tokens=2, total_tokens=12))
