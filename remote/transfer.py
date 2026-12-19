@@ -48,6 +48,7 @@ import os
 from pathlib import Path
 import re
 import stat as stat_module
+import tempfile
 import time
 import uuid
 
@@ -417,13 +418,21 @@ def _truncate_manifest(root, transfer_id, keep):
         if index >= keep:
             break
         kept.append(entry)
-    temporary = directory / '.manifest-pending'
-    with temporary.open('w') as stream:
-        for entry in kept:
-            stream.write(json.dumps(entry, ensure_ascii=True, sort_keys=True) + '\n')
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(str(temporary), str(directory / 'chunks.jsonl'))
+    temporary = tempfile.NamedTemporaryFile(mode='w', prefix='.manifest-pending-',
+                                            dir=str(directory), delete=False)
+    try:
+        with temporary as stream:
+            for entry in kept:
+                stream.write(json.dumps(entry, ensure_ascii=True, sort_keys=True) + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary.name, str(directory / 'chunks.jsonl'))
+    except BaseException:
+        try:
+            os.unlink(temporary.name)
+        except OSError:
+            pass  # Preserve the original write or replacement error.
+        raise
 
 
 def _digest_window(path, offset, size):
