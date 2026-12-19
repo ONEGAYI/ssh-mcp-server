@@ -11,6 +11,7 @@ import { checkIntegrationPath, migrateZcodeProject, setupWorkspaceIntegration, r
 import { bindingNamePattern, profileSchema, clientsSchema, sessionStartSchema, sessionStartDefaults } from "../config/workspace.js";
 import { policyPatchSchema, policySectionSchema, resolvePolicy, StoredPolicy } from "../config/policy.js";
 import { SERVER_CONFIG } from "../config/server.js";
+import { previewCodexMigration } from "../services/codex-migration.js";
 import type { ToolRegistrar } from "./workspace-tools.js";
 
 const optionalPath = z.string().min(1).optional();
@@ -36,7 +37,9 @@ const inputSchema = {
   pythonPath: optionalPath.describe("Absolute Linux Python >=3.6 executable; default /usr/bin/python3."),
   localStateDir: optionalPath.describe("Absolute local state directory; defaults to private user state."),
 };
-const setupSchema = z.object(inputSchema);
+// The independent v4 --setup entry keeps its published schema.
+const pluginInputSchema = { ...inputSchema, action: z.enum([...inputSchema.action.unwrap().options, "migrate_codex"]).optional() };
+const setupSchema = z.object(pluginInputSchema);
 type SetupInput = z.infer<typeof setupSchema>;
 type PluginHost = "zcode" | "codex";
 
@@ -369,6 +372,11 @@ export async function setupFromTool(input: SetupInput, defaultSshConfigFile?: st
   if (action === "update") return updateFromTool(input, host);
   if (action === "remove") return removeFromTool(input, host);
   if (action === "migrate_zcode") return migrateZcodeFromTool(input);
+  if (action === "migrate_codex") {
+    if (input.revision !== undefined) throw new RemoteAgentError("SETUP_CONFLICT", "Codex migration is preview-only; omit revision");
+    if (!input.localRoot) return askLocalRoot;
+    return previewCodexMigration(input.localRoot, input.bindingName);
+  }
   return configureFromTool(input, defaultSshConfigFile, defaultsPath, host);
 }
 
@@ -482,7 +490,7 @@ export interface SetupToolOptions {
 /** The embedding entry point owns the server, transport and shutdown handlers. */
 export function registerSetupTool(server: ToolRegistrar, { defaultSshConfigFile, defaultsPath, host }: SetupToolOptions = {}): void {
   server.registerTool("remote_setup", { description: "Configure/manage a project SSH binding without SSH. ZCode tools are plugin-provided: setup writes binding/connection config, no project .zcode/config.json hooks/MCP. Missing fields return questions; ask the user, never guess credentials or paths. list_connections lists JSON-library names and descriptions. inspect returns sanitized config and revision for update/remove. update accepts only policy, directoryScope, pythonPath, clients, sessionStart. remove needs explicit user request and no unacknowledged tasks/transfers. migrate_zcode previews and, with its revision, removes old setup-written project ZCode entries; no SSH. A new target needs a new bindingName.",
-    inputSchema, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } }, async input => {
+    inputSchema: host ? pluginInputSchema : inputSchema, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } }, async input => {
     try { return { content: [{ type: "text" as const, text: JSON.stringify(await setupFromTool(input, defaultSshConfigFile, defaultsPath, host)) }] }; }
     catch (error) {
       const known = error instanceof RemoteAgentError;

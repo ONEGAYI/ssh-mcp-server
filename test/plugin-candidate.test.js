@@ -37,6 +37,7 @@ it('candidate registration keeps constraints and annotations in a 21-tool host-o
     const tool = tools.find(entry => entry.name === previous.name);
     assert.deepEqual(tool.annotations, previous.annotations);
     const expected = constraints(previous.inputSchema);
+    if (previous.name === 'remote_setup') expected.properties.action.enum.push('migrate_codex');
     delete expected.properties.sessionId;
     expected.additionalProperties = false;
     assert.deepEqual(constraints(tool.inputSchema), expected, previous.name);
