@@ -324,18 +324,26 @@ it('Codex prompt wins before claim, query failures pause only that thread withou
 
 it('prompt between Codex reservation and enqueue suppresses that notification without wedging the next', async () => {
   await withCodexWake('prompt-race', async ({ launch, before, events, sent, thread, hook }) => {
-    const first = await launch();
+    const first = launch();
+    let reservation;
     before(async () => {
       before(undefined);
-      await hook.promptCovered(thread, [(await events())[0].eventId], first.origin);
+      [reservation] = await events();
+      await hook.promptCovered(thread, [reservation.eventId], (await first).origin);
     });
-    await waitUntil(async () => (await events()).some(e => e.delivery.coveredAt));
+    await first;
+    // Coverage is visible before the driver's final authorization check. Starting
+    // another fixture rewrites the shared ssh.json, so wait for that check to finish.
+    await waitUntil(async () => (await events()).some(e => e.delivery.coveredAt && e.codexWake.state !== 'reserved'));
+    assert.equal(reservation.codexWake.state, 'reserved');
+    assert.equal((await events())[0].codexWake.state, 'waiting');
+    assert.equal(sent().length, 0);
     await launch('next');
     await waitUntil(() => sent().length === 1);
     const [one, two] = await events();
     assert.ok(one.delivery.coveredAt);
     assert.deepEqual(two.codexWake.eventIds, [two.eventId]);
-  });
+  }, 0);
 });
 
 it('two processes claim once; losing the sender before recording its reply leaves a read-only reservation', async () => {
