@@ -1,0 +1,48 @@
+#!/usr/bin/env node
+// Local protocol candidate only. Distribution, helpers and notices belong to package-offline.
+import { build } from 'esbuild';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const repo = fileURLToPath(new URL('../', import.meta.url));
+const json = async path => JSON.parse(await readFile(join(repo, path), 'utf8'));
+
+export async function buildCodexCandidate(output) {
+  const { version } = await json('package.json');
+  const manifest = {
+    name: 'ssh-mcp-server', description: 'SSH 远端工作区：配置、文件操作和任务恢复。',
+    mcpServers: './.mcp.json',
+  };
+  await mkdir(output);
+  await mkdir(join(output, '.codex-plugin'));
+  const put = (file, data) => writeFile(join(output, file), JSON.stringify(data, null, 2) + '\n');
+  await put('.codex-plugin/plugin.json', { ...manifest, version });
+  await put('package.json', { name: manifest.name, type: 'module', private: true, version });
+  await put('.mcp.json', { mcpServers: {
+    'ssh-mcp-workspace': { command: 'node', args: ['build/core/codex-server.js'], cwd: '.' },
+  } });
+  await build({
+    absWorkingDir: repo,
+    entryPoints: { 'core/codex-server': 'src/core/codex-server.ts' },
+    outdir: join(output, 'build'), platform: 'node', format: 'esm', target: 'node20',
+    bundle: true, splitting: true, chunkNames: 'chunks/[name]-[hash]',
+    // Match build-zcode-plugin: ssh2 catches these optional native imports.
+    plugins: [{ name: 'pure-js-ssh2', setup(ctx) {
+      ctx.onResolve({ filter: /^(cpu-features|\.\/crypto\/build\/Release\/sshcrypto\.node)$/ }, args => {
+        if (/[\\/]ssh2[\\/]lib[\\/]protocol[\\/]/.test(args.importer)) {
+          return { path: args.path, namespace: 'optional-ssh2' };
+        }
+      });
+      ctx.onLoad({ filter: /.*/, namespace: 'optional-ssh2' }, () => ({
+        contents: 'throw new Error("ssh2 optional accelerator not bundled");',
+      }));
+    } }],
+    banner: { js: 'import { createRequire as __makeRequire } from "node:module"; const require = __makeRequire(import.meta.url);' },
+  });
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  if (process.argv.length !== 3) throw new Error('Usage: node scripts/build-codex-plugin.mjs <new-plugin-directory>');
+  await buildCodexCandidate(resolve(process.argv[2]));
+}
