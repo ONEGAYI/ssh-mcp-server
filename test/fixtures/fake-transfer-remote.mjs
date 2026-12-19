@@ -6,7 +6,7 @@ import { appendFile, mkdir, open, readFile, rename, unlink, writeFile } from 'no
 import { readFileSync } from 'node:fs';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
@@ -61,7 +61,11 @@ export function createFakeTransferRemote(root, options = {}) {
   };
   const save = async record => {
     await mkdir(stateDir, { recursive: true });
-    await writeFile(stateFile(record.transferId), JSON.stringify(record));
+    // Polling must observe either snapshot, never an in-place truncated file.
+    const target = stateFile(record.transferId);
+    const temp = target + '.' + randomUUID();
+    await writeFile(temp, JSON.stringify(record));
+    await rename(temp, target);
   };
   const load = async id => JSON.parse(await readFile(stateFile(id), 'utf8'));
   const describe = record => ({ ...record, sha256: record.totalSha256 });

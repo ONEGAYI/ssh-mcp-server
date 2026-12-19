@@ -12,7 +12,7 @@ import { loadWorkspaceConfig } from '../build/config/workspace.js';
 import { TaskService } from '../build/services/task-service.js';
 import { taskOriginFor } from '../build/services/task-origin.js';
 import { discoverWorkspaceBindings } from '../build/services/plugin-bindings.js';
-import { homeEnv, stopService } from './fixtures/plugin-hooks.mjs';
+import { homeEnv, removeRoot, stopService } from './fixtures/plugin-hooks.mjs';
 // Namespace import keeps the whole suite runnable while inspect/update land (ticket #18).
 import * as setupServer from '../build/core/setup-server.js';
 const { configureFromTool, setupFromTool } = setupServer;
@@ -174,7 +174,7 @@ it('named bindings coexist as discoverable profiles and plugin recovery sees onl
     }
   } finally {
     await stopService(stateDir);
-    await rm(root, { recursive: true, force: true });
+    await removeRoot(root);
   }
 });
 

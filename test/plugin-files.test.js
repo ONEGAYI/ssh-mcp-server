@@ -281,7 +281,7 @@ it('interleaved SDK tools enforce real Python read ranges, conflicts, cursors an
     const next = { ...args, cursor: page.nextCursor };
     assert.equal((await call(b, tool, next)).code, 'STALE_CURSOR');
     const continued = await call(a, tool, next);
-    assert.equal((continued.matches ?? continued.entries).length, 1);
+    assert.equal((continued.matches ?? continued.entries)?.length, 1, `${tool} continuation: ${JSON.stringify(continued)}`);
   }
   assert.equal((await call(a, 'remote_edit', edit)).editsApplied, 1);
   assert.equal((await call(b, 'remote_read', { ...file, offset: 1, expectedVersion: other.version })).code, 'FILE_CONFLICT');

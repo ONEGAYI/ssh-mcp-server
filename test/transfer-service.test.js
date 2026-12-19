@@ -786,6 +786,17 @@ it('download budget exhaustion returns bounded progress and resume finishes with
   } finally { await fake.cleanup(); }
 });
 
+function chargeCompletedFetches(t, fake) {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const fetch = fake.fetchBlock.bind(fake);
+  t.mock.method(fake, 'fetchBlock', async input => {
+    const result = await fetch(input);
+    now += 400;
+    return result;
+  });
+}
+
 it('download budget exhaustion right after the last block defers verify and commit to resume', async t => {
   const { fake, transfers } = await buildHarness();
   try {
@@ -794,14 +805,7 @@ it('download budget exhaustion right after the last block defers verify and comm
     await writeSource(fake.workspace, name, data);
     // Charge only completed fetches. At 800 ms the third block must still
     // start; at 1200 ms the verify/commit tail must wait for resume.
-    let now = Date.now();
-    t.mock.method(Date, 'now', () => now);
-    const fetch = fake.fetchBlock.bind(fake);
-    t.mock.method(fake, 'fetchBlock', async input => {
-      const result = await fetch(input);
-      now += 400;
-      return result;
-    });
+    chargeCompletedFetches(t, fake);
     const partial = await transfers.download('session-a', {
       path: name, localPath: 'tail-dl.bin', chunkSize: CHUNK, budgetMs: 1000,
     });
@@ -831,14 +835,7 @@ it('a torn local manifest tail truncates to the last complete line on resume', a
     await writeSource(fake.workspace, name, data);
     // Model exactly 400 ms per completed block. Disk contention must not
     // consume the budget before the third block and bypass the torn-tail test.
-    let now = Date.now();
-    t.mock.method(Date, 'now', () => now);
-    const fetch = fake.fetchBlock.bind(fake);
-    t.mock.method(fake, 'fetchBlock', async input => {
-      const result = await fetch(input);
-      now += 400;
-      return result;
-    });
+    chargeCompletedFetches(t, fake);
     const partial = await transfers.download('session-a', {
       path: name, localPath: 'torn.bin', chunkSize: CHUNK, budgetMs: 1000,
     });
@@ -860,20 +857,19 @@ it('a torn local manifest tail truncates to the last complete line on resume', a
   } finally { await fake.cleanup(); }
 });
 
-it('local heal falls back to the last trusted boundary when persisted bytes end early', async () => {
+it('local heal falls back to the last trusted boundary when persisted bytes end early', async t => {
   const { fake, transfers } = await buildHarness();
   try {
     const data = Buffer.concat([Buffer.alloc(CHUNK, 3), Buffer.alloc(CHUNK, 4),
       Buffer.alloc(CHUNK, 5), Buffer.from('tail')]);
     const name = 'short-' + randomUUID() + '.bin';
     await writeSource(fake.workspace, name, data);
-    fake.fetchDelayMs = 400;
+    chargeCompletedFetches(t, fake);
     const partial = await transfers.download('session-a', {
       path: name, localPath: 'short.bin', chunkSize: CHUNK, budgetMs: 1000,
     });
     assert.equal(partial.state, 'transferring');
     assert.equal(partial.confirmedOffset, CHUNK * 3); // three blocks persisted
-    fake.fetchDelayMs = 0;
     // Power-loss shape: manifest and record are synced, but the last confirmed
     // block's bytes never reached the platter; the heal must rewind past it
     // instead of failing the resume with a data-short error.
