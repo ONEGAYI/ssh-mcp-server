@@ -4,6 +4,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import ssh2 from 'ssh2';
 import { PassThrough } from 'node:stream';
 import { SSHConnectionManager } from '../build/services/ssh-connection-manager.js';
+import { RemoteAgentClient } from '../build/services/remote-agent-client.js';
 
 it('sends helper input through stdin and returns separate streams without allocating a PTY', async () => {
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048,
@@ -46,6 +47,28 @@ it('sends helper input through stdin and returns separate streams without alloca
     for (const client of clients) client.end();
     await new Promise(resolve => server.close(resolve));
   }
+});
+
+it('can stop a delayed batch immediately before SSH stdin is sent, without blocking helper installation', async () => {
+  const manager = SSHConnectionManager.createIsolated();
+  manager.setConfig({ test: { host: '127.0.0.1', port: 1, username: 'test', password: 'test-only' } });
+  const inputs = [];
+  manager.ensureConnected = async () => ({ exec(command, options, callback) {
+    const stream = new PassThrough();
+    stream.stderr = new PassThrough();
+    stream.close = () => stream.destroy();
+    stream.end = input => {
+      inputs.push(input);
+      stream.emit('data', Buffer.from('installed'));
+      stream.emit('close', 0);
+    };
+    callback(null, stream);
+  } });
+  const client = new RemoteAgentClient(manager, { remoteStateDir: '/state', connectionName: 'test' });
+  await assert.rejects(client.call('ack_batch', { jobIds: ['a'] }, {
+    beforeSend() { throw new Error('cancelled before dispatch'); },
+  }), /cancelled before dispatch/);
+  assert.equal(inputs.length, 1, 'only the helper installation may write');
 });
 
 it('classifies ordinary channel errors as retriable transport failures', async () => {

@@ -160,6 +160,60 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertTrue(self.call('start', request)['ok'])
         self.assertEqual((self.root / 'counter').read_text(), 'x')
 
+    def test_ack_batch_parallel_and_bounded(self):
+        import threading
+        sys.path.insert(0, str(HELPER.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import agent
+        ids = ['job-{}'.format(i) for i in range(50)]
+        root = self.root / 'state'
+        for job in ids:
+            path = root / 'jobs' / job
+            path.mkdir(parents=True)
+            (path / 'state.json').write_text(json.dumps(
+                {'jobId': job, 'state': 'exited', 'completedAt': 123}))
+
+        # Four concurrent durable writes must rendezvous. Serial execution
+        # breaks the barrier; counting thread identities also catches fan-out.
+        barrier = threading.Barrier(4, timeout=3)
+        writers = set()
+        write = agent.atomic_json
+
+        def observe(path, value):
+            writers.add(threading.get_ident())
+            if path.parent.name in ids[:4]:
+                barrier.wait()
+            write(path, value)
+
+        with mock.patch.object(agent, 'atomic_json', observe):
+            rows = agent.acknowledge_batch(root, {'jobIds': ids})
+        self.assertEqual(len(writers), 4)
+        self.assertEqual([row['task']['jobId'] for row in rows], ids)
+        self.assertEqual(len(list(root.glob('jobs/*/ack.json'))), 50)
+
+    def test_ack_batch_cli_validates_each_terminal_task_and_is_idempotent(self):
+        jobs = self.root / 'state' / 'jobs'
+        for job, state in [('ok', 'exited'), ('busy', 'starting'), ('bad', 'cancelled')]:
+            path = jobs / job
+            path.mkdir(parents=True)
+            (path / 'state.json').write_text(json.dumps({
+                'jobId': 'other' if job == 'bad' else job, 'state': state,
+                'createdAt': time.time(), 'completedAt': 123}))
+        for invalid in ([], ['ok'] * 51, 'ok'):
+            self.assertFalse(self.call('ack_batch', {'jobIds': invalid})['ok'])
+        self.assertFalse((jobs / 'ok' / 'ack.json').exists())
+        response = self.call('ack_batch', {'jobIds': ['busy', 'ok', 'missing', 'bad', '../escape']})
+        self.assertTrue(response['ok'], response)
+        rows = response['result']
+        self.assertEqual(rows[1]['task']['completedAt'], 123)
+        self.assertEqual([r['error']['code'] for r in rows if 'error' in r],
+                         ['TASK_NOT_FINISHED', 'JOB_NOT_FOUND', 'TASK_SCOPE_MISMATCH', 'INVALID_JOB_ID'])
+        receipt = jobs / 'ok' / 'ack.json'
+        self.assertEqual(list(jobs.glob('*/ack.json')), [receipt])
+        before = receipt.read_bytes()
+        self.assertEqual(self.call('ack_batch', {'jobIds': ['ok']})['result'], [rows[1]])
+        self.assertEqual(receipt.read_bytes(), before)
+
     def test_atomic_json_syncs_the_parent_directory_entry(self):
         # os.replace 之后的目录项掉电持久性需要父目录 fsync 兜底；
         # atomic_json 必须经过该辅助（打开失败时静默跳过不影响调用）。
