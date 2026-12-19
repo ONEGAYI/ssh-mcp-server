@@ -9,7 +9,7 @@
 两种安装方式使用同一份预构建插件，选一种即可。都需要已安装 ZCode 并配置可用的模型服务，无需安装 npm 依赖或编译。
 
 - **联网安装**：在 ZCode 添加 Git 市场 `https://github.com/ONEGAYI/ssh-mcp-server.git`，安装 `ssh-mcp-server`。已添加过该市场的用户直接刷新并更新。插件从 GitHub Release 下载，不含 Node，宿主需能执行 `node`。
-- **Windows x64 离线安装**：下载 [v4.0.1 完整离线包](https://github.com/ONEGAYI/ssh-mcp-server/releases/download/v4.0.1/ssh-mcp-4.0.1-offline.zip)，内含便携 Node，无需系统 Node、Git 或访问公网。
+- **Windows x64 离线安装**：下载 [v4.0.2 完整离线包](https://github.com/ONEGAYI/ssh-mcp-server/releases/download/v4.0.2/ssh-mcp-4.0.2-offline.zip)，内含便携 Node，无需系统 Node、Git 或访问公网。
 
 1. **启动**：在线安装后重开 ZCode。离线用户将离线包完整解压到固定目录（例如 `D:/Tools/ssh-mcp`），保存工作并完全退出 ZCode（含托盘），双击 `ZCode-Offline.cmd`。核对目录和版本后输入 `y`，它会安装到当前用户并打开 ZCode。没有系统 Node 时，以后也从这里启动。
 2. **接入项目**：插件全局提供 `ssh-mcp-setup` 与 `ssh-mcp-workspace`。在项目对话中调用 `remote_setup`（或先让 setup 技能引导）；它只在项目根生成 `.ssh-mcp-workspace.json` / `.ssh-mcp-workspace.<名称>.json` 与连接配置，**不向项目 `.zcode/config.json` 写 hook/MCP 条目**，不需要 ZCode 工作区 hook 信任；全新项目不会创建 `.zcode` 目录。
