@@ -2,6 +2,23 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.0.0] - 2026-12-19
+
+ZCode 和 Codex 现在各用一个插件完成配置、文件操作和任务恢复。新项目不再逐个安装 MCP 和钩子。两个插件可以使用同一份绑定，任务和传输只交还原宿主、原会话。[PR #100](https://github.com/ONEGAYI/ssh-mcp-server/pull/100)
+
+### 新功能
+
+- Codex 可在同一 App Server 的相容会话中共用业务 MCP。三线程交错读写实测，业务进程从 3 个降至 1 个，含辅助进程与等待服务的私有提交量从 388.97 降至 178.70 MiB。详见[测量条件](https://github.com/ONEGAYI/ssh-mcp-server/blob/v5.0.0/docs/design/v5-resource-acceptance.md)。
+- Codex 实验性主动通知默认关闭，需本人按绑定授权。通知可能消耗模型额度；仅在本机核对消息编号和完成状态，不保存或外发会话正文。异常时暂停，仍可用 `remote_pending` 找回结果。
+- `migrate_codex` 支持逐绑定预览、确认与回退。旧项目模式、AGY 和独立 CLI 继续可用。
+
+### 其他改进
+
+- 两端各提供 21 个工具，包含 `remote_setup`。首次后台任务按需拉起共享等待服务；切换项目或重启 MCP 后重新核对来源。
+- Windows x64 完整包内含便携 Node、ZCode 本地市场和 `codex-market`。Codex 请下载完整包；原生插件 ZIP 仅供 ZCode 市场使用。
+
+> **升级提示**：先处理在途任务和传输，退出宿主并停止共用状态目录的 MCP、CLI 和等待服务，备份状态后统一升级。旧 Codex 项目先预览迁移，不要直接删除配置。真实桌面唤醒、子代理和 CentOS 7 仍待[现场验收](https://github.com/ONEGAYI/ssh-mcp-server/issues/98)。
+
 ## [4.0.3] - 2026-12-19
 
 本版修复 ZCode 批量确认容易碰到 30 秒超时的问题，并减少大文件读取、短等待和长时间传输的重复工作。[下载 v4.0.3 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.3)。

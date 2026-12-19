@@ -24,6 +24,7 @@
 - [v4.0.1](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.1) 已发布（功能 PR #73、发布准备 PR #74）：ZCode 同会话唤醒合并，整批确认、Stop 推断消费或 5 分钟兜底后再合并补投，无需新增授权。Node 全量 670 项通过、21 项跳过、1 项下载时序失败（单项复测通过），WSL Python 222 项通过。离线包与市场 ZIP 已核验，ZCode 4.2.1 CLI 隔离安装及双 MCP 握手通过。升级须同步更新插件、服务和 CLI。真实桌面队列、Stop 时序及 CentOS 7 仍待人工验收。
 - [v4.0.2](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.2) 已发布（PR #76、#77，发布准备 #78）：修复远端续传清单替换；ZCode 只在空闲时主动提醒，按宿主操作追踪唯一在途输入，全局 Prompt 跨绑定合计最多 10 条、8 KiB。Node 全量 683 通过、21 跳过、1 项下载时序失败（单项复测通过），WSL Python 223 项通过。Windows x64 离线包、公开市场 ZIP 与 ZCode 4.2.1 CLI 隔离安装已核验。真实桌面队列、冷唤醒与 CentOS 7 待人工验收。
 - [v4.0.3](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.3) 已发布（PR #101、#102，发布准备 #103）：并行批量确认、按需读取与轻量等待、启动保护与未启动任务取消、异步维护、搜索预算、状态索引和传输优化。Node 全量 703 通过、21 跳过、2 项时序失败（原样串行复测均通过），WSL Python 236 项通过。Windows x64 离线包、公开原生 ZIP 及两种来源的隔离安装已核验。共用状态目录的旧进程须同步停用更新，真实 ZCode 桌面与 CentOS 7 待人工验收。
+- v5.0.0 发布准备（PR #100）：ZCode 和 Codex 各用一个插件 MCP，按调用隔离，共享等待服务，旧项目可迁移和回退。Codex 主动通知需逐绑定显式授权，仅在本机核对回执。隔离双端安装、36 项复审专项及 WSL 回环通过；完整回归与复测分列于 `docs/design/v5-dual-plugin-acceptance.md`。真实桌面与 CentOS 7 仍待 #98 人工验收。
 - 保留边界：用户已人工验收通过（2026-09-14，覆盖 v2.0.0 全部功能）；审查记档项在 issues #23–#26 跟踪；远端 Windows 适配在 #4 跟踪；无 root 与旧 glibc 约束不变。
 - 需求、术语和调查记录统一放在 `docs/design/`；已确认且难以逆转的架构决策放在 `docs/adr/`，按需创建。
 - 未确认的建议必须标明待定；客户端支持、远端环境未经实测不得写成既成事实。
