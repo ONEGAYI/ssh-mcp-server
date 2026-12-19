@@ -10,7 +10,7 @@
         "sha256": "7f278afbcd65b0c4bcd3aad1620b07ef9e3ab0236d7bfcfd02c38c56e54bf745",
         "stripRoot": false
       },
-      "version": "4.0.2",
+      "version": "4.0.3",
       "description": "SSH-based MCP Server (基于 SSH 的 MCP 服务器)",
       "displayName": "SSH MCP Server",
       "displayName_i18n": {
