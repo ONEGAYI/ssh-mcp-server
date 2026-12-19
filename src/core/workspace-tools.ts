@@ -3,7 +3,8 @@ import { z } from "zod";
 import { join, relative } from "node:path";
 import { canWakeZcode, identityStateDirectory } from "../config/workspace.js";
 import { FileService } from "../services/file-service.js";
-import { boundedCommandPreview, listCompletionEvents } from "../services/wait-service-events.js";
+import { listCompletionEvents, type CompletionEvent } from "../services/wait-service-events.js";
+import { StateFileIndex } from "../services/local-state-index.js";
 import { readAckFile } from "../services/wait-service-observation.js";
 import { MaintenanceService } from "../services/maintenance.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
@@ -119,12 +120,13 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     action: (args: WorkspaceToolActionArgs) => Promise<unknown>, online = true) => {
     server.registerTool(name, { description, inputSchema: schema }, async (rawInput: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
       let context: WorkspaceToolContext | undefined;
+      let maintain = false;
       try {
         context = await options.resolveContext(rawInput, extra);
         const session = options.resolveSessionId(rawInput, extra);
         const input: Record<string, any> = { ...rawInput, sessionId: session };
         delete input.binding;
-        if (online) await context.maintain();
+        maintain = online || (name === "remote_ack" && input.jobId !== undefined);
         const signal = extra?.signal ?? new AbortController().signal;
         let result = await action({ input, rawInput, sessionId: session, context, signal });
         if (name === "remote_upload" || name === "remote_download") {
@@ -142,7 +144,13 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       catch (error) {
         return toolFailure(error, rawInput);
       } finally {
-        context?.release?.();
+        // Start routine work only after the foreground operation; keep its
+        // binding alive in case the profile is replaced while maintenance runs.
+        if (context && maintain) {
+          const current = context;
+          const release = () => current.release?.();
+          void current.maintain().then(release, release);
+        } else context?.release?.();
       }
     });
   };
@@ -163,7 +171,8 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
   ]) register(name, description, scope({ path: path.optional(), pattern: z.string().optional(),
     ...(name === "remote_search" ? { filePattern: z.string().optional() } : {}), limit: count, cursor: z.string().optional(),
     ...(name !== "remote_list" ? { includeHidden: z.boolean().optional(), respectGitignore: z.boolean().optional() } : {}) }),
-    ({ input, sessionId: owner, context }) => context.files.call(action, owner, input));
+    ({ input, sessionId: owner, context, signal }) =>
+      context.files.call(action, owner, input, options.bindingSchema ? signal : undefined));
   register("remote_edit", "Apply atomic exact replacements. Omit readToken for the latest file/session credential; invalid explicit tokens never fall back. Default requires a unique whole-file match; replace_all affects only non-overlapping token-covered matches. Same-session disjoint edits may rebase; conflicts require rereading. rereadRequired=true means committed: reread, do not replay. Details: remote_help.",
     scope({ path, readToken, edits: z.array(z.object({ oldText: z.string().min(1), newText: z.string(),
       replace_all: z.boolean().default(false).describe("Replace all non-overlapping matches wholly within this token's read ranges; false requires a unique whole-file match") })).min(1).max(100) }),
@@ -184,12 +193,12 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       create: z.boolean().optional(), overwrite: z.boolean().optional().describe("Explicit whole-file replacement intent; must pair with expectedVersion"),
       expectedVersion: z.string().optional().describe("Version from a metadataOnly read; required with overwrite"),
     }), { error: issue => issue.code === "unrecognized_keys"
-      ? `Unsupported MCP transfer arguments: ${issue.keys.join(", ")}; use CLI --chunk-size/--budget for advanced tuning.` : undefined }), async ({ input, sessionId: owner, context }) => {
+      ? `Unsupported MCP transfer arguments: ${issue.keys.join(", ")}; use CLI --chunk-size/--budget for advanced tuning.` : undefined }), async ({ input, sessionId: owner, context, signal }) => {
       if (input.action === "cancel" || input.action === "ack") {
         if (!input.transferId) throw new RemoteAgentError("INVALID_REQUEST", input.action + " requires the transferId returned by start");
         return input.action === "cancel"
           ? context.transfers.cancel(owner, input.transferId)
-          : context.transfers.acknowledge(owner, input.transferId);
+          : context.transfers.acknowledge(owner, input.transferId, signal);
       }
       if (input.action === "start") {
         if (!input.localPath || !input.path) throw new RemoteAgentError("INVALID_REQUEST", "start requires localPath and path");
@@ -209,12 +218,12 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       create: z.boolean().optional(), overwrite: z.boolean().optional().describe("Explicit whole-file replacement intent for the local target; must pair with expectedVersion"),
       expectedVersion: z.string().optional().describe("Version reported for the existing local target; required with overwrite"),
     }), { error: issue => issue.code === "unrecognized_keys"
-      ? `Unsupported MCP transfer arguments: ${issue.keys.join(", ")}; use CLI --chunk-size/--budget for advanced tuning.` : undefined }), async ({ input, sessionId: owner, context }) => {
+      ? `Unsupported MCP transfer arguments: ${issue.keys.join(", ")}; use CLI --chunk-size/--budget for advanced tuning.` : undefined }), async ({ input, sessionId: owner, context, signal }) => {
       if (input.action === "cancel" || input.action === "ack") {
         if (!input.transferId) throw new RemoteAgentError("INVALID_REQUEST", input.action + " requires the transferId returned by start");
         return input.action === "cancel"
           ? context.transfers.cancel(owner, input.transferId)
-          : context.transfers.acknowledge(owner, input.transferId);
+          : context.transfers.acknowledge(owner, input.transferId, signal);
       }
       if (input.action === "start") {
         if (!input.path || !input.localPath) throw new RemoteAgentError("INVALID_REQUEST", "start requires path and localPath");
@@ -244,23 +253,26 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another conversation or host");
     }
   };
+  const pendingEvents = new StateFileIndex<CompletionEvent>();
   register("remote_pending", "List this conversation's registered tasks whose results have not been acknowledged. No SSH required. Query nextOffset for more.",
     scope({ offset: z.number().int().nonnegative().default(0) }), async ({ input, sessionId: owner, context }) => {
       const { config, tasks } = context.runtime;
       const rows = new Map<string, Record<string, unknown>>();
-      for (const record of await tasks.pending(owner)) {
+      const { records, acknowledgements, registryIssueCount } = await tasks.pendingSummaries(owner);
+      for (const record of records) {
         if (options.bindingSchema && !canWakeZcode(config, record)) continue;
-        const { jobId, createdAt, command, cwd } = record;
-        rows.set(jobId, { jobId, createdAt, commandPreview: boundedCommandPreview(command), cwd });
+        const { jobId, createdAt, commandPreview, cwd } = record;
+        rows.set(jobId, { jobId, createdAt, commandPreview, cwd });
       }
       if (options.bindingSchema) {
         const events = await listCompletionEvents({ sessionId: owner, workspaceId: config.workspaceId,
-          binding: config.bindingName ?? config.workspaceId });
+          binding: config.bindingName ?? config.workspaceId }, {}, pendingEvents);
         const base = identityStateDirectory(config.localStateDir, config.identity);
         for (const event of events) {
           if (relative(config.profilePath, event.profilePath) || !canWakeZcode(config, event)) continue;
           if (event.delivery.status === "confirmed" ||
-              (await readAckFile(join(base, "tasks", event.jobId), event.jobId)).state === "valid") {
+              (acknowledgements.get(event.jobId) ??
+                (await readAckFile(join(base, "tasks", event.jobId), event.jobId)).state === "valid")) {
             rows.delete(event.jobId);
             continue;
           }
@@ -271,7 +283,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       }
       const pending = [...rows.values()];
       return { tasks: pending.slice(input.offset, input.offset + 50),
-        nextOffset: pending.length > input.offset + 50 ? input.offset + 50 : null, registryIssueCount: context.runtime.tasks.registryIssues.length };
+        nextOffset: pending.length > input.offset + 50 ? input.offset + 50 : null, registryIssueCount };
     }, false);
   register("remote_status", "Observe an owned task without restarting it.", job(), async ({ input, sessionId: owner, context }) => {
     await own(context, owner, input.jobId);
@@ -285,9 +297,9 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     });
   register("remote_wait", options.waitDescription,
     { ...job(), waitTimeoutMs: z.number().int().min(0).max(10000).default(1000) },
-    async ({ input, sessionId: owner, context }) => {
+    async ({ input, sessionId: owner, context, signal }) => {
       await own(context, owner, input.jobId);
-      return context.runtime.tasks.wait(input.jobId, { waitTimeoutMs: input.waitTimeoutMs });
+      return context.runtime.tasks.wait(input.jobId, { waitTimeoutMs: input.waitTimeoutMs, snapshotOnly: true, signal });
     });
   register("remote_cancel", "Request command-task cancellation by jobId; verify state. Transfers use upload/download action=cancel with transferId. ack never cancels.", job(), async ({ input, sessionId: owner, context }) => {
     await own(context, owner, input.jobId);
@@ -298,7 +310,6 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       .refine(input => (input.jobId === undefined) !== (input.jobIds === undefined), "Supply exactly one of jobId or jobIds"),
     async ({ input, sessionId: owner, context, signal: requestSignal }) => {
       if (input.jobId !== undefined) {
-        await context.maintain();
         await own(context, owner, input.jobId);
         await context.runtime.tasks.acknowledge(input.jobId, owner);
         return { acknowledged: true, jobId: input.jobId };
@@ -356,17 +367,35 @@ async function resumeWorkspaceTransfer(
   return context.transfers.resume(sessionId, transferId);
 }
 
-export function createWorkspaceContext(runtime: WorkspaceRuntime): WorkspaceToolContext & { maintenance: MaintenanceService } {
+export function createWorkspaceContext(runtime: WorkspaceRuntime): WorkspaceToolContext & { maintenance: MaintenanceService; close(): void } {
   const files = new FileService(runtime.remote, runtime.config);
   const transfers = new TransferService(runtime.remote, runtime.config, files, {
     driverRequest: createDurableTransferDriverRequest(runtime.config),
   });
-  const maintenance = new MaintenanceService(runtime.config, runtime.remote);
+  let closed = false;
+  let inFlight: Promise<unknown> | undefined;
+  const maintenance = new MaintenanceService(runtime.config, {
+    call<T>(action: string, request: Record<string, unknown>, options?: { timeoutMs?: number }) {
+      if (closed) throw new Error("Workspace closed");
+      return runtime.remote.call<T>(action, request, options);
+    },
+  });
   return {
     runtime,
     files,
     transfers,
     maintenance,
-    maintain: () => maintenance.maybeMaintain().catch(() => undefined),
+    maintain() {
+      if (closed) return Promise.resolve();
+      return inFlight ??= maintenance.maybeMaintain().catch(() => undefined).finally(() => {
+        inFlight = undefined;
+        // Connection setup can finish after stdin closed.
+        if (closed) runtime.close();
+      });
+    },
+    close() {
+      closed = true;
+      runtime.close();
+    },
   };
 }

@@ -4,6 +4,8 @@ import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises
 import { isAbsolute, join } from "node:path";
 import { identityStateDirectory } from "../config/workspace.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
+import { mapStateFiles, StateFileIndex } from "./local-state-index.js";
+import { boundedCommandPreview } from "./wait-service-events.js";
 
 interface RemoteCaller {
   call<T = Record<string, unknown>>(action: string, request: Record<string, unknown>,
@@ -45,7 +47,14 @@ export interface TaskRequest {
   maxOutputBytes?: number;
 }
 
+export interface TaskStartOptions {
+  signal?: AbortSignal;
+  onDispatch?: (jobId: string) => void;
+}
+
 export interface TaskRecord extends TaskRequest {
+  /** A cancellable launch is not replayable until the original caller allows it. */
+  dispatchGuarded?: boolean;
   schemaVersion: 1 | 2;
   /** Marker for tasks created through the register-then-execute protocol (v2). */
   protocol?: 2;
@@ -53,6 +62,10 @@ export interface TaskRecord extends TaskRequest {
   workspaceId: string;
   createdAt: string;
 }
+
+type PendingSummary = Pick<TaskRecord, "jobId" | "createdAt" | "sessionId" | "wakeEligible" | "origin" | "cwd"> & {
+  commandPreview: string;
+};
 
 interface OutputChunk {
   data: string;
@@ -140,6 +153,7 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
 export class TaskService {
   private readonly directory: string;
   readonly registryIssues: Array<{ jobId: string; code: string }> = [];
+  private readonly summaries = new StateFileIndex<PendingSummary>();
 
   constructor(private readonly remote: RemoteCaller, stateDirectory: string, private readonly workspaceId: string) {
     if (!isAbsolute(stateDirectory)) throw new RemoteAgentError("INVALID_CONFIG", "Local state directory must be absolute");
@@ -170,12 +184,17 @@ export class TaskService {
     return record;
   }
 
-  async start(request: TaskRequest): Promise<TaskRecord> {
+  async start(request: TaskRequest, options: TaskStartOptions = {}): Promise<TaskRecord> {
     if (request.origin !== undefined && (!isTaskOrigin(request.origin)
       || (request.origin.host === "codex" && request.wakeEligible === true))) {
       throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Invalid task origin");
     }
     if (!request.sessionId || request.sessionId.includes("\0")) throw new RemoteAgentError("INVALID_SESSION", "A real owner session identifier is required");
+    const { signal } = options;
+    const checkStart = () => {
+      if (signal?.aborted) throw new RemoteAgentError("START_NOT_SENT", "Request ended before task_start; no execution was requested");
+    };
+    checkStart();
     // Register before executing: the remote side durably assigns the task
     // identifier first, so a lost response cannot anchor a duplicate retry.
     // Any failure here (parameter validation, drain gate, connection loss)
@@ -183,7 +202,8 @@ export class TaskService {
     const registration = await this.remote.call<{ jobId: string }>("task_register", {
       protocol: 2, command: request.command, cwd: request.cwd, env: request.env ?? {},
       executionTimeoutMs: request.executionTimeoutMs, maxOutputBytes: request.maxOutputBytes,
-    });
+    }, { beforeSend: checkStart });
+    checkStart();
     if (!registration?.jobId || typeof registration.jobId !== "string") {
       throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Registration did not return a task identifier");
     }
@@ -192,15 +212,42 @@ export class TaskService {
     const directory = this.taskPath(record.jobId);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     // Registration is durable on both sides before the first execution side effect.
-    await atomicJson(join(directory, "record.json"), record);
+    // A second MCP/CLI may discover record.json while the channel is opening.
+    // The guard must already be durable before that record becomes visible.
+    const recordPath = join(directory, "record.json");
+    await atomicJson(recordPath, signal ? { ...record, dispatchGuarded: true } : record);
+    let dispatched = false;
     try {
-      await this.remote.call("task_start", { protocol: 2, jobId: record.jobId });
+      checkStart();
+      await this.remote.call("task_start", { protocol: 2, jobId: record.jobId }, {
+        beforeSend: () => {
+          checkStart();
+          dispatched = true;
+          options.onDispatch?.(record.jobId);
+        },
+      });
       await atomicJson(join(directory, "started.json"), { confirmed: true });
     } catch (cause) {
+      // Before the transport writes stdin, neither cancellation nor a failed
+      // SSH connection authorizes a future observer to start the command.
+      if (signal && !dispatched) {
+        const stopped = new RemoteAgentError("START_NOT_SENT", signal.aborted
+          ? "Launch cancelled before sending task_start"
+          : "Could not send task_start; check the SSH connection. The command did not start.");
+        try { await this.saveRejection(record.jobId, stopped); }
+        catch { stopped.message += " Could not persist local rejection; replay remains blocked."; }
+        throw Object.assign(stopped, { jobId: record.jobId, cause });
+      }
       const rejected = await this.saveRejection(record.jobId, cause);
       const error = new RemoteAgentError(rejected ? "START_REJECTED" : "START_UNCONFIRMED", rejected
         ? `Task ${record.jobId} was rejected before execution: ${(cause as Error).message}`
         : `Task ${record.jobId} was registered, but its remote startup must be reconciled`);
+      // Only an ambiguous send authorizes the existing idempotent replay.
+      // A local write fault must not hide the original jobId from the caller.
+      if (!rejected && signal) {
+        try { await atomicJson(recordPath, record); }
+        catch { error.message += "; automatic replay blocked by local write failure, check remote_status"; }
+      }
       Object.assign(error, { jobId: record.jobId, cause });
       throw error;
     }
@@ -210,7 +257,7 @@ export class TaskService {
   private async saveRejection(jobId: string, error: unknown): Promise<boolean> {
     // These codes are emitted before any new remote execution exists.
     if (!(error instanceof RemoteAgentError) || !["INVALID_COMMAND", "INVALID_CWD", "INVALID_ENV",
-      "INVALID_TIMEOUT", "INVALID_LIMIT", "REQUEST_EXPIRED_OR_UNKNOWN"].includes(error.code)) return false;
+      "START_NOT_SENT", "INVALID_TIMEOUT", "INVALID_LIMIT", "REQUEST_EXPIRED_OR_UNKNOWN"].includes(error.code)) return false;
     await atomicJson(join(this.taskPath(jobId), "rejected.json"), { jobId, state: "interrupted", reason: "START_REJECTED", errorCode: error.code, completedAt: Date.now() / 1000 });
     return true;
   }
@@ -226,7 +273,7 @@ export class TaskService {
    * legacy full-request replay entry. */
   async reconcile(jobId: string): Promise<void> {
     const record = await this.record(jobId);
-    if (await this.rejection(jobId)) return;
+    if (record.dispatchGuarded || await this.rejection(jobId)) return;
     try {
       const receipt = JSON.parse(await readFile(join(this.taskPath(jobId), "started.json"), "utf8"));
       if (receipt.confirmed === true) return;
@@ -255,46 +302,68 @@ export class TaskService {
   }
 
   async pending(sessionId: string, origin?: TaskOrigin): Promise<TaskRecord[]> {
-    return this.unacknowledged(record => record.sessionId === sessionId && sameOrigin(record.origin, origin));
+    return this.unacknowledged(record => record.sessionId === sessionId && sameOrigin(record.origin, origin), id => this.record(id));
   }
 
   /** ZCode's recovery hook also checks the pre-v2 eligibility of legacy rows. */
   async pendingForZcode(sessionId: string, origin: TaskOrigin): Promise<TaskRecord[]> {
     return this.unacknowledged(record => record.sessionId === sessionId && origin.host === "zcode"
-      && (!record.origin || sameOrigin(record.origin, origin)));
+      && (!record.origin || sameOrigin(record.origin, origin)), id => this.record(id));
   }
 
   /** Binding-level (every session) unacknowledged registrations. The remove
    * action uses this so another conversation's unfinished work blocks removal. */
   async pendingAcross(): Promise<TaskRecord[]> {
-    return this.unacknowledged(undefined);
+    return this.unacknowledged(null, id => this.record(id));
   }
 
-  private async unacknowledged(match: ((record: TaskRecord) => boolean) | undefined): Promise<TaskRecord[]> {
-    this.registryIssues.length = 0;
+  /** Only cache the display projection; never retain credentials, env or full commands. */
+  async pendingSummaries(sessionId: string, origin?: TaskOrigin) {
+    const acknowledgements = new Map<string, boolean>();
+    const issues: typeof this.registryIssues = [];
+    const records = await this.unacknowledged<PendingSummary>(record =>
+      record.sessionId === sessionId && sameOrigin(record.origin, origin), jobId => {
+      const path = join(this.taskPath(jobId), "record.json");
+      return this.summaries.read(path, async () => {
+        const { createdAt, sessionId, wakeEligible, origin, command, cwd } = await this.record(jobId);
+        return { jobId, createdAt, sessionId, wakeEligible, origin, cwd, commandPreview: boundedCommandPreview(command) };
+      });
+    }, issues, acknowledgements);
+    return { records, acknowledgements, registryIssueCount: issues.length };
+  }
+
+  private async unacknowledged<T extends Pick<TaskRecord, "sessionId" | "createdAt">>(
+    matches: ((record: T) => boolean) | null, load: (id: string) => Promise<T>,
+    issues = this.registryIssues, acknowledgements?: Map<string, boolean>,
+  ): Promise<T[]> {
+    issues.length = 0;
     let entries;
     try { entries = await readdir(this.directory, { withFileTypes: true }); }
     catch (error) { if (isMissing(error)) return []; throw error; }
-    const records: TaskRecord[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      let record: TaskRecord;
-      try { record = await this.record(entry.name); }
+    const names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name);
+    if (acknowledgements) this.summaries.retain(names.map(id => join(this.directory, id, "record.json")));
+    const records = await mapStateFiles(names, async jobId => {
+      let record: T;
+      try { record = await load(jobId); }
       catch (error) {
         // A registration directory can be visible before its atomic record appears.
-        this.registryIssues.push({ jobId: entry.name, code: (error as RemoteAgentError).code ?? "REGISTRY_CORRUPT" });
-        continue;
+        const code = isMissing(error) ? "JOB_NOT_FOUND" : (error as RemoteAgentError).code ?? "REGISTRY_CORRUPT";
+        issues.push({ jobId, code });
+        return;
       }
-      if (match && !match(record)) continue;
+      if (matches && !matches(record)) return;
       try {
-        const ack = JSON.parse(await readFile(join(this.taskPath(entry.name), "ack.json"), "utf8"));
-        if (ack.jobId !== entry.name || typeof ack.acknowledgedAt !== "string") throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid result acknowledgement");
+        const ack = JSON.parse(await readFile(join(this.taskPath(jobId), "ack.json"), "utf8"));
+        if (ack.jobId !== jobId || typeof ack.acknowledgedAt !== "string") throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid result acknowledgement");
+        acknowledgements?.set(jobId, true);
       } catch (error) {
-        if (!isMissing(error)) this.registryIssues.push({ jobId: entry.name, code: "INVALID_ACKNOWLEDGEMENT" });
-        records.push(record);
+        if (!isMissing(error)) issues.push({ jobId, code: "INVALID_ACKNOWLEDGEMENT" });
+        acknowledgements?.set(jobId, false);
+        return record;
       }
-    }
-    return records.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    });
+    return records.filter((record): record is T => record !== undefined)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
   async acknowledge(jobId: string, sessionId: string, signal?: AbortSignal, origin?: TaskOrigin): Promise<void> {
@@ -412,6 +481,8 @@ export class TaskService {
 
   async wait(jobId: string, options: {
     waitTimeoutMs?: number;
+    /** MCP observes sizes only; CLI output streaming keeps its original path. */
+    snapshotOnly?: boolean;
     onOutput?: (stream: "stdout" | "stderr", data: Buffer) => void;
     displayBytes?: number;
     signal?: AbortSignal;
@@ -452,28 +523,47 @@ export class TaskService {
             reconciled = true;
             if (await guarded(this.rejection(jobId))) return { task: await guarded(this.status(jobId)), timedOut: false, stdoutOffset, stderrOffset };
           }
-          // Once the displayed prefix is exhausted, read only a tiny tail to obtain
-          // current sizes/state. Do not transfer hundreds of MiB just to discard them.
-          const skipping = delivered >= displayBytes;
-          const output = await guarded(observedBefore(this.remote.call<TaskOutput>("output", { jobId, stdoutOffset, stderrOffset,
-            maxBytes: skipping ? 1 : 32768, ...(skipping ? { tail: true } : {}) }), deadline));
-          if (output === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
-          if (output.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
-          last = { jobId, state: output.state };
-          for (const name of ["stdout", "stderr"] as const) {
-            const chunk = Buffer.from(output[name].data, "base64");
-            const shown = chunk.subarray(0, Math.max(0, displayBytes - delivered));
-            delivered += shown.length;
-            if (shown.length) options.onOutput?.(name, shown);
-          }
-          stdoutOffset = output.stdout.nextOffset;
-          stderrOffset = output.stderr.nextOffset;
-          if ((output.terminal && !output.stdout.hasMore && !output.stderr.hasMore) || output.state === "unknown") {
-            const task = await guarded(observedBefore(this.status(jobId), deadline));
-            return { task: task === WAIT_ELAPSED ? last : task, timedOut: task === WAIT_ELAPSED, stdoutOffset, stderrOffset };
+          let moreOutput = false;
+          if (options.snapshotOnly) {
+            const snapshot = await guarded(observedBefore(this.remote.call<{
+              task: RemoteTask; stdoutOffset: number; stderrOffset: number;
+            }>("wait_snapshot", { jobId }), deadline));
+            if (snapshot === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
+            if (!snapshot?.task || ![snapshot.stdoutOffset, snapshot.stderrOffset].every(n => Number.isSafeInteger(n) && n >= 0)) {
+              throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Invalid wait snapshot");
+            }
+            if (snapshot.task.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote task identity mismatch");
+            ({ stdoutOffset, stderrOffset } = snapshot);
+            last = { jobId, state: snapshot.task.state };
+            if (TERMINAL.has(last.state) || last.state === "unknown") {
+              const task = await guarded(observedBefore(this.saveCompletion(jobId, snapshot.task), deadline));
+              return { task: task === WAIT_ELAPSED ? last : task, timedOut: task === WAIT_ELAPSED, stdoutOffset, stderrOffset };
+            }
+          } else {
+            // Once the displayed prefix is exhausted, read only a tiny tail to obtain
+            // current sizes/state. Do not transfer hundreds of MiB just to discard them.
+            const skipping = delivered >= displayBytes;
+            const output = await guarded(observedBefore(this.remote.call<TaskOutput>("output", { jobId, stdoutOffset, stderrOffset,
+              maxBytes: skipping ? 1 : 32768, ...(skipping ? { tail: true } : {}) }), deadline));
+            if (output === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
+            if (output.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
+            last = { jobId, state: output.state };
+            for (const name of ["stdout", "stderr"] as const) {
+              const chunk = Buffer.from(output[name].data, "base64");
+              const shown = chunk.subarray(0, Math.max(0, displayBytes - delivered));
+              delivered += shown.length;
+              if (shown.length) options.onOutput?.(name, shown);
+            }
+            stdoutOffset = output.stdout.nextOffset;
+            stderrOffset = output.stderr.nextOffset;
+            if ((output.terminal && !output.stdout.hasMore && !output.stderr.hasMore) || output.state === "unknown") {
+              const task = await guarded(observedBefore(this.status(jobId), deadline));
+              return { task: task === WAIT_ELAPSED ? last : task, timedOut: task === WAIT_ELAPSED, stdoutOffset, stderrOffset };
+            }
+            moreOutput = output.stdout.hasMore || output.stderr.hasMore;
           }
           if (Date.now() >= deadline) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
-          if (output.stdout.hasMore || output.stderr.hasMore) continue;
+          if (moreOutput) continue;
           retryDelay = 500;
         } catch (error) {
           if (!(error as { retriable?: boolean })?.retriable) throw error;

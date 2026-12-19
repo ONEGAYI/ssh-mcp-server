@@ -3,7 +3,8 @@ import { identityStateDirectory, loadWorkspaceConfig, type WorkspaceConfig } fro
 import { TaskService } from "./task-service.js";
 import { randomUUID } from "node:crypto";
 import { open, readFile, readdir, rename, unlink } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
+import { mapStateFiles, StateFileIndex } from "./local-state-index.js";
 import {
   chmodPrivateFile,
   ensureWaitServiceDirectories,
@@ -482,6 +483,8 @@ export async function writeCompletionEvent(
 /** Read every valid event in the ledger; corrupt files are reported separately. Read-only. */
 export async function readCompletionEvents(
   options: WaitServiceStateDirOptions = {},
+  index?: StateFileIndex<CompletionEvent>,
+  lookupJobId?: string,
 ): Promise<CompletionEventReadResult> {
   const paths = documentPaths(options);
   let entries;
@@ -497,27 +500,32 @@ export async function readCompletionEvents(
     .filter(entry => entry.isFile() && entry.name.endsWith(".json"))
     .map(entry => entry.name)
     .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
-  for (const file of files) {
-    let text: string;
-    try {
-      text = await readFile(join(paths.eventsDir, file), "utf8");
-    } catch {
-      issues.push({ file, code: "EVENT_UNREADABLE" });
-      continue;
+  const pathsToRead = files.map(file => join(paths.eventsDir, file));
+  index?.retain(pathsToRead);
+  const rows = await mapStateFiles(pathsToRead, async (path): Promise<CompletionEvent | CompletionEventIssue | undefined> => {
+    // The event filename is derived from its immutable task identity. During
+    // admission only inspect new names and revalidate matching jobs, never
+    // infer a current delivery status from a cached filename alone.
+    const known = index?.known(path);
+    if (lookupJobId !== undefined && known && known.jobId !== lookupJobId) return;
+    const file = basename(path);
+    const load = async () => {
+      const parsed = parseCompletionEvent(JSON.parse(await readFile(path, "utf8")));
+      if (!parsed || file !== `${parsed.eventId}.json`) {
+        throw new CompletionEventStoreError("INVALID_EVENT", "Invalid event file");
+      }
+      return parsed;
+    };
+    try { return await (index ? index.read(path, load) : load()); }
+    catch (error) {
+      return { file, code: error instanceof SyntaxError ? "INVALID_JSON"
+        : error instanceof CompletionEventStoreError ? "INVALID_EVENT" : "EVENT_UNREADABLE" };
     }
-    let raw: unknown;
-    try {
-      raw = JSON.parse(text);
-    } catch {
-      issues.push({ file, code: "INVALID_JSON" });
-      continue;
-    }
-    const parsed = parseCompletionEvent(raw);
-    if (!parsed || file !== `${parsed.eventId}.json`) {
-      issues.push({ file, code: "INVALID_EVENT" });
-      continue;
-    }
-    events.push(parsed);
+  });
+  for (const row of rows) {
+    if (!row) continue;
+    if ("eventId" in row) events.push(row);
+    else issues.push(row);
   }
   events.sort((left, right) => left.completedAt.localeCompare(right.completedAt)
     || left.createdAt.localeCompare(right.createdAt)
@@ -823,14 +831,22 @@ export function isCompletionEventImmediate(
 export async function deferExpiredCompletionEvents(
   options: CompletionEventWindowOptions = {},
 ): Promise<CompletionEvent[]> {
+  return (await readAndDeferExpiredEvents(options)).transferred;
+}
+
+/** Reuse the post-transition snapshot instead of scanning the ledger twice. */
+export async function readAndDeferExpiredEvents(
+  options: CompletionEventWindowOptions,
+  index?: StateFileIndex<CompletionEvent>,
+): Promise<CompletionEventReadResult & { transferred: CompletionEvent[] }> {
   const nowMs = options.now ?? Date.now();
   const windowMs = options.deliveryWindowMs ?? DEFAULT_COMPLETION_EVENT_DELIVERY_WINDOW_MS;
   const paths = documentPaths(options);
   return withCompletionEventStoreLock(options, async () => {
-    const { events } = await readCompletionEvents(options);
+    const { events, issues } = await readCompletionEvents(options, index);
     const paused = pausedWakeSessions(events);
     const transferred: CompletionEvent[] = [];
-    for (const event of events) {
+    for (const [i, event] of events.entries()) {
       const deadline = receiptDeadline(event, options.consumeTimeoutMs ?? DEFAULT_CONSUME_TIMEOUT_MS);
       if (deadline !== undefined) {
         if (nowMs >= deadline) {
@@ -838,15 +854,17 @@ export async function deferExpiredCompletionEvents(
             status: event.delivery.status === "confirmed" ? "confirmed" : "deferred",
             wakePending: true, outcome: "unknown", lastError: "Delivery receipt timed out; recovery required",
           }, paths);
+          events[i] = updated.event;
           if (updated.changed && updated.event.delivery.status === "deferred") transferred.push(updated.event);
         }
         continue;
       }
       if (paused.has(event.sessionId) || event.delivery.status !== "pending" || isCompletionEventImmediate(event, nowMs, windowMs)) continue;
       const result = await updateEventDeliveryFile(event.eventId, { status: "deferred" }, paths);
+      events[i] = result.event;
       if (result.changed) transferred.push(result.event);
     }
-    return transferred;
+    return { events, issues, transferred };
   });
 }
 
@@ -905,8 +923,9 @@ export function completionEventMatchesScope(
 export async function listCompletionEvents(
   filter: CompletionEventFilter = {},
   options: WaitServiceStateDirOptions = {},
+  index?: StateFileIndex<CompletionEvent>,
 ): Promise<CompletionEvent[]> {
-  const read = await readCompletionEvents(options);
+  const read = await readCompletionEvents(options, index);
   return read.events.filter(event => completionEventMatchesScope(event, filter));
 }
 

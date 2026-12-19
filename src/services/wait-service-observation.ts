@@ -1,6 +1,7 @@
 import { originMatchesBinding, sameOrigin, originInScope, type TaskOrigin } from "./task-origin.js";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { StateFileIndex } from "./local-state-index.js";
 import { join, resolve } from "node:path";
 import { canWakeZcode, identityStateDirectory, loadWorkspaceConfig } from "../config/workspace.js";
 import type { WorkspaceConfig } from "../config/workspace.js";
@@ -23,7 +24,8 @@ import {
   assertCompletionOwner,
   createCompletionEvent,
   getCompletionEvent,
-  deferExpiredCompletionEvents,
+  readAndDeferExpiredEvents,
+  type CompletionEventReadResult,
   deliveryWindowStart,
   pausedWakeSessions,
   receiptDeadline,
@@ -52,6 +54,11 @@ export const DEFAULT_OBSERVATION_RETRY_BASE_MS = 500;
 export const DEFAULT_OBSERVATION_RETRY_MAX_MS = 8000;
 
 const TERMINAL_TASK_STATES = new Set(["exited", "cancelled", "interrupted"]);
+
+/** The startup and list indexes must match the same owner as live admission. */
+function observationKey({ workspaceId, jobId, sessionId, origin }: TaskObservationRegistration | CompletionEvent): string {
+  return JSON.stringify([workspaceId, jobId, sessionId, origin?.host, origin?.environmentId, origin?.bindingKey]);
+}
 
 export interface ObservationClock {
   now(): number;
@@ -236,6 +243,7 @@ export class TaskObservationEngine {
   private readonly entries = new Map<string, ObservationEntry>();
   private readonly runtimes = new Map<string, Promise<ObservationRuntime>>();
   private readonly ackConfigs = new Map<string, WorkspaceConfig>();
+  private readonly ledgerIndex = new StateFileIndex<CompletionEvent>();
   private ledgerEvents: CompletionEvent[] = [];
   private ledgerIssues: WaitServiceIssueSummary[] = [];
   private inboxIssues: WaitServiceIssueSummary[] = [];
@@ -361,9 +369,6 @@ export class TaskObservationEngine {
     this.running = true;
     this.stopping = false;
     try {
-      await this.refreshLedger();
-      const transferred = await this.expireEvents();
-      if (transferred.length > 0) await this.refreshLedger();
       await this.scanInbox();
       await this.syncAcknowledgedEvents();
       this.scheduleWindowTimer();
@@ -420,13 +425,11 @@ export class TaskObservationEngine {
   private async onInboxScanTimer(): Promise<void> {
     if (!this.running || this.stopping) return;
     try {
-      await this.scanInbox();
       if (!this.maintenanceInFlight) {
         this.maintenanceInFlight = true;
         try {
           const pendingBefore = this.pendingEvents();
-          const expired = await this.expireEvents();
-          await this.refreshLedger();
+          const expired = await this.scanInbox();
           if (expired.length > 0) {
             this.recordError(`Deferred ${expired.length} expired completion event(s)`, "DELIVERY_WINDOW_EXPIRED");
           }
@@ -453,7 +456,10 @@ export class TaskObservationEngine {
   }
 
   private async refreshLedger(): Promise<void> {
-    const read = await readCompletionEvents({ stateDir: this.paths.stateDir });
+    this.setLedger(await readCompletionEvents({ stateDir: this.paths.stateDir }, this.ledgerIndex));
+  }
+
+  private setLedger(read: CompletionEventReadResult): void {
     this.ledgerEvents = read.events;
     this.ledgerIssues = read.issues.map(issue => ({
       source: "ledger" as const,
@@ -477,12 +483,20 @@ export class TaskObservationEngine {
     this.acceptingInbox = false;
   }
 
-  private async scanInbox(): Promise<void> {
-    if (!this.acceptingInbox) return;
-    const read = await readTaskObservations({ stateDir: this.paths.stateDir });
+  /** One fresh snapshot for a whole inbox burst, including delivery expiry. */
+  private async scanInbox(): Promise<CompletionEvent[]> {
+    const read = this.acceptingInbox ? await readTaskObservations({ stateDir: this.paths.stateDir }) : undefined;
+    const expired = await this.expireEvents();
+    if (!read) return expired;
     this.setInboxIssues(read.issues);
+    if (!read.registrations.length) return expired;
+    const completed = new Map<string, CompletionEvent>();
+    for (const event of this.ledgerEvents) {
+      const key = observationKey(event);
+      if (!completed.has(key)) completed.set(key, event);
+    }
     for (const registration of read.registrations) {
-      if (!this.acceptingInbox) return;
+      if (!this.acceptingInbox) break;
       if (this.entries.has(registration.registrationId)) {
         const existing = this.entries.get(registration.registrationId)!;
         if (JSON.stringify(existing.registration) !== JSON.stringify(registration)) {
@@ -490,19 +504,20 @@ export class TaskObservationEngine {
         }
         continue;
       }
-      await this.addRegistration(registration, { fromInbox: true });
+      await this.addRegistration(registration, { fromInbox: true, existing: completed.get(observationKey(registration)) });
     }
+    return expired;
   }
 
   private async findEventForRegistration(registration: TaskObservationRegistration): Promise<CompletionEvent | undefined> {
-    const read = await readCompletionEvents({ stateDir: this.paths.stateDir });
+    const read = await readCompletionEvents({ stateDir: this.paths.stateDir }, this.ledgerIndex, registration.jobId);
     return read.events.find(event => event.workspaceId === registration.workspaceId
       && event.jobId === registration.jobId && event.sessionId === registration.sessionId && sameOrigin(event.origin, registration.origin));
   }
 
   private async addRegistration(
     registration: TaskObservationRegistration,
-    options: { fromInbox: boolean },
+    options: { fromInbox: true; existing: CompletionEvent | undefined } | { fromInbox: false },
   ): Promise<WaitServiceRegisterTaskResult> {
     const result = (status: WaitServiceRegisterTaskResult["status"], observing: boolean): WaitServiceRegisterTaskResult => ({
       registered: true,
@@ -514,9 +529,10 @@ export class TaskObservationEngine {
       status,
       observing,
     });
-    const existingEvent = await this.findEventForRegistration(registration);
+    const existingEvent = options.fromInbox ? options.existing : await this.findEventForRegistration(registration);
     if (existingEvent) {
-      const acknowledged = await this.syncSingleEventAcknowledgement(existingEvent);
+      // A whole-ledger acknowledgement pass follows every inbox scan.
+      const acknowledged = !options.fromInbox && await this.syncSingleEventAcknowledgement(existingEvent);
       await removeTaskObservationRegistration(registration.registrationId, { stateDir: this.paths.stateDir })
         .catch(error => this.recordError(error, "INBOX_CLEANUP_FAILED"));
       return result(acknowledged ? "acknowledged" : "existing-event", false);
@@ -818,8 +834,7 @@ export class TaskObservationEngine {
       // never leave a pending wake event for an already-acknowledged task.
       const lateAck = await readAckFile(taskDirectory, registration.jobId);
       if (lateAck.state === "valid") {
-        const recorded = (await readCompletionEvents({ stateDir: this.paths.stateDir })).events
-          .find(candidate => candidate.eventId === written.event.eventId);
+        const recorded = await getCompletionEvent(written.event.eventId, { stateDir: this.paths.stateDir });
         if (recorded) await this.syncSingleEventAcknowledgement(recorded);
       }
       await removeTaskObservationRegistration(registration.registrationId, { stateDir: this.paths.stateDir });
@@ -927,7 +942,6 @@ export class TaskObservationEngine {
       if (wasConfirmed) changed = true;
     }
     if (changed) {
-      await this.refreshLedger();
       this.scheduleWindowTimer();
       this.notifyWorkChanged();
     }
@@ -960,13 +974,15 @@ export class TaskObservationEngine {
     this.notifyWorkChanged();
   }
 
-  private expireEvents(): Promise<CompletionEvent[]> {
-    return deferExpiredCompletionEvents({
+  private async expireEvents(): Promise<CompletionEvent[]> {
+    const read = await readAndDeferExpiredEvents({
       stateDir: this.paths.stateDir,
       now: this.clock.now(),
       deliveryWindowMs: this.deliveryWindowMs,
       consumeTimeoutMs: this.consumeTimeoutMs,
-    });
+    }, this.ledgerIndex);
+    this.setLedger(read);
+    return read.transferred;
   }
 
   private scheduleWindowTimer(): void {
@@ -992,8 +1008,6 @@ export class TaskObservationEngine {
     if (this.stopping) return;
     try {
       await this.expireEvents();
-      // A timeout can refresh pending windows without deferring any event.
-      await this.refreshLedger();
       this.notifyWorkChanged();
     } catch (error) {
       this.recordError(error, "LEDGER_TRANSITION_FAILED");
@@ -1003,15 +1017,14 @@ export class TaskObservationEngine {
 
   async list(scope: WaitServiceScope = {}): Promise<WaitServiceListResult> {
     await this.expireEvents();
-    await this.refreshLedger();
     await this.syncAcknowledgedEvents();
     const events = this.ledgerEvents.filter(event => completionEventMatchesScope(event, scope));
-    const eventsByJob = new Map(events.map(event => [`${event.workspaceId}\u0000${event.jobId}`, event]));
+    const eventsByJob = new Map(events.map(event => [observationKey(event), event]));
     const tasks: ObservationTaskSummary[] = [];
     for (const entry of this.entries.values()) {
       const registration = entry.registration;
       if (!completionEventMatchesScope(registration, scope)) continue;
-      const event = eventsByJob.get(`${registration.workspaceId}\u0000${registration.jobId}`);
+      const event = eventsByJob.get(observationKey(registration));
       tasks.push({
         registrationId: registration.registrationId,
         jobId: registration.jobId,

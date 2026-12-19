@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 HELPER = Path(__file__).resolve().parents[1] / 'remote' / 'agent.py'
@@ -340,6 +341,84 @@ class RemoteDiscoveryTest(unittest.TestCase):
         (self.work / 'two.txt').write_text('rewritten longer content {}\n'.format(NEEDLE))
         conflict = self.call('file_search', {'path': 'two.txt', 'pattern': NEEDLE, 'cursor': resumed})
         self.assertEqual(conflict['error']['code'], 'CURSOR_CONFLICT')
+
+    def test_search_deadline_covers_backend_that_buffers_until_after_stdin_closes(self):
+        self.big_file('large.log', 2 * 1024 * 1024, {3})
+        (self.bin_rg_and_grep / 'rg').write_text(
+            '#!' + sys.executable + '\nimport sys, time\nsys.stdin.buffer.read()\ntime.sleep(3)\n')
+        request = {'path': 'large.log', 'pattern': NEEDLE, 'scanBudgetMs': 1000}
+        result = self.call('file_search', request, backends='rg+grep')['result']
+        self.assertEqual(result.get('reason'), 'SCAN_TIME_LIMIT')
+        self.assertTrue(result['truncated'])
+        stalled = self.call('file_search', dict(request, cursor=result['nextCursor']), backends='rg+grep')
+        self.assertEqual(stalled.get('error', {}).get('code'), 'SCAN_TIME_LIMIT')
+        # No emitted line certifies progress; replay must include the first block.
+        resumed = self.call('file_search', dict(request, cursor=result['nextCursor']), backends='none')['result']
+        self.assertEqual([hit['line'] for hit in resumed['matches']], [3])
+
+    def test_search_enumeration_shares_deadline_and_restarts_only_once(self):
+        sys.path.insert(0, str(HELPER.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import discovery
+        from common import AgentError
+        from files import FileService
+        self.write('a.txt', NEEDLE + '\n')
+        self.write('b.txt', NEEDLE + '\n')
+        (self.root / 'state').mkdir(exist_ok=True)
+        service = FileService(self.root / 'state', str(self.work), 'session-one')
+        request = {'pattern': NEEDLE, 'limit': 1}
+        ticks = [0]
+        original = discovery.os.scandir
+
+        def slow_open(path):
+            ticks[0] += 31
+            return original(path)
+
+        with mock.patch.object(discovery.time, 'monotonic', lambda: ticks[0]), \
+                mock.patch.object(discovery.os, 'scandir', slow_open):
+            first = discovery.file_search(service, self.work, request)
+            self.assertEqual(first.get('reason'), 'SCAN_TIME_LIMIT')
+            self.assertEqual(first['matches'], [])
+            self.assertEqual(first['bytesScanned'], 0)
+            self.assertTrue(first['nextCursor'])
+            with self.assertRaises(AgentError) as caught:
+                discovery.file_search(service, self.work, dict(request, cursor=first['nextCursor']))
+            self.assertEqual(caught.exception.code, 'SCAN_TIME_LIMIT')
+
+        retry = dict(request, cursor=first['nextCursor'])
+        with self.assertRaises(AgentError) as caught:
+            discovery.file_search(service, self.work, dict(retry, filePattern='*.txt'))
+        self.assertEqual(caught.exception.code, 'STALE_CURSOR')
+        resumed = discovery.file_search(service, self.work, retry)
+        self.assertEqual(resumed['matches'][0]['path'], 'a.txt')
+        self.write('c.txt', NEEDLE + '\n')
+        with self.assertRaises(AgentError) as caught:
+            discovery.file_search(service, self.work, dict(request, cursor=resumed['nextCursor']))
+        self.assertEqual(caught.exception.code, 'STALE_CURSOR')
+
+    def test_host_cap_stops_wide_directory_even_with_long_policy(self):
+        sys.path.insert(0, str(HELPER.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import discovery
+        from files import FileService
+        (self.root / 'state').mkdir(exist_ok=True)
+        service = FileService(self.root / 'state', str(self.work), 'session-one')
+        for i in range(30):
+            self.write('{}.txt'.format(i), NEEDLE + '\n')
+        for action, pattern in [('file_search', NEEDLE), ('file_find', '*')]:
+            ticks = [0]
+
+            def clock():
+                ticks[0] += 1
+                return ticks[0]
+
+            with mock.patch.object(discovery.shutil, 'which', return_value=None), \
+                    mock.patch.object(discovery.time, 'monotonic', clock):
+                result = discovery.discover(service, action, {
+                    'pattern': pattern, 'scanBudgetMs': 60000, 'hostBudgetMs': 20000})
+            self.assertEqual(result.get('reason'), 'SCAN_TIME_LIMIT')
+            self.assertLessEqual(ticks[0], 23)
+            self.assertEqual(result.get('entries', result.get('matches')), [])
 
     def test_time_budget_is_reported_as_partial(self):
         # In-process test: inject a time source that expires immediately.

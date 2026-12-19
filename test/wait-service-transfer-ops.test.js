@@ -339,8 +339,23 @@ it('hosts background transfers in the service, counts them as workload and survi
   } finally { await h.close(); }
 });
 
-it('recovers an interrupted transfer after service stop without retransmitting confirmed blocks or cancelling remote', async () => {
-  const h = await createHarness('recover', { remote: { blockDelayMs: 80, registerDelayMs: 0 } });
+it('recovers an interrupted transfer after service stop without retransmitting confirmed blocks or cancelling remote', async t => {
+  const h = await createHarness('recover', { remote: { blockDelayMs: 0, registerDelayMs: 0 } });
+  t.after(() => h.close());
+  // The driver starts the next block only after persisting the previous
+  // offset. Pause there instead of opening record.json every 15 ms while
+  // the driver atomically replaces it (Windows sharing violations).
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let blocks = 0;
+  let committed = false;
+  const exchange = h.remote.exchange;
+  t.mock.method(h.remote, 'exchange', async (action, ...args) => {
+    if (action === 'transfer_block' && ++blocks === 2) await gate;
+    const result = await exchange(action, ...args);
+    if (action === 'transfer_commit') committed = true;
+    return result;
+  });
   const data = Buffer.alloc(CHUNK * 4 + 9, 0x61);
   const localPath = join(h.root, 'recover-upload.bin');
   await h.writeLocal('recover-upload.bin', data);
@@ -352,12 +367,15 @@ it('recovers an interrupted transfer after service stop without retransmitting c
       localPath, path: '/work/target.bin', chunkSize: CHUNK, background: true,
     });
     transferId = started.transferId;
-    await waitUntil(async () => {
-      const record = JSON.parse(await readFile(join(h.transferDir(transferId), 'record.json'), 'utf8'));
-      return record.confirmedOffset >= CHUNK;
-    });
-  } finally { client.close(); }
-  await h.service.stop({ force: true });
+    await waitUntil(() => blocks === 2);
+    const checkpoint = JSON.parse(await readFile(join(h.transferDir(transferId), 'record.json'), 'utf8'));
+    assert.equal(checkpoint.confirmedOffset, CHUNK);
+  } finally {
+    client.close();
+    const stopping = h.service.stop({ force: true });
+    release();
+    await stopping;
+  }
   const recordAfterStop = JSON.parse(await readFile(join(h.transferDir(transferId), 'record.json'), 'utf8'));
   assert.ok(recordAfterStop.confirmedOffset >= CHUNK, 'durable progress survives stop');
   assert.equal(['completed', 'failed', 'cancelled'].includes(recordAfterStop.state), false);
@@ -366,7 +384,7 @@ it('recovers an interrupted transfer after service stop without retransmitting c
   assert.equal(auditBeforeRestart.some(entry => entry.action === 'transfer_cancel' && entry.transferId === transferId), false,
     'service stop never cancels the remote transfer');
   const confirmedAtStop = (await h.remote.state(transferId)).confirmedOffset;
-  const auditCountAtStop = auditBeforeRestart.length;
+  assert.ok(confirmedAtStop < data.length, 'the restart must still have blocks to send');
 
   const recovered = new WaitService({
     stateDir: h.stateDir,
@@ -383,10 +401,8 @@ it('recovers an interrupted transfer after service stop without retransmitting c
   });
   try {
     await recovered.start();
-    await waitUntil(async () => {
-      const state = await h.remote.state(transferId);
-      return state.state === 'completed';
-    }, 8000);
+    await waitUntil(() => committed, 8000);
+    assert.equal((await h.remote.state(transferId)).state, 'completed');
     const audit = readRemoteAudit(h.root).filter(entry => entry.action === 'transfer_block' && entry.transferId === transferId);
     const resumedBlocks = audit.slice(auditBeforeRestart.filter(entry => entry.action === 'transfer_block' && entry.transferId === transferId).length);
     for (const entry of resumedBlocks) {
@@ -400,7 +416,6 @@ it('recovers an interrupted transfer after service stop without retransmitting c
     assert.equal((await readFile(join(h.root, 'registrations.log'), 'utf8')).trim().split('\n').filter(id => id === transferId).length, 1);
   } finally {
     await recovered.stop({ force: true }).catch(() => {});
-    await h.close();
   }
 });
 

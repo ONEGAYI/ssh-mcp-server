@@ -964,6 +964,16 @@ class RemoteTransferTest(unittest.TestCase):
 
     # --- issue #15: acknowledgement ----------------------------------------------
 
+    def test_ack_unknown_is_distinct_from_progress(self):
+        transfer_id = self.register(b'uncertain')['result']['transferId']
+        directory = self.state / 'transfers' / transfer_id
+        record = self.record(transfer_id)
+        record['state'] = 'unknown'
+        (directory / 'record.json').write_text(json.dumps(record))
+        result = self.call('transfer_ack', {'transferId': transfer_id})
+        self.assertEqual(result['error']['code'], 'TRANSFER_STATE_UNKNOWN')
+        self.assertFalse((directory / 'ack.json').exists())
+
     def test_ack_requires_a_terminal_state_and_is_idempotent(self):
         data = b'ack me'
         transfer_id = self.register(data)['result']['transferId']

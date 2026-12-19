@@ -4,10 +4,12 @@ import { WorkspaceConfig } from "../config/workspace.js";
 import { loadPolicy, searchScanBudgetSchema } from "../config/policy.js";
 import { RemoteAgentClient, RemoteAgentError } from "./remote-agent-client.js";
 
+const PLUGIN_DISCOVERY_TIMEOUT_MS = 25_000;
+
 export class FileService {
   constructor(private readonly remote: Pick<RemoteAgentClient, "call">, private readonly config: WorkspaceConfig) {}
 
-  async call(action: string, sessionId: string, request: Record<string, unknown> = {}) {
+  async call(action: string, sessionId: string, request: Record<string, unknown> = {}, pluginSignal?: AbortSignal) {
     if (!sessionId || sessionId.length > 256 || sessionId.includes("\0")) throw new RemoteAgentError("INVALID_SESSION", "Use the actual session identifier supplied by the recovery hook");
     const connection = this.config.sshConfigs[this.config.connectionName];
     const scoped = { ...request, workspaceRoot: this.config.remoteRoot, sessionId,
@@ -15,6 +17,22 @@ export class FileService {
       allowedRemotePaths: connection.allowedRemotePaths ?? [] };
     if (action !== "file_find" && action !== "file_search") return this.remote.call(action, scoped);
 
+    if (!pluginSignal) return this.discover(action, scoped);
+    // The plugin host stops waiting at 30 s. Include policy I/O, cold helper
+    // installation and connection setup, not just the SSH channel lifetime.
+    const signal = AbortSignal.any([pluginSignal, AbortSignal.timeout(PLUGIN_DISCOVERY_TIMEOUT_MS)]);
+    const expired = () => new RemoteAgentError("SCAN_TIME_LIMIT",
+      "Discovery interrupted before a page was received; narrow the search directory.");
+    if (signal.aborted) throw expired();
+    let stop!: () => void;
+    const stopped = new Promise<never>((_, reject) => { stop = () => reject(expired()); });
+    signal.addEventListener("abort", stop, { once: true });
+    try { return await Promise.race([this.discover(action, scoped, signal), stopped]); }
+    finally { signal.removeEventListener("abort", stop); }
+  }
+
+  private async discover(action: string, scoped: Record<string, unknown>, signal?: AbortSignal) {
+    const connection = this.config.sshConfigs[this.config.connectionName];
     // Older profiles stored positive integers without the discovery helper's
     // bounds. Reject unsupported values for discovery, not for the binding.
     const budget = searchScanBudgetSchema.safeParse((await loadPolicy(this.config.profilePath)).search);
@@ -23,8 +41,15 @@ export class FileService {
       throw new RemoteAgentError("INVALID_CONFIG", `policy.search.${issue.path.join(".")}: ${issue.message}`);
     }
     const { scanBudgetBytes, timeBudgetMs } = budget.data;
-    // Leave room for the helper's up-to-10 s backend drain and 2 s process
-    // wait. An explicit connection cap still takes priority.
+    if (signal) {
+      signal.throwIfAborted();
+      const timeoutMs = Math.min(connection.commandTimeoutMs ?? PLUGIN_DISCOVERY_TIMEOUT_MS, PLUGIN_DISCOVERY_TIMEOUT_MS);
+      // Preserve the configured scan budget in the cursor. Reserve time for
+      // process exit, lazy cleanup and the response on the plugin path only.
+      return this.remote.call(action, { ...scoped, scanBudgetBytes, scanBudgetMs: timeBudgetMs,
+        hostBudgetMs: 20_000 }, { timeoutMs, beforeSend: () => signal.throwIfAborted() });
+    }
+    // Legacy callers retain the existing SSH timeout and explicit overrides.
     const timeoutMs = timeBudgetMs + 15_000;
     const options = connection.commandTimeoutMs === undefined && timeoutMs > 30_000 ? { timeoutMs } : undefined;
     return this.remote.call(action, { ...scoped, scanBudgetBytes, scanBudgetMs: timeBudgetMs }, options);

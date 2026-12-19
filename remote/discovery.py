@@ -156,7 +156,21 @@ def limits(request):
     return limit
 
 
-def iter_paths(root, recursive, include_hidden=True, respect_gitignore=False):
+def directory_entries(directory, budget):
+    """Check while enumerating, not just after sorting a wide directory."""
+    entries = []
+    with os.scandir(str(directory)) as scanner:
+        for entry in scanner:
+            if budget is not None:
+                budget.check_time()
+            entries.append(entry)
+    entries.sort(key=lambda entry: entry.name)
+    if budget is not None:
+        budget.check_time()
+    return entries
+
+
+def iter_paths(root, recursive, include_hidden=True, respect_gitignore=False, budget=None):
     """Shared candidate filter for search and find: one sorted entry list.
 
     Always prunes .git, drops dot-prefixed entries when include_hidden is off,
@@ -171,11 +185,12 @@ def iter_paths(root, recursive, include_hidden=True, respect_gitignore=False):
         if ignore is not None:
             ignore.enter(directory, relative)
         try:
-            with os.scandir(str(directory)) as scanner:
-                entries = sorted(scanner, key=lambda entry: entry.name)
+            entries = directory_entries(directory, budget)
         except OSError:
             return
         for entry in entries:
+            if budget is not None:
+                budget.check_time()
             name = entry.name
             if name == '.git' or (name.startswith('.') and not include_hidden):
                 continue
@@ -222,11 +237,12 @@ def stream_paths(root, include_hidden=True, respect_gitignore=False,
 
     def push_children(directory, relative, layers):
         try:
-            with os.scandir(str(directory)) as scanner:
-                entries = sorted(scanner, key=lambda entry: entry.name)
+            entries = directory_entries(directory, budget)
         except OSError:
             return
         for entry in entries:
+            if budget is not None:
+                budget.check_time()
             name = entry.name
             if name == '.git' or (name.startswith('.') and not include_hidden):
                 continue
@@ -577,10 +593,11 @@ def external_scan(binary, needle_text, feeder, sink, units, current, budget):
                 halt('time')
             if not writing and selector.get_map():
                 if drained_deadline is None:
-                    drained_deadline = now + 10.0
-                elif now >= drained_deadline:
+                    drained_deadline = min(now + 10.0, budget.deadline)
+                if now >= drained_deadline:
                     process.kill()
                     killed = True
+                    break
             if not writing and not selector.get_map() and not send:
                 break
     finally:
@@ -591,11 +608,12 @@ def external_scan(binary, needle_text, feeder, sink, units, current, budget):
             except OSError:
                 pass
         try:
-            returncode = process.wait(timeout=2.0)
+            returncode = process.wait(timeout=max(0, min(2.0, budget.deadline - time.monotonic())))
         except subprocess.TimeoutExpired:
             process.kill()
+            killed = True
             returncode = process.wait()
-    if pending_exception is not None:
+    if pending_exception is not None and not (killed and isinstance(pending_exception, BudgetStop)):
         raise pending_exception
     if (returncode > 1 or returncode < 0) and not killed:
         raise BackendFailure(stderr_tail.decode('utf8', 'replace')[-200:])
@@ -635,6 +653,12 @@ def scan_budget_seconds(request):
     return milliseconds / 1000.0 if remainder else seconds
 
 
+def page_budget(request, byte_limit, seconds):
+    # The host response cap is independent of the configured cursor identity.
+    cap = bounded_number(request, 'hostBudgetMs', 60000, 1000, 60000)
+    return Budget(byte_limit, min(seconds, cap / 1000.0))
+
+
 def file_version(path):
     try:
         return hashlib.sha256(json.dumps(metadata(path.stat())).encode('utf8')).hexdigest()
@@ -652,9 +676,9 @@ def resume_point(units, state, kept_hit, rejected_hit, matches, mark, killed=Fal
     The anchor is the last produced hit, kept or rejected: rewind to the block
     (or oversized line start) that produced it so nothing accepted-then-
     dropped is lost; kept hits filter duplicates by line number on rescan.
-    Without any produced hit, continue at the exact scanned position. After a
-    killed drain the scanned position is not trustworthy (output was cut), so
-    rewind to the last fed unit instead.
+    Without any produced hit, continue at the exact scanned position. A
+    killed backend may have buffered all output, so replay from the first
+    unconfirmed unit instead of skipping earlier blocks.
     """
     anchor = kept_hit if kept_hit['line'] else rejected_hit
     if anchor['line']:
@@ -671,8 +695,9 @@ def resume_point(units, state, kept_hit, rejected_hit, matches, mark, killed=Fal
         return {'byteOffset': unit['file_byte'], 'line': unit['file_line'],
                 'lastLine': kept_hit['line']}
     if killed and units:
-        last = units[-1]
-        return {'byteOffset': last['file_byte'], 'line': last['file_line'], 'lastLine': 0}
+        first = units[0]
+        return {'byteOffset': first['line_start'] if first['long'] else first['file_byte'],
+                'line': first['file_line'], 'lastLine': 0}
     return {'byteOffset': state['file_byte'], 'line': state['file_line'], 'lastLine': 0}
 
 
@@ -713,19 +738,37 @@ def file_search(service, root, request):
     if any(part == '.git' for part in root.parts):
         raise AgentError('PATH_NOT_ALLOWED', 'The .git directory is always excluded from search')
 
-    files = [path for path in iter_paths(root, True, include_hidden, respect_gitignore)
-             if not path.is_symlink() and path.is_file()
-             and fnmatch.fnmatch(path.name, file_pattern)]
-    listing_digest = hashlib.sha256(
-        json.dumps([str(path) for path in files]).encode('utf8')).hexdigest()
+    budget = page_budget(request, budget_bytes, budget_seconds)
     binding = [str(service.workspace), service.session, str(root), 'file_search', pattern,
-               file_pattern, include_hidden, respect_gitignore, budget_bytes, budget_seconds,
-               listing_digest]
+               file_pattern, include_hidden, respect_gitignore, budget_bytes, budget_seconds]
+    incoming = request.get('cursor')
+    skipped = {'binary': 0, 'encoding': 0, 'io': 0}
+    # Before a complete listing exists we can only restart enumeration. Bind
+    # this cursor to the request, never to a partial directory snapshot.
+    restart = {'v': 1, 'restart': hashlib.sha256(json.dumps(binding).encode('utf8')).hexdigest()}
+    try:
+        files = []
+        for path in iter_paths(root, True, include_hidden, respect_gitignore, budget):
+            budget.check_time()
+            if not fnmatch.fnmatch(path.name, file_pattern):
+                continue
+            try:
+                if stat.S_ISREG(path.lstat().st_mode):
+                    files.append(path)
+            except FileNotFoundError:
+                continue
+        listing_digest = hashlib.sha256(
+            json.dumps([str(path) for path in files]).encode('utf8')).hexdigest()
+        budget.check_time()
+    except BudgetStop:
+        if incoming:
+            raise AgentError('SCAN_TIME_LIMIT', 'Cannot finish enumeration; narrow the search directory')
+        return partial_result([], 'SCAN_TIME_LIMIT', restart, 'python-literal', 0, 0, skipped, 0)
+    binding.append(listing_digest)
     query = hashlib.sha256(json.dumps(binding, sort_keys=True).encode('utf8')).hexdigest()
 
     start_index, resume = 0, None
-    incoming = request.get('cursor')
-    if incoming:
+    if incoming and incoming != encode_cursor(restart):
         try:
             cursor = json.loads(base64.b64decode(incoming, validate=True).decode('utf8'))
             if cursor.get('v') != 1 or cursor.get('query') != query:
@@ -746,10 +789,8 @@ def file_search(service, root, request):
     primary = available_search_backends()
     primary_name = primary[0][0] if primary else None
     primary_binary = primary[0][1] if primary else None
-    budget = Budget(budget_bytes, budget_seconds)
     matches = []
     page = {'output': 0}
-    skipped = {'binary': 0, 'encoding': 0, 'io': 0}
     counters = {'scanned': 0, 'fallback': 0, 'backend_failures': 0, 'external_used': 0}
 
     def make_sink(path, last_line):
@@ -872,6 +913,11 @@ def file_search(service, root, request):
             continue
         position = resume_point(result['units'], result['state'], result['kept'], result['rejected'],
                                 matches, mark, result.get('killed', False))
+        if result['outcome'] == 'time' and resume is not None and index == start_index \
+                and position['byteOffset'] == start_byte and position['lastLine'] <= last_line:
+            # A stalled backend can repeatedly return the same anchor or
+            # forget the previous line cutoff. Neither is safe to replay.
+            raise AgentError('SCAN_TIME_LIMIT', 'Search made no progress; narrow the search or check the backend')
         cursor = {'v': 1, 'query': query, 'next': index,
                   'resume': dict(position, path=str(path), version=file_version(path))}
         reason = {'page': 'RESULT_LIMIT', 'bytes': 'SCAN_BYTE_LIMIT',
@@ -949,7 +995,7 @@ def rg_list(binary, root, budget):
     return sorted((Path(line.decode('utf8', 'surrogateescape')) for line in lines), key=str)
 
 
-def filter_rg_lines(root, lines, include_hidden, respect_gitignore):
+def filter_rg_lines(root, lines, include_hidden, respect_gitignore, budget):
     """Apply the shared candidate filter to sorted `rg --files` paths.
 
     rg enumerated with its implicit filtering disabled, so hidden and ignored
@@ -965,6 +1011,7 @@ def filter_rg_lines(root, lines, include_hidden, respect_gitignore):
     if ignore is not None:
         ignore.enter(root, [])
     for line in lines:
+        budget.check_time()
         try:
             parts = line.relative_to(root).parts
         except ValueError:
@@ -1048,20 +1095,17 @@ def file_find(service, root, request):
         except (ValueError, KeyError, TypeError):
             raise AgentError('STALE_CURSOR', 'Query or directory changed; restart the search')
 
-    budget = Budget(budget_bytes, budget_seconds)
+    budget = page_budget(request, budget_bytes, budget_seconds)
     rg_binary = shutil.which('rg')
     stream = None
     engine = 'python-walk'
     if rg_binary is not None:
         try:
             files = filter_rg_lines(root, rg_list(rg_binary, root, budget),
-                                    include_hidden, respect_gitignore)
+                                    include_hidden, respect_gitignore, budget)
         except BudgetStop:
-            # rg --files enumeration is eager and shares the page's time
-            # budget: exhausting it before any candidate was considered is a
-            # normal budget stop (empty partial page, cursor unchanged from
-            # the request), not a helper error. It must not reach the
-            # BackendFailure fallback either -- a timeout is not a crash.
+            if incoming:
+                raise AgentError('SCAN_TIME_LIMIT', 'Cannot finish enumeration; narrow the search directory')
             return {'entries': [], 'nextCursor': encode_cursor({'v': 2, 'q': query, 'after': after}),
                     'truncated': True, 'totalEntries': None, 'engine': 'ripgrep-files',
                     'reason': 'SCAN_TIME_LIMIT'}
@@ -1139,7 +1183,7 @@ def file_find(service, root, request):
         # every retry re-enumerates and times out the same way, so the query
         # could never finish. Fail explicitly instead. First pages (no
         # cursor) keep the plain partial semantics.
-        if last == after and after is not None:
+        if last == after and incoming:
             raise AgentError('SCAN_TIME_LIMIT',
                              'Time budget exhausted before advancing past already returned '
                              'entries; narrow the search directory')

@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { SERVER_CONFIG } from "../config/server.js";
 import { createWorkspaceRuntime } from "../services/workspace-runtime.js";
+import type { TaskStartOptions } from "../services/task-service.js";
 import { loadWorkspaceConfig, type WorkspaceConfig } from "../config/workspace.js";
 import { WaitServiceRuntimeCache } from "../services/wait-service-task-runtime.js";
 import {
@@ -79,7 +80,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
 }: PluginWorkspaceToolOptions = {}): { close(): Promise<void> } {
   const runtimeCache = new WaitServiceRuntimeCache(async (path, snapshot) => {
     const runtime = await createWorkspaceRuntime(snapshot ?? path, { isolated: true });
-    return { ...createWorkspaceContext(runtime), config: runtime.config, close: () => runtime.close() };
+    return { ...createWorkspaceContext(runtime), config: runtime.config };
   });
   let active = 0;
   const release = () => {
@@ -149,11 +150,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     maxOutputBytes: z.number().int().positive().optional().describe("Remote output cap in bytes"),
     ...(!hostSession && { sessionId }),
   });
-  server.registerTool("remote_bash", {
-    description: "Start a persistent remote command (primary command entry). Returns jobId immediately; completion is delivered by the shared wait service and plugin wake. Read with remote_output/remote_status, then remote_ack; remote_wait is short observation (<=10s) only.",
-    inputSchema: remoteBashSchema,
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-  }, async (input: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
+  const startBash = async (input: Record<string, any>, extra: WorkspaceToolRequestExtra, start: TaskStartOptions) => {
     let context: WorkspaceToolContext | undefined;
     try {
       const discovery = await discoverBindings(extra);
@@ -172,7 +169,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         env: input.env ?? {},
         executionTimeoutMs: input.executionTimeoutMs,
         maxOutputBytes: input.maxOutputBytes,
-      }).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent));
+      }, start).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent));
       let registration: Record<string, unknown>;
       let warning: string | undefined;
       const registrationId = taskObservationRegistrationId(context.runtime.config.workspaceId, record.jobId);
@@ -255,6 +252,33 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     } finally {
       context?.release?.();
     }
+  };
+
+  server.registerTool("remote_bash", {
+    description: "Start a persistent remote command (primary command entry). Returns jobId immediately; completion is delivered by the shared wait service and plugin wake. Read with remote_output/remote_status, then remote_ack; remote_wait is short observation (<=10s) only.",
+    inputSchema: remoteBashSchema,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+  }, async (input: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
+    // Bound the complete foreground call, including discovery, cold SSH setup
+    // and service handoff. The original operation retains its runtime lease
+    // and finishes recording any late startup receipt and inbox registration.
+    const deadline = AbortSignal.timeout(25_000);
+    const signal = extra?.signal ? AbortSignal.any([extra.signal, deadline]) : deadline;
+    let dispatched: string | undefined;
+    const stopped = () => toolFailure(dispatched
+      ? Object.assign(new RemoteAgentError("START_UNCONFIRMED",
+        "Launch sent; check remote_status with this jobId. Do not rerun the command."), { jobId: dispatched })
+      : new RemoteAgentError("START_NOT_SENT", "Request ended before task_start; no execution was requested"), input);
+    if (signal.aborted) return stopped();
+    let stop!: () => void;
+    const interrupted = new Promise<ReturnType<typeof stopped>>(resolve => { stop = () => resolve(stopped()); });
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      return await Promise.race([
+        startBash(input, extra, { signal, onDispatch: id => { dispatched = id; } }),
+        interrupted,
+      ]);
+    } finally { signal.removeEventListener("abort", stop); }
   });
 
   const remoteServiceSchema = z.strictObject({
