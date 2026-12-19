@@ -1,10 +1,15 @@
-import { readFile, realpath, stat } from "node:fs/promises";
+import { once } from "node:events";
+import { createServer } from "node:net";
+import { z } from "zod";
+import { codexMigrationStore } from "./codex-identity.js";
+import { sameOrigin, taskOriginFor } from "./task-origin.js";
+import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { bindingNamePattern, profileSchema, serverNameForWorkspaceId } from "../config/workspace.js";
+import { loadWorkspaceConfig, bindingNamePattern, profileSchema, serverNameForWorkspaceId } from "../config/workspace.js";
 import { hookArgv, ownsProfile } from "./client-hooks.js";
 import { generatedCodexBlock, inspectCodexBlock, parseCodexConfig, parseCodexHooks } from "./codex-integration.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
-import { checkIntegrationPath, revisionOf } from "./workspace-setup.js";
+import { bindingPending, checkIntegrationPath, revisionOf, writeAtomic } from "./workspace-setup.js";
 
 const events = ["UserPromptSubmit", "SessionStart"] as const;
 type Event = typeof events[number];
@@ -83,13 +88,17 @@ async function classifyHook(hook: unknown, event: Event, profilePath: string) {
   return await ownsProfile(hook, profilePath, "hook") ? "owned" : "conflict";
 }
 
-/** Local inventory only. Do not load the referenced SSH library, user configuration or task state. */
-export async function previewCodexMigration(localRoot: string, bindingName?: string) {
+async function projectDirectory(localRoot: string, bindingName?: string) {
   if (bindingName !== undefined && !bindingNamePattern.test(bindingName)) {
     throw new RemoteAgentError("SETUP_INVALID_BINDING", "Invalid project binding name");
   }
   const root = isAbsolute(localRoot) && await realpath(localRoot).catch(() => undefined);
   if (!root || !(await stat(root)).isDirectory()) throw new RemoteAgentError("SETUP_INVALID_PATH", "Use an absolute existing project directory");
+  return root;
+}
+
+/** Local inventory only. Do not load the referenced SSH library, user configuration or task state. */
+async function inspectMigration(root: string, bindingName?: string) {
   const profilePath = join(root, bindingName ? `.ssh-mcp-workspace.${bindingName}.json` : ".ssh-mcp-workspace.json");
   const configPath = join(root, ".codex/config.toml");
   const hooksPath = join(root, ".codex/hooks.json");
@@ -145,15 +154,233 @@ export async function previewCodexMigration(localRoot: string, bindingName?: str
   // ends of the proposed switch, even for older profiles with no explicit mode.
   const revision = revisionOf(JSON.stringify(["migrate_codex", root, profilePath, currentMode, modeChange,
     content, configPath, original, hooksPath, originalHooks]));
-  return {
+  const preview = {
     status: "migration_preview" as const, localRoot: root, bindingName: bindingName ?? null, profilePath,
     exists: !!profile, currentMode, modeChange, configPath, hooksPath, revision,
     wouldRemove: { mcpServers, hooks: {
       UserPromptSubmit: hookGroupIndices.UserPromptSubmit.length, SessionStart: hookGroupIndices.SessionStart.length,
     } },
     hookGroupIndices, conflicts, kept,
-    backup: "Before switching, protect original copies of the binding and affected project files, recording missing files.",
-    rollback: "Recheck for subsequent edits before restoring. Restore originals and the previous mode; never overwrite user changes.",
-    instructions: "Read-only preview; no SSH or file changes. Indices are zero-based. Resolve conflicts before switching. Check global manual registrations for duplicates yourself.",
+    backup: "Before switching, original copies and missing-file markers are saved privately under CODEX_HOME/ssh-mcp-pretool-v1-*/ (recovery.backupFile).",
+    rollback: "After switching or interruption, preview again and request migration=rollback (CLI --rollback) with the current revision to restore originals in the same CODEX_HOME. Later edits require manual review.",
+    instructions: "Read-only preview; no SSH or file changes. Indices are zero-based. Resolve conflicts before switching. Check global manual registrations for duplicates yourself. Stop old project writers and settle unacknowledged work. Run plugin remote_bindings in this project. Only after approval pass migration=apply (CLI --apply) plus this revision within two minutes.",
   };
+  return { preview, original, originalHooks, content };
+}
+
+/** Files are always addressed by the reviewed project, never by paths from
+ * the backup. null means absent. No step creates a missing project file. */
+const image = z.tuple([z.string().nullable(), z.string().nullable(), z.string()]);
+type Image = z.infer<typeof image>;
+const journal = z.object({
+  version: z.literal(1), profilePath: z.string(), before: image, after: image,
+  phase: z.enum(["prepared", "committed", "restoring", "restored"]),
+}).strict();
+type Journal = z.infer<typeof journal>;
+type Plan = Awaited<ReturnType<typeof inspectMigration>>;
+
+function conflict(message: string): never {
+  throw new RemoteAgentError("SETUP_CONFLICT", message);
+}
+
+function manual(): never {
+  return conflict("Configuration or backup changed. Stop all writers; manually compare the protected originals with the profile, config.toml and hooks.json before restoring. Never overwrite new edits.");
+}
+
+function preimage({ original, originalHooks, content }: Plan): Image {
+  if (content === undefined) return manual();
+  return [original ?? null, originalHooks ?? null, content];
+}
+
+async function postimage(plan: Plan): Promise<Image> {
+  const { preview } = plan;
+  const [server] = preview.wouldRemove.mcpServers;
+  const [toml, raw, profile] = preimage(plan);
+  const config = server ? (await inspectCodexBlock(toml!, parseCodexConfig(toml!).parsed,
+    server, preview.profilePath, false)).base : toml;
+  let hooks = raw;
+  if (events.some(event => preview.hookGroupIndices[event].length)) {
+    const data = parseCodexHooks(raw!);
+    for (const event of events) {
+      const selected = new Set(preview.hookGroupIndices[event]);
+      if (selected.size) data.hooks[event] = data.hooks[event].filter((_: unknown, index: number) => !selected.has(index));
+    }
+    hooks = JSON.stringify(data, null, 2) + "\n";
+  }
+  return [config, hooks, JSON.stringify({ ...JSON.parse(profile), codexIntegration: "plugin" }, null, 2) + "\n"];
+}
+
+async function checkContinuity(profilePath: string) {
+  const config = await loadWorkspaceConfig(profilePath);
+  const { tasks, transfers, pendingTasks, pendingTransfers } = await bindingPending(config);
+  // ZCode's scoped records still route to exactly the same host, binding
+  // and session. Legacy Codex records have no trusted origin; never adopt
+  // them, or strand plugin work by rolling back to the project entry.
+  const unchanged = config.clients.includes("zcode") ? await taskOriginFor(config, "zcode") : undefined;
+  if (tasks.registryIssues.length || transfers.transferRegistryIssues.length ||
+      [...pendingTasks, ...pendingTransfers].some(item => !unchanged || !sameOrigin(item.origin, unchanged))) {
+    throw new RemoteAgentError("SETUP_PENDING_OPERATIONS",
+      "Cannot prove task or transfer continuity. Recover and acknowledge outstanding results in their original sessions, resolve damaged registrations, then retry.");
+  }
+}
+
+// Kernel-owned names survive neither crashes nor process exit. Use the same
+// project lock for every binding: both Codex files are shared.
+async function lockProject(root: string) {
+  const { dev, ino } = await stat(root, { bigint: true });
+  if (!ino) return conflict("Project filesystem identity unavailable");
+  const name = "ssh-mcp-codex-migrate-" + dev + "-" + ino;
+  const endpoint = process.platform === "win32" ? "\\\\.\\pipe\\" + name : "\0" + name;
+  const server = createServer(socket => socket.destroy());
+  try {
+    server.listen(endpoint);
+    await once(server, "listening");
+  } catch {
+    return conflict("Cannot acquire the migration lock. Wait for other migrations to finish before retrying.");
+  }
+  return () => new Promise<void>(resolve => server.close(() => resolve()));
+}
+
+function parseJournal(raw: string, profilePath?: string) {
+  try {
+    const record = journal.parse(JSON.parse(raw));
+    if (profilePath && record.profilePath !== profilePath) return manual();
+    return record;
+  } catch { return manual(); }
+}
+
+async function readBackup(preview: Plan["preview"], mode: "preview" | "apply" | "rollback") {
+  const { dir, key } = await codexMigrationStore(preview.localRoot, mode);
+  const backup = join(dir, key + "." + revisionOf(preview.profilePath) + ".migration.json");
+  // A previous process may have died after only one shared file switched.
+  // Do not invalidate its recovery images by switching a sibling binding.
+  if (mode !== "preview") {
+    for (const name of await readdir(dir)) {
+      const sibling = join(dir, name);
+      if (sibling === backup || !name.startsWith(key + ".") || !name.endsWith(".migration.json")) continue;
+      const record = parseJournal(await readSnapshot(dir, sibling) ?? "");
+      if (record.phase === "prepared" || record.phase === "restoring") {
+        return conflict("Another binding has an interrupted migration. Preview that binding and request rollback before switching any other binding.");
+      }
+    }
+  }
+  const raw = await readSnapshot(dir, backup);
+  const prior = raw === undefined ? undefined : parseJournal(raw, preview.profilePath);
+  return { dir, backup, raw, prior };
+}
+
+function canRestore(actual: (string | null)[], record: Journal) {
+  return actual.every((value, i) => value === record.after[i] ||
+    (record.phase !== "committed" && value === record.before[i]));
+}
+
+async function changeFiles(plan: Plan, migration: "apply" | "rollback") {
+  const { preview } = plan;
+  const { localRoot: root, profilePath, configPath, hooksPath } = preview;
+  if (migration === "apply" && (!preview.modeChange || preview.conflicts.length)) {
+    return conflict("This binding cannot be switched: preview again and resolve ownership conflicts or check its current mode.");
+  }
+  const store = await readBackup(preview, migration);
+  const { dir, backup, prior } = store;
+  let raw = store.raw;
+  const paths = [configPath, hooksPath, profilePath];
+  async function save(record: Journal) {
+    const next = JSON.stringify(record);
+    await writeAtomic(backup, next, raw, dir);
+    raw = next;
+  }
+
+  async function verify(expected: Image) {
+    for (const [i, path] of paths.entries()) {
+      if ((await readSnapshot(root, path) ?? null) !== expected[i]) return manual();
+    }
+  }
+
+  // Always recheck the complete set before each replacement, in addition to
+  // the per-file compare immediately before atomic rename. Mode switches last.
+  async function replace(current: Image, target: Image) {
+    const expected: Image = [...current];
+    for (const [i, path] of paths.entries()) {
+      if (expected[i] === target[i]) continue;
+      if (target[i] === null || expected[i] === null) return manual();
+      await verify(expected);
+      await writeAtomic(path, target[i]!, expected[i]!, root);
+      expected[i] = target[i]!;
+    }
+    await verify(target);
+  }
+
+  async function restore(record: Journal) {
+    const actual = await Promise.all(paths.map(async path => await readSnapshot(root, path) ?? null));
+    if (!canRestore(actual, record)) return manual();
+    await save({ ...record, phase: "restoring" });
+    await replace(image.parse(actual), record.before);
+    await save({ ...record, phase: "restored" });
+  }
+
+  if (migration === "rollback") {
+    if (!prior || prior.phase === "restored") return conflict("No active migration backup in this CODEX_HOME for the selected binding.");
+    const current = preimage(plan);
+    if (!canRestore(current, prior)) return manual();
+    await checkContinuity(profilePath);
+    await verify(current);
+    await restore(prior);
+    return { status: "migration_rolled_back", profilePath };
+  }
+
+  if (prior && prior.phase !== "restored") {
+    return conflict("A migration backup is active. Preview again, then request rollback with its current revision before retrying.");
+  }
+  await checkContinuity(profilePath);
+  const record: Journal = { version: 1, profilePath, phase: "prepared", before: preimage(plan), after: await postimage(plan) };
+  await verify(record.before);
+  await save(record);
+  try {
+    await replace(record.before, record.after);
+    await checkContinuity(profilePath);
+    const { preview: next } = await inspectMigration(root, preview.bindingName ?? undefined);
+    await verify(record.after);
+    await save({ ...record, phase: "committed" });
+    return { status: "migration_applied", profilePath, rollbackRevision: next.revision,
+      instructions: "Restart project sessions. To undo, preview again and request rollback with that revision in the same CODEX_HOME." };
+  } catch (error) {
+    try { await restore(record); }
+    catch {
+      throw new RemoteAgentError("SETUP_ROLLBACK_INCOMPLETE",
+        "Migration interrupted. Stop other writers, preview again and request rollback with the current revision. Manually reconcile any later edits first.");
+    }
+    throw error;
+  }
+}
+
+export async function previewCodexMigration(localRoot: string, bindingName?: string) {
+  const plan = await inspectMigration(await projectDirectory(localRoot, bindingName), bindingName);
+  const { preview } = plan;
+  // A read-only preview still works if Codex is not installed. Only expose
+  // recovery metadata, never even fragments of the protected originals.
+  try {
+    const { prior, backup } = await readBackup(preview, "preview");
+    if (prior && prior.phase !== "restored") {
+      return { ...preview, recovery: { phase: prior.phase, backupFile: basename(backup),
+        manualReview: !preview.exists || !canRestore(preimage(plan), prior) } };
+    }
+  } catch {
+    return { ...preview, recovery: { phase: "unavailable", manualReview: true } };
+  }
+  return preview;
+}
+
+export async function migrateCodexProject(localRoot: string, bindingName?: string, migration?: "apply" | "rollback", revision?: string) {
+  if (migration === undefined && revision === undefined) return previewCodexMigration(localRoot, bindingName);
+  if (migration !== "apply" && migration !== "rollback") return conflict("Explicit migration=apply or rollback required with revision");
+  if (!revision) throw new RemoteAgentError("SETUP_REVISION_REQUIRED", "Preview again and confirm with the current revision");
+  const root = await projectDirectory(localRoot, bindingName);
+  const release = await lockProject(root);
+  try {
+    const plan = await inspectMigration(root, bindingName);
+    if (plan.preview.revision !== revision) return conflict("Stale migration revision; preview again before applying or rolling back.");
+    return await changeFiles(plan, migration);
+  } finally {
+    await release();
+  }
 }

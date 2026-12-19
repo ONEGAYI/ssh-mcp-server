@@ -825,11 +825,16 @@ const removalOffline = {
 
 /** Binding-level (every session) unacknowledged work, read offline from the
  * local registries exactly like recovery discovery. */
-async function removalPending(config: WorkspaceConfig): Promise<RemovalPending> {
+export async function bindingPending(config: WorkspaceConfig) {
   const tasks = new TaskService(removalOffline, config.localStateDir, config.identity);
   const transfers = new TransferService(removalOffline, config, removalOffline);
   const pendingTasks = await tasks.pendingAcross();
-  const pendingTransfers = await transfers.pendingAcross();
+  const pendingTransfers = await transfers.pendingAcross(true);
+  return { tasks, transfers, pendingTasks, pendingTransfers };
+}
+
+async function removalPending(config: WorkspaceConfig): Promise<RemovalPending> {
+  const { tasks, transfers, pendingTasks, pendingTransfers } = await bindingPending(config);
   return {
     tasks: pendingTasks.map(task => task.jobId),
     transfers: pendingTransfers.map(transfer => transfer.transferId),

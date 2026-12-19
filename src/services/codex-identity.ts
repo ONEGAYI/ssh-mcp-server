@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, lstat, mkdir, readFile, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { z } from "zod";
@@ -113,7 +113,7 @@ async function read(path: string) {
   }
 }
 
-async function replace(path: string, records: z.infer<typeof pending>) {
+async function replace(path: string, records: z.infer<typeof pending> | { root: string; id: string; issued: number; pid: number }) {
   const temp = path + "." + randomUUID();
   try {
     await writeFile(temp, JSON.stringify(records), { flag: "wx", mode: 0o600 });
@@ -235,6 +235,41 @@ export async function claimCodexCall(tool: string, meta: unknown) {
     } else {
       checkPin(prior, current);
     }
+    // Only the plugin's paired binding probe can attest the deployment.
+    // This also lets the separate CLI check availability without trusting
+    // a project marker or a caller-provided "plugin installed" flag.
+    if (tool === "remote_bindings") {
+      await replace(join(dirname(pin), digest(current.id) + ".probe"),
+        { ...current, issued: Date.now(), pid: process.pid });
+    }
     return { workspaceRoot: current.root, sessionId: threadId };
   });
+}
+
+export async function codexMigrationStore(root: string, mode: "preview" | "apply" | "rollback") {
+  const current = await directory(root);
+  try {
+    const home = await trustedCodexHome();
+    const sub = relative(current.root, home);
+    if (!isAbsolute(sub) && sub !== ".." && !sub.startsWith(".." + sep)) throw unavailable();
+    const dir = await privateDir(home, false);
+    const key = digest(current.id);
+    if (mode === "preview") return { dir, key };
+    if (mode === "apply") {
+      const path = join(dir, key + ".probe");
+      if (!(await lstat(path)).isFile()) throw unavailable();
+      const probe = JSON.parse((await read(path)) ?? "null");
+      const age = Date.now() - probe.issued;
+      if (probe.id !== current.id || probe.root !== current.root ||
+          !Number.isSafeInteger(probe.issued) || age < 0 || age >= TTL ||
+          !Number.isSafeInteger(probe.pid) || probe.pid < 1) throw unavailable();
+      process.kill(probe.pid, 0);
+    }
+    // Reapply the private ACL before storing any originals.
+    return { dir: await privateDir(home), key };
+  } catch {
+    if (mode !== "apply") throw unavailable();
+    throw new RemoteAgentError("CODEX_PLUGIN_REQUIRED",
+      "Run the Codex plugin remote_bindings in this project and retry within two minutes with the same CODEX_HOME and plugin process running.");
+  }
 }
