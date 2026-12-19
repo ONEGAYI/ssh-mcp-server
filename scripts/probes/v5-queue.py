@@ -335,6 +335,40 @@ def run_preset(owner, args, root, env, httpd, tid, first):
     return dict(report, control_completed=len(completed), same_text_manual_excluded=first not in closed)
 
 
+def run_service(owner, root, env, httpd, cli, tid, first):
+    script = Path(__file__).resolve().with_name("v5-service.mjs")
+    with sp.Popen([shutil.which("node"), str(script), cli, tid], env=env, cwd=root,
+                  stdout=sp.PIPE, text=True) as service:
+        try:
+            end = time.monotonic() + 25
+            while not (root / "queued").exists():
+                assert service.poll() is None and time.monotonic() < end, "No initial queue"
+                time.sleep(.05)
+            httpd.release.set()
+            assert httpd.second.wait(15)
+            time.sleep(1.5)
+            httpd.finish.set()
+            output, _ = service.communicate(timeout=45)
+            assert service.returncode == 0
+            report = json.loads(output)
+            assert report["batches"] == [2, 1] and report["restarted"]
+            completed = []
+            while len(completed) < 3:
+                msg = owner.next()
+                if msg.get("method") == "turn/completed":
+                    assert msg["params"]["threadId"] == tid
+                    turn = msg["params"]["turn"]
+                    assert turn["status"] == "completed"
+                    completed.append(turn["id"])
+            assert completed[0] == first and len(set(completed)) == 3
+            return dict(report, control_completed=len(completed))
+        finally:
+            httpd.release.set()
+            httpd.finish.set()
+            if service.poll() is None:
+                service.kill()
+
+
 def run(root, httpd):
     home, workspace = root / "home", root / "workspace"
     home.mkdir()
@@ -368,6 +402,10 @@ def run(root, httpd):
             assert str(UUID(tid)) == tid
             first = client.call("turn/start", threadId=tid, input=[dict(type="text", text=PROMPT)])["turn"]["id"]
             assert httpd.started.wait(8)
+            if case == "service":
+                report = run_service(client, root, env, httpd, cli, tid, first)
+                print(json.dumps(dict(report, version=version)))
+                return
             if case == "preset":
                 report = run_preset(client, args, root, env, httpd, tid, first)
                 print(json.dumps(dict(report, version=version)))
@@ -400,7 +438,7 @@ def run(root, httpd):
 
 
 if __name__ == "__main__":
-    modes = ("queue-hook", "complete", "delete", "reuse", "interrupt", "crash", "preset")
+    modes = ("queue-hook", "complete", "delete", "reuse", "interrupt", "crash", "preset", "service")
     if not __debug__ or len(sys.argv) != 2 or sys.argv[1] not in modes:
         raise SystemExit("Use -I -B, not -O; select " + "|".join(modes))
     with tempfile.TemporaryDirectory(prefix="v5q-") as td, \

@@ -1,5 +1,6 @@
 import { originMatchesBinding, sameOrigin, originInScope, type TaskOrigin } from "./task-origin.js";
 import { createHash } from "node:crypto";
+import { CodexWakeDriver, type CodexWakeOptions } from "./wait-service-codex.js";
 import { readFile } from "node:fs/promises";
 import { StateFileIndex } from "./local-state-index.js";
 import { join, resolve } from "node:path";
@@ -82,6 +83,7 @@ export interface ObservationRuntime {
 export type ObservationRuntimeFactory = (profilePath: string) => Promise<ObservationRuntime>;
 
 export interface TaskObservationOptions {
+  codexWake?: CodexWakeOptions;
   stateDir?: string;
   clock?: ObservationClock;
   pollIntervalMs?: number;
@@ -255,10 +257,12 @@ export class TaskObservationEngine {
   private running = false;
   private stopping = false;
   private maintenanceInFlight = false;
+  private readonly codexWake: CodexWakeDriver;
 
   constructor(options: TaskObservationOptions = {}) {
     this.paths = waitServicePaths(resolveWaitServiceStateDir({ stateDir: options.stateDir }));
     this.clock = options.clock ?? realObservationClock;
+    this.codexWake = new CodexWakeDriver(this.paths.stateDir, options.codexWake);
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_OBSERVATION_POLL_INTERVAL_MS;
     this.inboxScanIntervalMs = options.inboxScanIntervalMs ?? DEFAULT_OBSERVATION_INBOX_SCAN_INTERVAL_MS;
     this.retryBaseMs = options.retryBaseMs ?? DEFAULT_OBSERVATION_RETRY_BASE_MS;
@@ -384,6 +388,7 @@ export class TaskObservationEngine {
     this.clearInboxTimer();
     this.clearWindowTimer();
     for (const entry of this.entries.values()) this.clearEntryTimer(entry);
+    await this.codexWake.stop();
     if (!options.force && this.inFlightCount() > 0) {
       const timeoutMs = options.timeoutMs ?? 1000;
       let timer: NodeJS.Timeout | undefined;
@@ -434,6 +439,10 @@ export class TaskObservationEngine {
             this.recordError(`Deferred ${expired.length} expired completion event(s)`, "DELIVERY_WINDOW_EXPIRED");
           }
           await this.syncAcknowledgedEvents();
+          if (this.acceptingInbox && !this.ledgerIssues.length) {
+            void this.codexWake.tick(this.ledgerEvents).catch(() =>
+              this.recordError("Cannot verify local notification ledger", "CODEX_WAKE_UNAVAILABLE"));
+          }
           this.scheduleWindowTimer();
           if (expired.length || this.pendingEvents() !== pendingBefore) this.notifyWorkChanged();
         } finally {
@@ -811,7 +820,10 @@ export class TaskObservationEngine {
       const completedAt = completedAtIso(task, this.clock.now());
       const eventId = taskEventIdFor(runtime.config.identity, task);
       const state = task.state as CompletionEventState;
+      const target = record.origin?.host === "codex" && runtime.config.codexIntegration === "plugin"
+        ? await this.codexWake.resolve(runtime.config, record.origin, registration.sessionId) : undefined;
       const event = createCompletionEvent({
+        ...(target && { codexWake: { state: "waiting", targetId: target.targetId, observedAt: new Date().toISOString() } }),
         eventId,
         origin: record.origin,
         wakeEligible: canWakeZcode(runtime.config, record),
