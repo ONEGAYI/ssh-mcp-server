@@ -210,6 +210,34 @@ it('never sends when session is busy, archived, unreadable, ambiguous or missing
   } finally { await engine.stop(); }
 });
 
+it('keeps a slow host receipt reportable when another poll hits an unreadable ledger', async () => {
+  const clock = new ManualClock();
+  const service = createFakeService();
+  service.state.visible = [summaryEvent('sending')];
+  let accept;
+  const { ctx, calls } = createFakeContext([], {
+    sendImpl: () => new Promise(resolve => { accept = resolve; }),
+  });
+  const engine = makeEngine(ctx, service, clock);
+  try {
+    await engine.start();
+    await clock.advance(2000);
+    assert.equal(calls.sendToSession.length, 1);
+    const poll = service.client.listDeliverableEvents;
+    service.client.listDeliverableEvents = async () => {
+      throw Object.assign(new Error('ledger busy'), { code: 'EVENT_UNREADABLE' });
+    };
+    await engine.pollOnce();
+    service.client.listDeliverableEvents = poll;
+    accept({ admission: 'accepted', delivery: 'queued', operation: { sessionId: 'sess-1', commandId: 'slow' } });
+    await flushAsync();
+    assert.equal(service.state.reports[0]?.commandId, 'slow');
+    assert.equal(service.state.closed, 0);
+    await clock.advance(60000);
+    assert.equal(service.state.calls.filter(c => c.method === 'listDeliverableEvents').length, 2);
+  } finally { await engine.stop(); }
+});
+
 it('refuses active sends with an old service that cannot return durable watches', async () => {
   const clock = new ManualClock();
   const service = createFakeService();

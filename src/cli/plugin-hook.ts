@@ -426,7 +426,7 @@ function formatServiceStatusLine(status: ServiceStatusSnapshot, workFound: boole
   if (workFound) {
     return "共享等待服务：未运行（当前有待处理工作但未能确认服务启动；可用 ssh-mcp-job service ensure 重试）。";
   }
-  return "共享等待服务：未运行（当前没有待处理工作，未自动启动）。";
+  return "共享等待服务：未运行（未自动启动）。";
 }
 
 function bindingSummary(binding: WorkspaceBindingSummary) {
@@ -474,8 +474,8 @@ function buildUserPromptContext(
   done.sort((a, b) => failed(b.event) - failed(a.event) || Date.parse(b.event.completedAt) - Date.parse(a.event.completedAt));
   const issues = scan.bindings.reduce((n, b) => n + b.registryIssues.length + b.transferRegistryIssues.length,
     scan.inboxIssues.length + scan.ledgerIssues.length);
-  if (issues) lines.push(`另有 ${issues} 条登记或账本记录损坏，请检查，不能视为已完成。`);
-  if (!scan.workFound) lines.push("当前没有未确认任务、未完成观察登记或待恢复完成事件。");
+  if (issues) lines.push(`有 ${issues} 条登记或账本记录无法读取或解析，不可据此认定没有未完成任务。请用 remote_service action=list 核对。`);
+  else if (!scan.workFound) lines.push("当前没有未确认任务、未完成观察登记或待恢复完成事件。");
   if (transfers.length) {
     lines.push("传输恢复：ssh-mcp-job transfer wait --transfer-id <编号> 或 remote_upload/remote_download action=resume 接续原编号，处理终态后 action=ack；不要重复 start。");
   }

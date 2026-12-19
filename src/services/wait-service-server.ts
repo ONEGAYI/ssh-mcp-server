@@ -241,7 +241,7 @@ export class WaitService {
     retryBaseMs: number;
     retryMaxMs: number;
   };
-  private readonly deliveryOwners = new Map<string, { connection: ConnectionSession; requestId: string; backlog: Set<string> }>();
+  private readonly deliveryOwners = new Map<string, { connection: ConnectionSession; requestId: string }>();
   private readonly processStartTimeOverride?: string;
   private readonly processStartTimeQuery: ProcessStartTimeQuery;
   private readonly server: Server;
@@ -1805,7 +1805,7 @@ export class WaitService {
     claim: WaitServiceDeliveryClaimParams,
   ): Promise<WaitServiceDeliveryClaimResult> {
     await this.observer.syncClaimAcknowledgements(claim.sessionId, claim.eventIds);
-    const { claimed, backlog } = await claimCompletionEventDeliveries(claim, this.deliveryOptions());
+    const claimed = await claimCompletionEventDeliveries(claim, this.deliveryOptions());
     this.touchActivity();
     const eventIds = claimed.map(event => event.eventId);
     if (session.closed || session.socket.destroyed) {
@@ -1817,7 +1817,7 @@ export class WaitService {
       );
     } else {
       for (const eventId of eventIds) {
-        this.deliveryOwners.set(eventId, { connection: session, requestId: claim.requestId, backlog });
+        this.deliveryOwners.set(eventId, { connection: session, requestId: claim.requestId });
       }
     }
     await this.observer.reloadLedger();
@@ -1829,10 +1829,8 @@ export class WaitService {
     session: ConnectionSession,
     report: WaitServiceDeliveryReportParams,
   ): Promise<WaitServiceDeliveryReportResult> {
-    let backlog: Set<string> | undefined;
     for (const owner of this.deliveryOwners.values()) {
       if (owner.requestId !== report.requestId) continue;
-      backlog = owner.backlog;
       if (owner.connection !== session) {
         throw new WaitServiceError(
           "SERVICE_FORBIDDEN",
@@ -1840,7 +1838,7 @@ export class WaitService {
         );
       }
     }
-    const result = await reportCompletionEventDelivery(report, this.deliveryOptions(), backlog);
+    const result = await reportCompletionEventDelivery(report, this.deliveryOptions());
     this.touchActivity();
     for (const eventId of result.eventIds) {
       const owner = this.deliveryOwners.get(eventId);

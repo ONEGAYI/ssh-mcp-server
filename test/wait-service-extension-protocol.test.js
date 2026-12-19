@@ -11,6 +11,7 @@ import { connectWaitService } from '../build/services/wait-service-client.js';
 import {
   createCompletionEvent,
   getCompletionEvent,
+  markCompletionEventConfirmed,
   readCompletionEvents,
   writeCompletionEvent,
 } from '../build/services/wait-service-events.js';
@@ -132,32 +133,66 @@ async function connect(stateDir, clientType = 'extension') {
   return connectWaitService({ stateDir, clientType, requestTimeoutMs: 3000 });
 }
 
+async function failEventWrite(t, stateDir, event, action) {
+  const rename = fs.rename;
+  let failed = false;
+  const mocked = t.mock.method(fs, 'rename', async (from, to) => {
+    if (!failed && to === join(stateDir, 'events', event.eventId + '.json')) {
+      failed = true;
+      throw Object.assign(new Error('fixture ledger write failure'), { code: 'EIO' });
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(action());
+    assert.ok(failed);
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+it('finishes a partially persisted batch after disconnect only with the exact surviving receipt', async t => {
+  await withService({}, async ({ stateDir, clock }) => {
+    let client = await connect(stateDir);
+    try {
+      const first = await makeEvent(stateDir, 'batch-a', { clock });
+      const second = await makeEvent(stateDir, 'batch-b', { clock });
+      const batch = { sessionId: first.sessionId, requestId: 'partial-receipt' };
+      const wake = { ...batch, commandId: 'host-accepted' };
+      await client.beginDelivery({ ...batch, eventIds: [first.eventId, second.eventId] });
+      const later = await makeEvent(stateDir, 'after-batch', { clock });
+      await failEventWrite(t, stateDir, second, () => client.reportDelivery({ ...wake, outcome: 'accepted' }));
+      client.close();
+      await waitUntil(async () => (await getCompletionEvent(second.eventId, { stateDir })).delivery.outcome !== undefined);
+      client = await connect(stateDir);
+      assert.deepEqual((await client.listDeliverableEvents()).watches, [wake]);
+      await client.wakeProgress({ ...wake, commandId: 'wrong', status: 'completed' });
+      assert.deepEqual((await client.listDeliverableEvents()).events, []);
+      await failEventWrite(t, stateDir, second, () => client.wakeProgress({ ...wake, status: 'completed' }));
+      assert.deepEqual((await client.listDeliverableEvents()).watches, [wake]);
+      await client.wakeProgress({ ...wake, status: 'completed' });
+      assert.deepEqual((await client.listDeliverableEvents()).events.map(e => e.jobId), [later.jobId]);
+      const recovered = await getCompletionEvent(second.eventId, { stateDir });
+      assert.equal(recovered.delivery.wakeResult, 'completed');
+    } finally { client.close(); }
+  });
+});
+
 it('rolls back a partial batch claim when the second persistence fails before delivery', async t => {
   await withService({ serviceOptions: { observation: { inboxScanIntervalMs: 60000 } } }, async ({ stateDir, clock }) => {
     const a = await makeEvent(stateDir, 'first-event', { clock });
     const b = await makeEvent(stateDir, 'second-event', { clock });
     const client = await connect(stateDir);
-    const rename = fs.rename;
-    let failed = false;
-    const mocked = t.mock.method(fs, 'rename', async (from, to) => {
-      if (!failed && to === join(stateDir, 'events', b.eventId + '.json')) {
-        failed = true;
-        throw Object.assign(new Error('fixture claim failure'), { code: 'EIO' });
-      }
-      return rename(from, to);
-    });
-    syncBuiltinESMExports();
     try {
       const claim = { sessionId: a.sessionId, eventIds: [a.eventId, b.eventId], requestId: 'failed-batch' };
-      await assert.rejects(client.beginDelivery(claim));
-      assert.equal(failed, true);
+      await failEventWrite(t, stateDir, b, () => client.beginDelivery(claim));
       const after = await client.listDeliverableEvents();
       assert.equal(after.events.length, 2);
       assert.ok(after.events.every(e => e.delivery.attempts === 0));
       await client.beginDelivery({ ...claim, requestId: 'retry-batch' });
     } finally {
-      mocked.mock.restore();
-      syncBuiltinESMExports();
       client.close();
     }
   });
@@ -242,6 +277,39 @@ it('restores waiting retries when a slow send fails or its extension disconnects
         assert.equal(stored.attempts, 1);
       } finally { client.close(); }
     }
+  });
+});
+
+it('pauses polling and claims while the ledger cannot rule out a queued input', async t => {
+  await withService({}, async ({ stateDir, clock }) => {
+    const held = await makeEvent(stateDir, 'busy-file', { clock, delivery: {
+      status: 'delivered', attempts: 1, outcome: 'accepted', requestId: 'held', commandId: 'queued',
+    } });
+    const later = await makeEvent(stateDir, 'stale-poll', { clock });
+    const client = await connect(stateDir);
+    const original = fs.readFile;
+    const mocked = t.mock.method(fs, 'readFile', async (path, ...args) => {
+      if (path === join(stateDir, 'events', held.eventId + '.json')) {
+        throw Object.assign(new Error('locked by another reader'), { code: 'EBUSY' });
+      }
+      return original(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      try {
+        const claim = { sessionId: held.sessionId, eventIds: [later.eventId], requestId: 'stale-claim' };
+        await assert.rejects(client.listDeliverableEvents(), { code: 'EVENT_UNREADABLE' });
+        await assert.rejects(client.beginDelivery(claim), { code: 'EVENT_UNREADABLE' });
+        const partial = await readCompletionEvents({ stateDir });
+        assert.deepEqual(partial.events.map(e => e.jobId), [later.jobId]);
+        assert.equal(partial.issues[0].code, 'EVENT_UNREADABLE');
+      } finally {
+        mocked.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.equal((await getCompletionEvent(later.eventId, { stateDir })).delivery.attempts, 0);
+      assert.equal((await client.listDeliverableEvents()).watches[0].commandId, 'queued');
+    } finally { client.close(); }
   });
 });
 
@@ -512,6 +580,46 @@ it('lists deliverable events across sessions for extension clients only and vali
   }
 });
 
+for (const recovery of ['retry', 'restart', 'unknown']) {
+  it('replays only the original wake backlog after ' + recovery, async t => {
+    await withService({}, async ({ stateDir, clock, service }) => {
+      const trigger = await makeEvent(stateDir, 'bell', { clock });
+      const waiting = await makeEvent(stateDir, 'waiting-at-claim', { clock });
+      const batch = { sessionId: trigger.sessionId, requestId: 'snapshot' };
+      const wake = { ...batch, commandId: 'op' };
+      const receipt = { ...wake, outcome: 'accepted' };
+      let client = await connect(stateDir);
+      let restarted;
+      try {
+        await client.beginDelivery({ ...batch, eventIds: [trigger.eventId] });
+        const later = await makeEvent(stateDir, 'later', { clock });
+        if (recovery === 'unknown') {
+          await client.reportDelivery({ ...wake, outcome: 'unknown' });
+        } else {
+          await failEventWrite(t, stateDir, waiting, () => client.reportDelivery(receipt));
+        }
+        if (recovery === 'retry') {
+          assert.equal((await client.reportDelivery(receipt)).updated, 0);
+          assert.ok((await getCompletionEvent(waiting.eventId, { stateDir })).delivery.coveredAt);
+        } else {
+          client.close();
+          await service.stop({ force: true });
+          restarted = new WaitService({ stateDir, processStartTime: 'test:2', clock });
+          await restarted.start();
+          client = await connect(stateDir);
+        }
+        assert.deepEqual((await client.listDeliverableEvents()).watches, [wake]);
+        await client.wakeProgress({ ...wake, status: 'completed' });
+        assert.deepEqual((await client.listDeliverableEvents()).events.map(e => e.jobId), [later.jobId]);
+        assert.ok((await getCompletionEvent(waiting.eventId, { stateDir })).delivery.coveredAt);
+      } finally {
+        client.close();
+        await restarted?.stop({ force: true });
+      }
+    });
+  });
+}
+
 it('one accepted bell covers the accumulated backlog beyond a single IPC batch, not future events', async () => {
   await withService({}, async ({ stateDir, clock }) => {
     const trigger = await makeEvent(stateDir, 'trigger', { clock });
@@ -740,6 +848,28 @@ it('keeps the host operation independent of partial and full job acknowledgement
       assert.equal(released[0].delivery.windowStartedAt, iso(clock.now()));
       await clock.advance(60000);
       await waitUntil(async () => service.status.pendingEvents === 0);
+    } finally { client.close(); }
+  });
+});
+
+it('preserves a queued legacy operation when ACK upgrades its delivery state', async () => {
+  await withService({}, async ({ stateDir, clock }) => {
+    const wake = { sessionId: 'sess-1', requestId: 'old-request', commandId: 'still-queued' };
+    const legacy = await makeEvent(stateDir, 'legacy-queued', { clock, delivery: {
+      status: 'delivered', attempts: 1, outcome: 'accepted', queuedAt: iso(clock.now()),
+      requestId: wake.requestId, commandId: wake.commandId,
+    } });
+    const next = await makeEvent(stateDir, 'next-after-ack', { clock });
+    const client = await connect(stateDir);
+    try {
+      await markCompletionEventConfirmed(legacy.eventId, {}, { stateDir });
+      const work = await client.listDeliverableEvents();
+      assert.deepEqual(work.watches, [wake]);
+      assert.deepEqual(work.events, []);
+      await client.wakeProgress({ ...wake, status: 'completed' });
+      const ack = await markCompletionEventConfirmed(legacy.eventId, {}, { stateDir });
+      assert.equal(ack.delivery.status, 'confirmed');
+      assert.deepEqual((await client.listDeliverableEvents()).events.map(e => e.jobId), [next.jobId]);
     } finally { client.close(); }
   });
 });

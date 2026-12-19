@@ -343,6 +343,12 @@ export class ExtensionWakeEngine {
         result = await client.listDeliverableEvents();
       } catch (error) {
         if (this.stopped) return;
+        // A transient ledger read failure isn't a disconnect. Closing here
+        // would discard host receipts still in flight on this connection.
+        if (record(error) && error.code === "EVENT_UNREADABLE") {
+          this.schedulePoll();
+          return;
+        }
         this.log("warn", `Could not list deliverable events (${describeError(error)})`);
         if (this.client === client) this.handleConnectionLost(error);
         return;

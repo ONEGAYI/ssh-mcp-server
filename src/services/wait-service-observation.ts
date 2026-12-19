@@ -26,6 +26,7 @@ import {
   pausedWakeSessions,
   receiptDeadline,
   DEFAULT_CONSUME_TIMEOUT_MS,
+  completionEventIssueMessage,
   readCompletionEvents,
   summarizeCompletionEvent,
   markCompletionEventConfirmed,
@@ -475,7 +476,7 @@ export class TaskObservationEngine {
       source: "ledger" as const,
       code: issue.code,
       file: issue.file,
-      message: issue.code === "INVALID_JSON" ? "Completion event file is not valid JSON" : "Completion event file is invalid",
+      message: completionEventIssueMessage(issue),
     }));
   }
 

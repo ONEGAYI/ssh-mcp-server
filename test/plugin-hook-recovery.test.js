@@ -115,6 +115,18 @@ it('injects session, binding and new plugin workflow guidance without starting t
   });
 });
 
+it('does not tell the model there is no work when the prompt ledger scan is incomplete', async () => {
+  await withRoot('incomplete', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    const profile = await writeProfile(root);
+    const event = await writeEvent(stateDir, profile);
+    await writeFile(join(stateDir, 'events', event.eventId + '.json'), '{bad');
+    const context = assertPromptOutput(runHook('user-prompt-submit', { input: promptInput(root), env }));
+    assert.doesNotMatch(context, /当前没有未确认任务|当前没有待处理工作/);
+    assert.match(context, /不可据此认定没有未完成任务/);
+  });
+});
+
 it('reads offline without SSH even when the binding points at a live but unresponsive SSH server', async () => {
   const root = await makeRoot('plugin-hook-recovery-offline-');
   const { env, home, stateDir } = homeEnv(root);

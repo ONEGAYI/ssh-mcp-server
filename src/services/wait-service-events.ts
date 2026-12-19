@@ -88,6 +88,8 @@ export interface CompletionEvent {
   schemaVersion: 1;
   eventId: string;
   jobId: string;
+  /** Private claim-time overflow snapshot, stored once per request and never sent over IPC. */
+  wakeBacklog?: string[];
   /** False for callers whose results must not be sent to ZCode. */
   wakeEligible?: boolean;
   /** Profile workspaceId (the scope used by remote_service/service list). */
@@ -133,7 +135,12 @@ export interface CreateCompletionEventInput {
 
 export interface CompletionEventIssue {
   file: string;
-  code: "INVALID_JSON" | "INVALID_EVENT";
+  code: "INVALID_JSON" | "INVALID_EVENT" | "EVENT_UNREADABLE";
+}
+
+export function completionEventIssueMessage(issue: CompletionEventIssue): string {
+  if (issue.code === "EVENT_UNREADABLE") return "Completion event file could not be read";
+  return issue.code === "INVALID_JSON" ? "Completion event file is not valid JSON" : "Completion event file is invalid";
 }
 
 export interface CompletionEventReadResult {
@@ -177,7 +184,7 @@ export class CompletionEventStoreError extends Error {
 const EVENT_ID_PATTERN = /^[0-9a-f]{64}$/;
 const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 const EVENT_KEYS = new Set([
-  "schemaVersion", "eventId", "jobId", "workspaceId", "bindingName", "profilePath", "wakeEligible",
+  "schemaVersion", "eventId", "jobId", "workspaceId", "bindingName", "profilePath", "wakeEligible", "wakeBacklog",
   "sessionId", "intent", "commandPreview", "state", "exitCode", "reason",
   "createdAt", "completedAt", "durationMs", "outputHint", "nextAction", "delivery",
 ]);
@@ -302,9 +309,13 @@ export function parseCompletionEvent(value: unknown): CompletionEvent | undefine
   if (!nextAction) return undefined;
   const delivery = parseDelivery(value.delivery);
   if (!delivery) return undefined;
+  const backlog = value.wakeBacklog;
+  if (backlog !== undefined && (!delivery.requestId || !Array.isArray(backlog)
+    || !backlog.every(id => typeof id === "string" && EVENT_ID_PATTERN.test(id)))) return undefined;
   return {
     schemaVersion: 1,
     eventId: value.eventId,
+    ...(backlog !== undefined ? { wakeBacklog: [...backlog] } : {}),
     ...(value.wakeEligible !== undefined ? { wakeEligible: value.wakeEligible } : {}),
     jobId: value.jobId,
     workspaceId: value.workspaceId,
@@ -466,9 +477,16 @@ export async function readCompletionEvents(
     .map(entry => entry.name)
     .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   for (const file of files) {
+    let text: string;
+    try {
+      text = await readFile(join(paths.eventsDir, file), "utf8");
+    } catch {
+      issues.push({ file, code: "EVENT_UNREADABLE" });
+      continue;
+    }
     let raw: unknown;
     try {
-      raw = JSON.parse(await readFile(join(paths.eventsDir, file), "utf8"));
+      raw = JSON.parse(text);
     } catch {
       issues.push({ file, code: "INVALID_JSON" });
       continue;
@@ -485,6 +503,15 @@ export async function readCompletionEvents(
     || left.jobId.localeCompare(right.jobId)
     || left.eventId.localeCompare(right.eventId));
   return { events, issues };
+}
+
+/** A temporarily unreadable file could hold the only proof of an in-flight input.
+ * Keep passive queries available, but never decide on a wake from a partial scan. */
+export async function readWakeLedger(options: WaitServiceStateDirOptions): Promise<CompletionEventReadResult> {
+  const read = await readCompletionEvents(options);
+  const missing = read.issues.find(issue => issue.code === "EVENT_UNREADABLE");
+  if (missing) throw new CompletionEventStoreError(missing.code, completionEventIssueMessage(missing));
+  return read;
 }
 
 export async function getCompletionEvent(
@@ -594,13 +621,13 @@ export function deliveryWindowStart(event: CompletionEvent): number {
 }
 
 /** An acknowledgement is about a job, never proof that a host input has finished. */
-export function isCompletionEventDeliveryUnresolved(event: CompletionEvent): boolean {
+export function isCompletionEventDeliveryUnresolved(event: Pick<CompletionEvent, "delivery">): boolean {
   const d = event.delivery;
   return d.attempts > 0 && !!d.requestId && !d.outcome
     && (d.wakePending === true || (d.status !== "delivered" && d.status !== "confirmed"));
 }
 
-export function holdsWake(event: CompletionEvent): boolean {
+export function holdsWake(event: Pick<CompletionEvent, "wakeEligible" | "delivery">): boolean {
   const d = event.delivery;
   if (event.wakeEligible === false || d.consumedAt) return false;
   // Old receipts may not carry wakePending; never infer success from elapsed time.
@@ -673,19 +700,37 @@ export async function coverPromptEvents(
 }
 
 /** Suppress another ring for a snapshot, not for jobs arriving after it. */
-export async function coverEventsLocked(events: CompletionEvent[], options: CompletionEventWindowOptions): Promise<boolean> {
+async function coverEventsLocked(events: CompletionEvent[], options: CompletionEventWindowOptions): Promise<boolean> {
   const paths = documentPaths(options);
   const coveredAt = new Date(options.now ?? Date.now()).toISOString();
   let changed = false;
   for (const event of events) {
     const d = event.delivery;
     if (event.wakeEligible === false || d.coveredAt || d.status === "confirmed" || d.status === "delivered") continue;
-    await updateEventDeliveryFile(event.eventId, {
+    const updated = await updateEventDeliveryFile(event.eventId, {
       coveredAt, status: isCompletionEventDeliveryUnresolved(event) ? d.status : "deferred",
     }, paths);
+    event.delivery = updated.event.delivery;
     changed = true;
   }
   return changed;
+}
+
+/** Replay is idempotent: remove the snapshot only after every overflow write
+ * succeeds. A repeated receipt or the exact terminal operation can finish it. */
+export async function coverWakeBacklogLocked(
+  events: CompletionEvent[],
+  batch: CompletionEvent[],
+  options: CompletionEventWindowOptions,
+): Promise<void> {
+  const anchor = batch.find(e => e.wakeBacklog);
+  if (!anchor) return;
+  const ids = new Set(anchor.wakeBacklog);
+  await coverEventsLocked(events.filter(e => e.sessionId === anchor.sessionId && ids.has(e.eventId)), options);
+  await writeCompletionEventDocument(completionEventPath(documentPaths(options), anchor.eventId), {
+    ...anchor, wakeBacklog: undefined,
+  });
+  delete anchor.wakeBacklog;
 }
 
 /** Only a matching operation may release a wake. Keep job acknowledgements intact. */
@@ -695,10 +740,16 @@ export async function finishWake(
 ): Promise<boolean> {
   const paths = documentPaths(options);
   return withCompletionEventStoreLock(options, async () => {
-    const { events } = await readCompletionEvents(options);
-    const matches = events.filter(e => holdsWake(e) && e.sessionId === input.sessionId
-      && e.delivery.requestId === input.requestId && e.delivery.commandId === input.commandId);
+    const { events } = await readWakeLedger(options);
+    const batch = events.filter(e => holdsWake(e) && e.sessionId === input.sessionId
+      && e.delivery.requestId === input.requestId);
+    const matches = batch.filter(e => e.delivery.commandId === input.commandId);
     if (!matches.length) return false;
+    // One claim is a single host call. Its receipt can be durable on only part
+    // of the batch after a crash. Retire command-less siblings first so even
+    // an interrupted finish leaves the exact command available for replay.
+    const missing = batch.filter(e => !e.delivery.commandId);
+    await coverWakeBacklogLocked(events, [...missing, ...matches], options);
     const at = new Date(options.now ?? Date.now()).toISOString();
     if (input.status === "completed") {
       await refreshWaitingWindowsLocked(events, new Set([input.sessionId]), options);
@@ -706,8 +757,12 @@ export async function finishWake(
       // Respect a stopped or failed turn. Do not immediately restart it.
       await coverEventsLocked(events.filter(e => e.sessionId === input.sessionId), options);
     }
-    for (const event of matches) {
+    for (const event of [...missing, ...matches]) {
       await updateEventDeliveryFile(event.eventId, {
+        commandId: input.commandId,
+        ...(isCompletionEventDeliveryUnresolved(event) ? {
+          outcome: "unknown", status: event.delivery.status === "confirmed" ? "confirmed" : "deferred",
+        } : {}),
         wakePending: undefined, consumedAt: at, wakeResult: input.status,
       }, paths);
     }
@@ -786,11 +841,13 @@ export async function markCompletionEventConfirmed(
   input: { at?: string } = {},
   options: CompletionEventWindowOptions = {},
 ): Promise<CompletionEvent> {
-  return updateCompletionEventDelivery(eventId, {
+  return updateCompletionEventDelivery(eventId, delivery => ({
     status: "confirmed",
+    // Older ledgers express occupancy through status alone. Preserve it before replacing status.
+    wakePending: holdsWake({ delivery }) ? true : undefined,
     ...(input.at !== undefined ? { lastAttemptAt: input.at } : {}),
     nextAttemptAt: undefined,
-  }, options);
+  }), options);
 }
 
 export function completionEventMatchesScope(event: CompletionEvent, filter: CompletionEventFilter = {}): boolean {
