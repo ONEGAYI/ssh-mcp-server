@@ -191,10 +191,14 @@ async function check(root, pack, remote, config) {
     return { call, async close() { await client.close(); clients.delete(client); } };
   }
   try {
-    // In desktop use a host hook ensures this service. Here the offline CLI does so.
-    const ensured = service('ensure');
-    assert.equal(ensured.service.stateDir, env.SSH_MCP_SERVICE_STATE_DIR);
-    pids.add(ensured.service.pid);
+    assert.equal(service('status').running, false);
+    function checkColdStart(tool) {
+      const status = service('status');
+      assert.equal(status.running, true, 'Codex did not start the service for ' + tool);
+      assert.equal(status.service.stateDir, env.SSH_MCP_SERVICE_STATE_DIR);
+      pids.add(status.service.pid);
+      console.log('Cold start from Codex', tool, 'without CLI ensure');
+    }
     const hosts = { zcode: await connect('zcode'), codex: await connect('codex') };
     for (const [host, bindingName] of [['zcode', 'a'], ['codex', 'b']]) {
       const result = await hosts[host].call('remote_setup', {
@@ -238,7 +242,9 @@ async function check(root, pack, remote, config) {
       console.log('Codex legacy preview, apply, SSH write/read, rollback: 5 files unchanged');
       return;
     }
-    for (const host of Object.keys(hosts)) {
+    // Codex has no Stop hook: first command (or upload in disconnect mode)
+    // must activate observation without another prompt. ZCode then shares it.
+    for (const host of ['codex', 'zcode']) {
       const other = hosts[host === 'codex' ? 'zcode' : 'codex'];
       const call = (name, args = {}) => hosts[host].call(name, { binding: 'a', ...args });
       if (!interrupt) {
@@ -256,8 +262,11 @@ async function check(root, pack, remote, config) {
         console.log(host, 'read, protected edit, binding selection OK');
 
         for (const batch of [1, 2, 3]) {
+          const cold = host === 'codex' && batch === 1;
+          if (cold) assert.equal(service('status').running, false);
           const { jobId } = await call('remote_bash', { intent: 'field check', command: command(batch) });
           assert.ok(jobId);
+          if (cold) checkColdStart('remote_bash');
           if (batch === 1) {
             await hosts[host].close();
             hosts[host] = await connect(host);
@@ -287,8 +296,11 @@ async function check(root, pack, remote, config) {
         const localPath = join(cwd, host + '-' + direction + '.bin');
         if (direction === 'upload') await writeFile(localPath, bytes);
         const tool = 'remote_' + direction;
+        const cold = interrupt && host === 'codex' && direction === 'upload';
+        if (cold) assert.equal(service('status').running, false);
         const { transferId } = await call(tool, { action: 'start', localPath, path: host + '.bin', create: true });
         assert.ok(transferId);
+        if (cold) checkColdStart(tool);
         await hosts[host].close();
         hosts[host] = await connect(host);
         assert.equal((await call('remote_transfer_pending')).transfers[0]?.transferId, transferId);
@@ -314,7 +326,7 @@ async function check(root, pack, remote, config) {
     }
   } finally {
     await Promise.all([...clients].map(client => client.close()));
-    service('stop', '--force');
+    if (service('status').running) service('stop', '--force');
     assert.equal(service('status').running, false);
     for (const pid of pids) {
       for (let i = 0; i < 50; i++) {
