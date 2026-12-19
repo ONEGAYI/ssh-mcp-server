@@ -1,11 +1,14 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+import { parseHookOutput, runHook, writeInbox } from './fixtures/plugin-hooks.mjs';
+import { runPluginSessionStartInput, runStopHookInput } from '../build/cli/plugin-hook.js';
 
 const entry = fileURLToPath(new URL('../build/core/plugin-zcode.js', import.meta.url));
 const namespace = 'com.zcode/request-context';
@@ -22,9 +25,9 @@ function body(reply, code) {
 
 async function fixture(t) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'ssh-mcp-v5-zcode-')));
-  const client = new Client({ name: 'zcode-candidate-test', version: '1' });
+  const clients = [];
   t.after(async () => {
-    await client.close();
+    await Promise.all(clients.map(client => client.close()));
     await rm(home, { recursive: true, force: true, maxRetries: 5 });
   });
   const a = join(home, 'A'), b = join(home, 'B');
@@ -50,12 +53,23 @@ async function fixture(t) {
       await appendFile(${JSON.stringify(log)}, action + '\\n');
       return { action, request };
     };`);
-  const transport = new StdioClientTransport({ command: process.execPath, args: ['--import', pathToFileURL(preload).href, entry],
-    cwd: a, stderr: 'pipe', env: { HOME: home, USERPROFILE: home, ZCODE_PROJECT_DIR: a, CLAUDE_PROJECT_DIR: a,
-      SSH_MCP_SETUP_DEFAULTS: defaults, SSH_MCP_SERVICE_STATE_DIR: join(home, 'service') } });
-  await client.connect(transport);
-  const call = (name, _meta, args = {}) => client.callTool({ name, arguments: args, _meta });
-  return { client, call, log, a, b, bind, transport };
+  const env = { HOME: home, USERPROFILE: home, ZCODE_PROJECT_DIR: a, CLAUDE_PROJECT_DIR: a,
+    SSH_MCP_SETUP_DEFAULTS: defaults, SSH_MCP_SERVICE_STATE_DIR: join(home, 'service') };
+  async function connect(overrides = {}) {
+    const client = new Client({ name: 'zcode-candidate-test', version: '1' });
+    clients.push(client);
+    const transport = new StdioClientTransport({ command: process.execPath, args: ['--import', pathToFileURL(preload).href, entry],
+      cwd: a, stderr: 'pipe', env: { ...env, ...overrides } });
+    await client.connect(transport);
+    const call = (name, _meta, args = {}) => client.callTool({ name, arguments: args, _meta });
+    return { client, call, transport };
+  }
+  function prompt(cwd, session_id) {
+    return parseHookOutput(runHook('user-prompt-submit', {
+      input: { hook_event_name: 'UserPromptSubmit', session_id, cwd }, env: { ...process.env, ...env },
+    }));
+  }
+  return { ...await connect(), log, a, b, bind, env, prompt, connect, home };
 }
 
 it('one ZCode stdio configures shared plugin bindings with its saved library and removes them offline', async t => {
@@ -136,5 +150,87 @@ it('rejects missing, mismatched or model-supplied identity before resource acces
   body(await call('remote_setup', valid, { action: 'inspect', localRoot: b }), 'WORKSPACE_MISMATCH');
   body(await call('remote_bindings', meta(b, 'current')), 'WORKSPACE_MISMATCH');
   body(await call('remote_bindings', meta(b, 'fresh')));
+  assert.equal(await readFile(log, 'utf8'), '');
+});
+
+it('ZCode rejects a changed workspace after restarting stdio, but accepts the original directory via an alias', async t => {
+  const { client, call, log, a, b, bind, connect, home } = await fixture(t);
+  await bind(b, 'beta', ['zcode']);
+  const id = 'cross-process';
+  body(await call('remote_bindings', meta(a, id)));
+  await client.close();
+  const second = await connect();
+  body(await second.call('remote_workspace', meta(b, id)), 'WORKSPACE_MISMATCH');
+  assert.equal(await readFile(log, 'utf8'), '');
+  const alias = join(home, 'alias');
+  await symlink(a, alias, 'junction');
+  assert.equal(body(await second.call('remote_bindings', meta(alias, id))).defaultBinding, 'alpha');
+  assert.equal(body(await second.call('remote_bindings', meta(b, 'different'))).defaultBinding, 'beta');
+  const isolated = await connect({ SSH_MCP_SERVICE_STATE_DIR: join(home, 'another-service') });
+  assert.equal(body(await isolated.call('remote_bindings', meta(b, id))).defaultBinding, 'beta');
+});
+
+it('ZCode checks the MCP root before reading SessionStart rules, prompting or registering Stop work', async t => {
+  const { call, a, b, bind, env, prompt } = await fixture(t);
+  const session_id = 'pin-mcp';
+  await bind(b, 'beta', ['zcode']);
+  const profile = join(b, '.ssh-mcp-workspace.beta.json');
+  await writeFile(profile, JSON.stringify({ ...JSON.parse(await readFile(profile)), sessionStart: { enabled: true } }));
+  body(await call('remote_bindings', meta(a, session_id)));
+  let opened = 0;
+  const event = { session_id, cwd: b };
+  const output = await runPluginSessionStartInput({ ...event, hook_event_name: 'SessionStart', source: 'startup' },
+    { env, openRuntime: async () => { opened++; throw new Error('foreign rules'); } });
+  assert.equal(opened, 0);
+  assert.deepEqual(output, {});
+  assert.deepEqual(prompt(b, session_id), {});
+  assert.match(prompt(a, session_id).hookSpecificOutput.additionalContext, /alpha/);
+  await writeInbox(env.SSH_MCP_SERVICE_STATE_DIR, profile, { sessionId: session_id });
+  const stop = await runStopHookInput({ ...event, hook_event_name: 'Stop' },
+    { env, ensureService: async () => { throw new Error('foreign work'); } });
+  assert.deepEqual(stop, { workFound: false, ensured: false });
+});
+
+it('a bound ZCode hook can establish ownership before MCP; empty projects are skipped', async t => {
+  const { home, call, a, b, bind, prompt } = await fixture(t);
+  const prior = await readdir(home);
+  assert.deepEqual(prompt(b, 'hook-first'), {});
+  assert.deepEqual(await readdir(home), prior);
+  const project = await readdir(a);
+  assert.match(prompt(a, 'hook-first').hookSpecificOutput.additionalContext, /alpha/);
+  assert.deepEqual(await readdir(a), project);
+  await bind(b, 'beta', ['zcode']);
+  body(await call('remote_bindings', meta(b, 'hook-first')), 'WORKSPACE_MISMATCH');
+  body(await call('remote_bindings', meta(a, 'hook-first')));
+});
+
+it('concurrent first use of a ZCode session cannot pin both directories', async t => {
+  const { call, a, b, bind, connect } = await fixture(t);
+  await bind(b, 'beta', ['zcode']);
+  const second = await connect();
+  const replies = await Promise.all([
+    call('remote_bindings', meta(a, 'race')), second.call('remote_bindings', meta(b, 'race')),
+  ]);
+  assert.equal(replies.filter(reply => !reply.isError).length, 1);
+  body(replies.find(reply => reply.isError), 'WORKSPACE_MISMATCH');
+});
+
+it('a ZCode pin is opaque, is shared by concurrent same-root callers and fails closed if damaged', async t => {
+  const { a, call, connect, home, prompt, log } = await fixture(t);
+  const second = await connect();
+  const ctx = meta(a, 'same/opaque..session');
+  for (const reply of await Promise.all([call('remote_bindings', ctx), second.call('remote_bindings', ctx)])) {
+    assert.equal(body(reply).defaultBinding, 'alpha');
+  }
+  const dir = join(home, '.ssh-mcp-zcode-v1');
+  const files = await readdir(dir);
+  assert.equal(files.length, 1);
+  assert.match(files[0], /^[0-9a-f]{64}$/);
+  const pin = join(dir, files[0]);
+  assert.match(await readFile(pin, 'utf8'), /^[0-9a-f]{64}$/);
+  await writeFile(pin, 'broken');
+  body(await call('remote_workspace', ctx), 'IDENTITY_UNAVAILABLE');
+  assert.deepEqual(prompt(a, ctx.session_id), {});
+  assert.equal(await readFile(pin, 'utf8'), 'broken');
   assert.equal(await readFile(log, 'utf8'), '');
 });

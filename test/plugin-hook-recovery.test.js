@@ -156,14 +156,14 @@ it('reads offline without SSH even when the binding points at a live but unrespo
 });
 
 it('reports an already-running service read-only without ensuring when there is no work', async () => {
-  await withRoot('running-readonly', async ({ root, home }) => {
+  await withRoot('running-readonly', async ({ root, home, env }) => {
     const { runUserPromptSubmitInput } = await import('../build/cli/plugin-hook.js');
     await writeSshConfig(root);
     await writeProfile(root);
     const calls = [];
     let ensured = 0;
     const output = await runUserPromptSubmitInput(promptInput(root), {
-      getServiceStatus: async options => {
+      env, getServiceStatus: async options => {
         calls.push(options);
         return {
           running: true,

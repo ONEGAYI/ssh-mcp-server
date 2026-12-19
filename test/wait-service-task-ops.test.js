@@ -479,7 +479,7 @@ it('same session string cannot read, cancel or acknowledge another host or Codex
       assert.equal(remote.calls.find(c => c.action === 'task_register').request.origin, undefined);
     }
     const prompt = await runUserPromptSubmitInput({ hook_event_name: 'UserPromptSubmit', session_id: base.sessionId, cwd: root },
-      { env: { SSH_MCP_SERVICE_STATE_DIR: stateDir }, ensureService: async () => ({ running: false }),
+      { env: { HOME: root, USERPROFILE: root, SSH_MCP_SERVICE_STATE_DIR: stateDir }, ensureService: async () => ({ running: false }),
         getServiceStatus: async () => ({ running: false }) });
     const context = prompt.hookSpecificOutput.additionalContext;
     assert.ok(context.includes(refs[0].jobId));
