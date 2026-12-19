@@ -18,13 +18,15 @@ import {
   writeTransferServiceRegistration,
 } from "../services/wait-service-transfer-registry.js";
 import type { WorkspaceRuntime } from "../services/workspace-runtime.js";
+import type { TaskOrigin } from "../services/task-origin.js";
 
 export interface WorkspaceToolContext {
   runtime: WorkspaceRuntime;
+  origin?: TaskOrigin;
   files: FileService;
   transfers: TransferService;
   maintain(): Promise<unknown>;
-  release?(): void;
+  release?(error?: unknown): void;
 }
 
 export interface WorkspaceToolRequestExtra {
@@ -119,6 +121,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     action: (args: WorkspaceToolActionArgs) => Promise<unknown>, online = true) => {
     server.registerTool(name, { description, inputSchema: schema }, async (rawInput: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
       let context: WorkspaceToolContext | undefined;
+      let failure: unknown;
       try {
         context = await options.resolveContext(rawInput, extra);
         const session = options.resolveSessionId(rawInput, extra);
@@ -140,9 +143,10 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
         return toolSuccess(result);
       }
       catch (error) {
+        failure = error;
         return toolFailure(error, rawInput);
       } finally {
-        context?.release?.();
+        context?.release?.(failure);
       }
     });
   };

@@ -102,9 +102,12 @@ export class RemoteAgentClient {
    * transfer blocks are a JSON control line plus raw binary, and the options
    * can extend the per-exchange timeout beyond the 30 s command default. */
   async exchange<T = Record<string, unknown>>(action: string, input: Buffer,
-    options: { timeoutMs?: number } = {}): Promise<T> {
+    options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
     if (!/^[a-z][a-z0-9_-]*$/.test(action)) throw new RemoteAgentError("INVALID_ACTION", "Invalid helper action");
     const target = await this.ensureInstalled();
+    // Installation is shared. Cancel only the pending exchange, never tear down
+    // the connection or imply a write already dispatched has been rolled back.
+    options.signal?.throwIfAborted();
     const command = `${quoteShell(this.python)} ${quoteShell(target)} --root ${quoteShell(this.options.remoteStateDir)} ${quoteShell(action)}`;
     const response = await this.transport.executeInputCommand(command, input, this.options.connectionName,
       options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs });
@@ -184,7 +187,7 @@ export class RemoteAgentClient {
   }
 
   async call<T = Record<string, unknown>>(action: string, request: Record<string, unknown>,
-    options: { timeoutMs?: number } = {}): Promise<T> {
+    options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
     return this.exchange(action, Buffer.from(JSON.stringify(request), "utf8"), options);
   }
 }
