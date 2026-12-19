@@ -1,3 +1,4 @@
+import { originMatchesBinding, sameOrigin, originInScope, type TaskOrigin } from "./task-origin.js";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -19,6 +20,7 @@ import {
   type TaskObservationRegistration,
 } from "./wait-service-inbox.js";
 import {
+  assertCompletionOwner,
   createCompletionEvent,
   getCompletionEvent,
   deferExpiredCompletionEvents,
@@ -88,6 +90,7 @@ export interface TaskObservationOptions {
 }
 
 export interface ObservationTaskSummary {
+  origin?: TaskOrigin;
   registrationId: string;
   jobId: string;
   workspaceId: string;
@@ -160,36 +163,16 @@ function issueForEntry(entry: ObservationEntry, issue: EntryIssue): WaitServiceI
     workspaceId: entry.registration.workspaceId,
     binding: entry.registration.bindingName ?? entry.registration.workspaceId,
     sessionId: entry.registration.sessionId,
+    ...(entry.registration.origin && { origin: entry.registration.origin }),
   };
 }
 
-function matchesScope(
-  subject: { workspaceId?: string; binding?: string; sessionId?: string },
-  scope: WaitServiceScope,
-): boolean {
-  if (scope.workspaceId !== undefined && subject.workspaceId !== scope.workspaceId) return false;
-  if (scope.binding !== undefined && subject.binding !== scope.binding) return false;
-  if (scope.sessionId !== undefined && subject.sessionId !== scope.sessionId) return false;
-  return true;
-}
-
-function registrationMatchesScope(registration: TaskObservationRegistration, scope: WaitServiceScope): boolean {
-  return matchesScope({
-    workspaceId: registration.workspaceId,
-    binding: registration.bindingName ?? registration.workspaceId,
-    sessionId: registration.sessionId,
-  }, scope);
-}
-
 function issueMatchesScope(issue: WaitServiceIssueSummary, scope: WaitServiceScope): boolean {
-  const scoped = scope.workspaceId !== undefined || scope.binding !== undefined || scope.sessionId !== undefined;
-  if (!scoped) return true;
-  if (issue.workspaceId === undefined) return false;
-  return matchesScope({
-    workspaceId: issue.workspaceId,
-    binding: issue.binding,
-    sessionId: issue.sessionId,
-  }, scope);
+  if (!Object.values(scope).some(value => value !== undefined)) return true;
+  return issue.workspaceId !== undefined && originInScope(issue.origin, scope)
+    && (scope.workspaceId === undefined || scope.workspaceId === issue.workspaceId)
+    && (scope.binding === undefined || scope.binding === issue.binding)
+    && (scope.sessionId === undefined || scope.sessionId === issue.sessionId);
 }
 
 interface AckFileState {
@@ -514,7 +497,7 @@ export class TaskObservationEngine {
   private async findEventForRegistration(registration: TaskObservationRegistration): Promise<CompletionEvent | undefined> {
     const read = await readCompletionEvents({ stateDir: this.paths.stateDir });
     return read.events.find(event => event.workspaceId === registration.workspaceId
-      && event.jobId === registration.jobId && event.sessionId === registration.sessionId);
+      && event.jobId === registration.jobId && event.sessionId === registration.sessionId && sameOrigin(event.origin, registration.origin));
   }
 
   private async addRegistration(
@@ -709,7 +692,8 @@ export class TaskObservationEngine {
       }
       return { nextDelayMs: this.nextFailureDelay(entry) };
     }
-    if (record.workspaceId !== runtime.config.identity || record.sessionId !== registration.sessionId) {
+    if (record.workspaceId !== runtime.config.identity || record.sessionId !== registration.sessionId
+      || !sameOrigin(record.origin, registration.origin) || !await originMatchesBinding(record.origin, runtime.config)) {
       const message = "Task record belongs to a different workspace or session than the observation registration";
       entry.issue = { code: "TASK_SCOPE_MISMATCH", message };
       entry.lastError = message;
@@ -813,6 +797,7 @@ export class TaskObservationEngine {
       const state = task.state as CompletionEventState;
       const event = createCompletionEvent({
         eventId,
+        origin: record.origin,
         wakeEligible: canWakeZcode(runtime.config, record),
         jobId: registration.jobId,
         workspaceId: registration.workspaceId,
@@ -877,6 +862,7 @@ export class TaskObservationEngine {
     }
     try {
       const config = await this.loadAckConfig(event.profilePath);
+      await assertCompletionOwner(event, config);
       const ack = await readAckFile(taskDirectoryFor(config, event.jobId), event.jobId);
       if (ack.state === "invalid") {
         this.syncIssues.set(`ack:${event.eventId}`, {
@@ -887,6 +873,7 @@ export class TaskObservationEngine {
           workspaceId: event.workspaceId,
           binding: event.bindingName ?? event.workspaceId,
           sessionId: event.sessionId,
+          ...(event.origin && { origin: event.origin }),
         });
         return false;
       }
@@ -904,12 +891,13 @@ export class TaskObservationEngine {
     } catch (error) {
       this.syncIssues.set(`ack:${event.eventId}`, {
         source: "observation",
-        code: "PROFILE_LOAD_FAILED",
+        code: errorCode(error) === "EVENT_SCOPE_MISMATCH" ? "EVENT_SCOPE_MISMATCH" : "PROFILE_LOAD_FAILED",
         message: `Could not check acknowledgement for ${event.jobId}: ${boundedMessage(error)}`,
         jobId: event.jobId,
         workspaceId: event.workspaceId,
         binding: event.bindingName ?? event.workspaceId,
         sessionId: event.sessionId,
+        ...(event.origin && { origin: event.origin }),
       });
       return false;
     }
@@ -926,7 +914,7 @@ export class TaskObservationEngine {
     this.ackConfigs.clear();
     for (const eventId of eventIds) {
       const event = await getCompletionEvent(eventId, { stateDir: this.paths.stateDir });
-      if (event?.sessionId === sessionId) await this.syncSingleEventAcknowledgement(event);
+      if (event?.sessionId === sessionId && event.wakeEligible !== false) await this.syncSingleEventAcknowledgement(event);
     }
   }
 
@@ -950,12 +938,12 @@ export class TaskObservationEngine {
    * the acknowledged task and stop observing it (the ack file suppresses any
    * completion event that has not been written yet).
    */
-  async reconcileTaskAcknowledgement(workspaceId: string, jobId: string, sessionId: string): Promise<void> {
+  async reconcileTaskAcknowledgement(workspaceId: string, jobId: string, sessionId: string, origin?: TaskOrigin): Promise<void> {
     if (this.stopping) return;
     for (const entry of [...this.entries.values()]) {
       const registration = entry.registration;
       if (registration.workspaceId !== workspaceId || registration.jobId !== jobId
-        || registration.sessionId !== sessionId) continue;
+        || registration.sessionId !== sessionId || !sameOrigin(registration.origin, origin)) continue;
       try {
         const runtime = await this.getRuntime(registration.profilePath);
         const ack = await readAckFile(taskDirectoryFor(runtime.config, jobId), jobId);
@@ -1017,13 +1005,12 @@ export class TaskObservationEngine {
     await this.expireEvents();
     await this.refreshLedger();
     await this.syncAcknowledgedEvents();
-    const events = this.ledgerEvents;
-    const eventsByJob = new Map<string, CompletionEvent>();
-    for (const event of events) eventsByJob.set(`${event.workspaceId}\u0000${event.jobId}`, event);
+    const events = this.ledgerEvents.filter(event => completionEventMatchesScope(event, scope));
+    const eventsByJob = new Map(events.map(event => [`${event.workspaceId}\u0000${event.jobId}`, event]));
     const tasks: ObservationTaskSummary[] = [];
     for (const entry of this.entries.values()) {
       const registration = entry.registration;
-      if (!registrationMatchesScope(registration, scope)) continue;
+      if (!completionEventMatchesScope(registration, scope)) continue;
       const event = eventsByJob.get(`${registration.workspaceId}\u0000${registration.jobId}`);
       tasks.push({
         registrationId: registration.registrationId,
@@ -1031,6 +1018,7 @@ export class TaskObservationEngine {
         workspaceId: registration.workspaceId,
         binding: registration.bindingName ?? registration.workspaceId,
         sessionId: registration.sessionId,
+        ...(registration.origin && { origin: registration.origin }),
         intent: registration.intent,
         state: entry.suspended ? "suspended" : entry.taskState ?? "observing",
         createdAt: registration.createdAt,
@@ -1041,9 +1029,7 @@ export class TaskObservationEngine {
         ...(entry.lastError !== undefined ? { lastError: entry.lastError } : {}),
       });
     }
-    const filteredEvents: CompletionEventSummary[] = events
-      .filter(event => completionEventMatchesScope(event, scope))
-      .map(summarizeCompletionEvent);
+    const filteredEvents: CompletionEventSummary[] = events.map(summarizeCompletionEvent);
     const issues = this.issues().filter(issue => issueMatchesScope(issue, scope));
     this.scheduleWindowTimer();
     return {

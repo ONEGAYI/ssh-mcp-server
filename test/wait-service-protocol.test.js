@@ -214,7 +214,7 @@ it('reports protocol and build incompatibility during the handshake, rejects the
 
   await withService({}, async ({ paths, service }) => {
     await assert.rejects(
-      connectWaitService({ stateDir: paths.stateDir, clientType: 'cli', protocolVersion: 2 }),
+      connectWaitService({ stateDir: paths.stateDir, clientType: 'cli', protocolVersion: WAIT_SERVICE_PROTOCOL_VERSION + 1 }),
       error => error.code === 'SERVICE_VERSION_INCOMPATIBLE' && error.details?.reason === 'protocol'
         && error.details?.exiting === true,
     );

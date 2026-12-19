@@ -5,7 +5,7 @@ import { createConnection } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 
-export const WAIT_SERVICE_PROTOCOL_VERSION = 1;
+export const WAIT_SERVICE_PROTOCOL_VERSION = 2;
 export const WAIT_SERVICE_STATE_DIR_ENV = "SSH_MCP_SERVICE_STATE_DIR";
 export const DEFAULT_WAIT_SERVICE_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 export const DEFAULT_WAIT_SERVICE_HEARTBEAT_INTERVAL_MS = 30 * 1000;

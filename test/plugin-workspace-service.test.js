@@ -208,7 +208,7 @@ it('remote_service reports a running service status and scopes list calls by bin
     assert.equal(status.service.serviceId, service.serviceId);
     assert.equal(status.service.pid, process.pid);
     assert.equal(status.service.buildVersion, packageJson.version);
-    assert.equal(status.service.protocolVersion, 1);
+    assert.equal(status.service.protocolVersion, 2);
     assert.equal(status.service.startedAt, service.status.startedAt);
     assert.equal(status.service.observedTasks, 0);
     assert.equal(status.service.activeTasks, 0);

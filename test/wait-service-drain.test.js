@@ -372,7 +372,7 @@ it('reuses a compatible service and switches an idle incompatible service via en
       assert.equal(ensured.running, true);
       assert.equal(ensured.started, true);
       assert.equal(ensured.service.buildVersion, packageJson.version);
-      assert.equal(ensured.service.protocolVersion, 1);
+      assert.equal(ensured.service.protocolVersion, 2);
       assert.notEqual(ensured.service.serviceId, oldService.serviceId);
       await oldService.whenClosed;
       const registry = JSON.parse(await readFile(paths.registryPath, 'utf8'));
@@ -607,7 +607,7 @@ it('keeps a busy incompatible service alive, returns SERVICE_VERSION_BUSY, drain
       const nextService = new WaitService({
         stateDir,
         buildVersion: packageJson.version,
-        protocolVersion: 1,
+        protocolVersion: 2,
         idleTimeoutMs: 60_000,
         heartbeatIntervalMs: 60_000,
         processStartTime: 'test:new-version',

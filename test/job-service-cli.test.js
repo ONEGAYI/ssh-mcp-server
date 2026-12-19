@@ -126,7 +126,7 @@ it('round-trips service ensure/status/list/stop without workspace or session opt
     assert.equal(ensured.running, true);
     assert.equal(ensured.started, true);
     assert.equal(ensured.service.buildVersion, packageJson.version);
-    assert.equal(ensured.service.protocolVersion, 1);
+    assert.equal(ensured.service.protocolVersion, 2);
     assert.equal(ensured.service.idleTimeoutMs, 5 * 60 * 1000);
     assert.equal(ensured.service.stateDir, stateDir);
     assert.equal(typeof ensured.service.pid, 'number');

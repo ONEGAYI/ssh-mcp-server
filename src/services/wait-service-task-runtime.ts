@@ -18,7 +18,7 @@ export interface TaskOperationTaskService extends ObservationTaskService {
   status(jobId: string): Promise<RemoteTask>;
   record(jobId: string): Promise<TaskRecord>;
   cancel(jobId: string): Promise<RemoteTask>;
-  acknowledge(jobId: string, sessionId: string, signal?: AbortSignal): Promise<void>;
+  acknowledge(jobId: string, sessionId: string, signal?: AbortSignal, origin?: TaskRequest["origin"]): Promise<void>;
   wait(
     jobId: string,
     options?: {
