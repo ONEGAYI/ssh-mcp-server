@@ -43,7 +43,14 @@ export interface TaskRequest {
   maxOutputBytes?: number;
 }
 
+export interface TaskStartOptions {
+  signal?: AbortSignal;
+  onDispatch?: (jobId: string) => void;
+}
+
 export interface TaskRecord extends TaskRequest {
+  /** A cancellable launch is not replayable until the original caller allows it. */
+  dispatchGuarded?: boolean;
   schemaVersion: 1;
   /** Marker for tasks created through the register-then-execute protocol (v2). */
   protocol?: 2;
@@ -162,8 +169,13 @@ export class TaskService {
     return record;
   }
 
-  async start(request: TaskRequest): Promise<TaskRecord> {
+  async start(request: TaskRequest, options: TaskStartOptions = {}): Promise<TaskRecord> {
     if (!request.sessionId || request.sessionId.includes("\0")) throw new RemoteAgentError("INVALID_SESSION", "A real owner session identifier is required");
+    const { signal } = options;
+    const checkStart = () => {
+      if (signal?.aborted) throw new RemoteAgentError("START_NOT_SENT", "Request ended before task_start; no execution was requested");
+    };
+    checkStart();
     // Register before executing: the remote side durably assigns the task
     // identifier first, so a lost response cannot anchor a duplicate retry.
     // Any failure here (parameter validation, drain gate, connection loss)
@@ -171,7 +183,8 @@ export class TaskService {
     const registration = await this.remote.call<{ jobId: string }>("task_register", {
       protocol: 2, command: request.command, cwd: request.cwd, env: request.env ?? {},
       executionTimeoutMs: request.executionTimeoutMs, maxOutputBytes: request.maxOutputBytes,
-    });
+    }, { beforeSend: checkStart });
+    checkStart();
     if (!registration?.jobId || typeof registration.jobId !== "string") {
       throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Registration did not return a task identifier");
     }
@@ -180,15 +193,42 @@ export class TaskService {
     const directory = this.taskPath(record.jobId);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     // Registration is durable on both sides before the first execution side effect.
-    await atomicJson(join(directory, "record.json"), record);
+    // A second MCP/CLI may discover record.json while the channel is opening.
+    // The guard must already be durable before that record becomes visible.
+    const recordPath = join(directory, "record.json");
+    await atomicJson(recordPath, signal ? { ...record, dispatchGuarded: true } : record);
+    let dispatched = false;
     try {
-      await this.remote.call("task_start", { protocol: 2, jobId: record.jobId });
+      checkStart();
+      await this.remote.call("task_start", { protocol: 2, jobId: record.jobId }, {
+        beforeSend: () => {
+          checkStart();
+          dispatched = true;
+          options.onDispatch?.(record.jobId);
+        },
+      });
       await atomicJson(join(directory, "started.json"), { confirmed: true });
     } catch (cause) {
+      // Before the transport writes stdin, neither cancellation nor a failed
+      // SSH connection authorizes a future observer to start the command.
+      if (signal && !dispatched) {
+        const stopped = new RemoteAgentError("START_NOT_SENT", signal.aborted
+          ? "Launch cancelled before sending task_start"
+          : "Could not send task_start; check the SSH connection. The command did not start.");
+        try { await this.saveRejection(record.jobId, stopped); }
+        catch { stopped.message += " Could not persist local rejection; replay remains blocked."; }
+        throw Object.assign(stopped, { jobId: record.jobId, cause });
+      }
       const rejected = await this.saveRejection(record.jobId, cause);
       const error = new RemoteAgentError(rejected ? "START_REJECTED" : "START_UNCONFIRMED", rejected
         ? `Task ${record.jobId} was rejected before execution: ${(cause as Error).message}`
         : `Task ${record.jobId} was registered, but its remote startup must be reconciled`);
+      // Only an ambiguous send authorizes the existing idempotent replay.
+      // A local write fault must not hide the original jobId from the caller.
+      if (!rejected && signal) {
+        try { await atomicJson(recordPath, record); }
+        catch { error.message += "; automatic replay blocked by local write failure, check remote_status"; }
+      }
       Object.assign(error, { jobId: record.jobId, cause });
       throw error;
     }
@@ -198,7 +238,7 @@ export class TaskService {
   private async saveRejection(jobId: string, error: unknown): Promise<boolean> {
     // These codes are emitted before any new remote execution exists.
     if (!(error instanceof RemoteAgentError) || !["INVALID_COMMAND", "INVALID_CWD", "INVALID_ENV",
-      "INVALID_TIMEOUT", "INVALID_LIMIT", "REQUEST_EXPIRED_OR_UNKNOWN"].includes(error.code)) return false;
+      "START_NOT_SENT", "INVALID_TIMEOUT", "INVALID_LIMIT", "REQUEST_EXPIRED_OR_UNKNOWN"].includes(error.code)) return false;
     await atomicJson(join(this.taskPath(jobId), "rejected.json"), { jobId, state: "interrupted", reason: "START_REJECTED", errorCode: error.code, completedAt: Date.now() / 1000 });
     return true;
   }
@@ -214,7 +254,7 @@ export class TaskService {
    * legacy full-request replay entry. */
   async reconcile(jobId: string): Promise<void> {
     const record = await this.record(jobId);
-    if (await this.rejection(jobId)) return;
+    if (record.dispatchGuarded || await this.rejection(jobId)) return;
     try {
       const receipt = JSON.parse(await readFile(join(this.taskPath(jobId), "started.json"), "utf8"));
       if (receipt.confirmed === true) return;

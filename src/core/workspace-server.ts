@@ -66,7 +66,7 @@ export async function runWorkspaceServer(profile: string): Promise<void> {
     downloadDescription: LEGACY_DOWNLOAD_DESCRIPTION,
   });
   let closing = false;
-  const close = async () => { if (closing) return; closing = true; runtime.close(); await server.close(); };
+  const close = async () => { if (closing) return; closing = true; context.close(); await server.close(); };
   process.once("SIGINT", () => void close()); process.once("SIGTERM", () => void close());
   process.stdin.once("end", () => void close());
   await server.connect(new StdioServerTransport());

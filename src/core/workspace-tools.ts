@@ -107,12 +107,13 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
     action: (args: WorkspaceToolActionArgs) => Promise<unknown>, online = true) => {
     server.registerTool(name, { description, inputSchema: schema }, async (rawInput: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
       let context: WorkspaceToolContext | undefined;
+      let maintain = false;
       try {
         context = await options.resolveContext(rawInput, extra);
         const session = options.resolveSessionId(rawInput, extra);
         const input: Record<string, any> = { ...rawInput, sessionId: session };
         delete input.binding;
-        if (online) await context.maintain();
+        maintain = online || (name === "remote_ack" && input.jobId !== undefined);
         const signal = extra?.signal ?? new AbortController().signal;
         let result = await action({ input, rawInput, sessionId: session, context, signal });
         if (name === "remote_upload" || name === "remote_download") {
@@ -130,7 +131,13 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
       catch (error) {
         return toolFailure(error, rawInput);
       } finally {
-        context?.release?.();
+        // Start routine work only after the foreground operation; keep its
+        // binding alive in case the profile is replaced while maintenance runs.
+        if (context && maintain) {
+          const current = context;
+          const release = () => current.release?.();
+          void current.maintain().then(release, release);
+        } else context?.release?.();
       }
     });
   };
@@ -286,7 +293,6 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
       .refine(input => (input.jobId === undefined) !== (input.jobIds === undefined), "Supply exactly one of jobId or jobIds"),
     async ({ input, sessionId: owner, context, signal: requestSignal }) => {
       if (input.jobId !== undefined) {
-        await context.maintain();
         await own(context, owner, input.jobId);
         await context.runtime.tasks.acknowledge(input.jobId, owner);
         return { acknowledged: true, jobId: input.jobId };
@@ -344,17 +350,35 @@ async function resumeWorkspaceTransfer(
   return context.transfers.resume(sessionId, transferId);
 }
 
-export function createWorkspaceContext(runtime: WorkspaceRuntime): WorkspaceToolContext & { maintenance: MaintenanceService } {
+export function createWorkspaceContext(runtime: WorkspaceRuntime): WorkspaceToolContext & { maintenance: MaintenanceService; close(): void } {
   const files = new FileService(runtime.remote, runtime.config);
   const transfers = new TransferService(runtime.remote, runtime.config, files, {
     driverRequest: createDurableTransferDriverRequest(runtime.config),
   });
-  const maintenance = new MaintenanceService(runtime.config, runtime.remote);
+  let closed = false;
+  let inFlight: Promise<unknown> | undefined;
+  const maintenance = new MaintenanceService(runtime.config, {
+    call<T>(action: string, request: Record<string, unknown>, options?: { timeoutMs?: number }) {
+      if (closed) throw new Error("Workspace closed");
+      return runtime.remote.call<T>(action, request, options);
+    },
+  });
   return {
     runtime,
     files,
     transfers,
     maintenance,
-    maintain: () => maintenance.maybeMaintain().catch(() => undefined),
+    maintain() {
+      if (closed) return Promise.resolve();
+      return inFlight ??= maintenance.maybeMaintain().catch(() => undefined).finally(() => {
+        inFlight = undefined;
+        // Connection setup can finish after stdin closed.
+        if (closed) runtime.close();
+      });
+    },
+    close() {
+      closed = true;
+      runtime.close();
+    },
   };
 }
