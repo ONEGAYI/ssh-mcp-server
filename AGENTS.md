@@ -65,6 +65,7 @@
 - `src/cli/plugin-hook.ts` / `hooks/` / `extension/`：ZCode 插件级 Stop/UserPromptSubmit/SessionStart hook 实现与稳定包装器、扩展入口与唤醒引擎；`extension/index.js` 是跟踪包装入口，`build/extension/main.js` 由 setup 技能构建。
 - `src/core/plugin-workspace-server.ts`：插件全局工作区 MCP（按工作区发现 `.ssh-mcp-workspace*.json`，工具按请求 `_meta` 推断会话）；旧 `--workspace` 服务保留给 Codex/AGY 与未迁移旧项目。
 - `src/services/wait-service-*.ts`：共享等待服务协议/服务端/客户端/管理、任务观察、完成事件账本与投递状态机、传输托管；状态目录默认 `~/.ssh-mcp-agent/service/`。`src/cli/service-host.ts` 是服务宿主入口。
+- `src/services/local-state-index.ts`：任务摘要与完成事件的进程内只读索引；按文件版本复用解析结果，限制并发读取。回归见 `test/wait-service-index.test.js`。
 - `src/services/plugin-bindings.ts` / `src/services/workspace-setup.ts`：插件绑定发现与会话归属解析、ZCode/Codex/AGY 项目接入及 `migrate_zcode` 迁移预览/应用。
 - `src/cli/transfer-worker.ts`：旧版独立本机传输驱动入口，仅兼容既有旧记录；当前任务与传输驱动由共享等待服务托管，不再由 MCP/CLI 派生，不是人工 CLI 入口。
 - `src/services/transfer-driver.ts`：驱动、状态与维护共用的 IPC 执行权端点与存活判断。

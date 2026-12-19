@@ -120,7 +120,9 @@ policy 组与默认值（未写的字段按默认生效）：
 
 调整搜索时，在 `policy.search` 中设置 `scanBudgetBytes`（64 KiB–2 GiB）和 `timeBudgetMs`（1000–60000），下一次 `remote_find` 或 `remote_search` 调用即使用新值。预算参与游标绑定，改完从第一页重新查询。例如要使用 128 MiB 扫描预算和 15.5 秒时限，可更新 `policy: { search: { scanBudgetBytes: 134217728, timeBudgetMs: 15500 } }`。setup 拒绝超出范围的新设置；若搜索提示旧设置越界，用 inspect 查看，再以 update 修正对应字段。
 
-查找时限约束候选枚举，内容搜索时限从候选文件列表建成、游标核对完成后开始。长预算会延长默认 SSH 交换时限，但显式 `commandTimeoutMs` 和客户端自己的等待上限仍适用。结果页仍限制为 64 KiB；`pageSizeBytes`、`respectGitignore`、`includeHidden` 尚未从 profile 接入工具执行。
+查找和内容搜索的时间预算都从枚举目录开始，包含过滤、扫描和等待外部搜索工具退出。ZCode 全局插件在选定绑定后最多等 25 秒，远端每页按策略值与 20 秒中的较小值执行。旧工作区仍可根据长预算延长默认 SSH 交换时限。显式 `commandTimeoutMs` 和客户端上限仍有效。
+
+收到 `SCAN_TIME_LIMIT` 时，有 `nextCursor` 就用原条件继续；若连候选清单都未建成，首次游标会从头枚举。续页仍无法推进或宿主等待到期时，缩小 `path` 后重新查询。结果页仍限制为 64 KiB；`pageSizeBytes`、`respectGitignore`、`includeHidden` 尚未从 profile 接入工具执行。
 
 手工编辑 profile 中的 policy 节同样受 schema 校验：未知字段、非正整数或布尔类型错误会让配置加载失败并明确报出字段位置。
 
@@ -219,7 +221,7 @@ node build/cli/job.js doctor --workspace D:/RemoteWork/example/.ssh-mcp-workspac
 }
 ```
 
-- `maxBytes` 默认 65536，可设 1–1048576；它限制原始内容字节数，实际返回仍受独立的 64 KiB JSON 输出预算约束。文件本身无体积上限（#9 起流式交付）。
+- `maxBytes` 默认 65536，可设 1–1048576；它限制原始内容字节数，实际返回仍受独立的 64 KiB JSON 输出预算约束。文件本身无体积上限（#9 起流式交付）。 默认文本首页按字节窗口读取，不再为定位末行扫描全文。读取深处的行仍需定位起始行，连续阅读优先用 `nextOffset`。
 - `truncated` 表示本次请求区间是否因上限未返回完整；`nextOffset` 给出可继续读取的字节位置，`startOffset` / `endOffset` 标出本次实际范围。
 - `complete` 表示当前凭据的已知范围覆盖整个文件（来自实际读取及自身编辑后的继承）。局部区间读完可以同时出现 `truncated=false`、`complete=false`。
 - 读取时仅实际返回的范围计入 readToken。未读完时允许编辑已知范围；整文件覆盖与上传覆盖绑定 metadataOnly 观察版本（#10/#13），无需完整已读；下载覆盖绑定本机目标观察版本（#14，见下）。同一文件版本变化后旧凭据失效。
@@ -315,13 +317,13 @@ node <安装目录>/build/cli/job.js transfer pending --workspace <配置文件>
 ```
 
 - CLI `transfer start|wait|status|resume|cancel|ack` 均为共享服务客户端，服务未运行时自动 ensure；`transfer pending` 保持离线读取本机登记，不创建服务状态。`transfer start` 输出 `transfer-started`（未结束）或 `transfer-result`（终态），默认 55 秒 budget 是步骤间检查的软预算，前置摘要/登记及在途 SSH 交换可越过它，不是客户端等待时限。
-- ZCode 插件模式：`remote_upload`/`remote_download` 的 start 只持久登记并返回 `preparing`/`transferId`，服务托管驱动；`Stop`/`UserPromptSubmit` 离线发现待接管传输后写入服务登记并 ensure 服务；用对应工具 `action=status/resume/ack` 或按需用当前宿主命令工具运行 CLI `transfer wait` 获取结果。传输完成后不会触发扩展唤醒，需显式读取终态并 ack。
+- ZCode 插件模式：`remote_upload`/`remote_download` 的 start 只持久登记并返回 `preparing`/`transferId`，服务托管驱动；`Stop`/`UserPromptSubmit` 离线发现待接管传输后写入服务登记并 ensure 服务；用对应工具 `action=status/resume/ack` 或按需用当前宿主命令工具运行 CLI `transfer wait` 获取结果。传输完成后不会触发扩展唤醒，需显式读取终态并 ack。 同一个后台驱动连续持有执行权时，逐块记录进度，不因前台 55 秒预算重新校验整个前缀；断线恢复或接管仍执行恢复校验。
 - Codex/AGY/旧项目：按恢复钩子与当前宿主后台流程运行同一 CLI（Codex 命令会话续读、AGY `run_command`/`manage_task`、旧 ZCode 原生后台 Shell）；CLI 自动接入服务，结果格式与退出码保持兼容。
 - `transfer wait` 静默驱动/等待至终态，**期间不输出块级进度**，只在完成/失败/取消时输出一行 `transfer-result`（含 `acknowledgementRequired`；暂停输出 `transfer-wait-paused`）；`--wait-timeout` 到点输出 `transfer-wait-paused` 并以 0 退出（durable 进度保留，服务继续或可重新 wait 接续）。断线按有界退避重试。
 - 等待客户端被结束不取消传输；MCP 进程、会话去激活或本机服务重启后，用同一 `transferId` 重挂/接续即可继续（只重传未确认数据），服务崩溃恢复/停止不重传已确认块。
 - 继续原对话时，ZCode 插件 `UserPromptSubmit` 提示与旧恢复钩子都会列出同会话未确认传输（离线读取本机登记），给出接续/重挂指引；不要对同一目标重新 start 创建新传输。
 - 传输结果同样保持 pending 直到显式 `transfer ack`（或 MCP `action=ack`）；cancelled 结果也需要确认消费。`paused` 不能 ack；`unknown` 不可确认且不自动猜测。
-- MCP 终态结果包含 `acknowledgementRequired=true` 与具体 `nextAction`；运行中及 unknown 不可确认。`remote_transfer_pending` 按会话分页（每页 50 条），不连接 SSH 或触发维护。
+- MCP 终态结果包含 `acknowledgementRequired=true` 与具体 `nextAction`；运行中及 unknown 不可确认。`remote_transfer_pending` 按会话分页（每页 50 条），不连接 SSH 或触发维护。 传输确认最多等待 25 秒；收到 `ACK_OUTCOME_UNKNOWN` 时先查 `remote_transfer_pending`，仅对仍待确认且已核实的原 `transferId` 重试确认。
 - 服务崩溃/停止后 `service reap` 清理陈旧驱动与失效登记，但不误杀存活托管驱动/服务、不删除可恢复记录（含 paused 元数据）；核对启动时间/命令行防止 PID 复用误杀。
 - 本机源/目标须处于工作区或 `allowedLocalPaths`；不自动允许 `%TEMP%`。GNU tar 的 Windows 归档路径使用 `/c/...` 等 MSYS 路径或 `--force-local`，该规则不泛化到其他 tar 实现。
 
@@ -330,6 +332,10 @@ node <安装目录>/build/cli/job.js transfer pending --workspace <配置文件>
 ZCode 插件模式（推荐）：
 
 - 直接调用 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId` 与 `state=starting`；主回合不被等待占用，不需要 ZCode 原生后台 Shell，也不需要 `ssh-mcp-job run` 等待器。返回中的 `registration` 显示 inbox/服务登记状态；失败 warning 不丢失 `jobId`。
+- 启动调用最多等 25 秒，不限制任务运行时长。`START_NOT_SENT` 表示未发送启动请求；`START_UNCONFIRMED` 表示已发送但尚未核实，请用原 `jobId` 查 `remote_status`，不要重新运行命令。若宿主取消后没有收到编号，先查原会话的 `remote_pending`。
+- 若客户端异常退出后，任务一直为 `prepared`，先确认原任务是否仍需要执行。若要放弃，用原 `jobId` 调用 `remote_cancel`，核实状态变为 `cancelled` 后再 `remote_ack`。取消不会启动命令。
+- 升级或回退前请停止共用同一状态目录的旧 MCP、CLI 和等待服务，再统一更新。旧版本不识别禁止补发启动请求的 `dispatchGuarded` 标记。
+- `remote_wait` 仅观察状态和日志长度，不取日志正文。需要查看输出时用 `remote_output`，从你上次实际读取的位置继续；等待结束不等于日志已读。
 - 共享等待服务观察命令任务并持久化完成事件。扩展通过会话摘要确认空闲后发一条短唤醒，按宿主返回的操作编号追踪。排队、运行和等待审批期间不再发送；Stop、任务确认和超时均不能证明提醒结束。状态不明时等待下次 Prompt 恢复。
 - 全局 `UserPromptSubmit` 钩子从本机账本读取本会话的结果，按绑定和任务编号去重，失败优先、同类最新优先。完成结果、未完成任务和传输合计最多 10 条，整个提示最多 8 KiB。其余只报数量，按绑定查 `remote_pending`、`remote_service action=list` 或 `remote_transfer_pending`。若主动唤醒未附摘要，也用这些工具查询。[同会话唤醒规则](wake-single-flight.md)
 - 收到唤醒后核对状态、读取日志并处理结果，再调用 `remote_ack`；一次处理多项结果时用 `sessionId` 和 `jobIds`（1–50 个编号）批量确认。`remote_pending` 可离线查看本会话未确认任务；`remote_service` 只读查看服务观察摘要。
@@ -397,7 +403,7 @@ node <安装目录>/build/cli/job.js run --workspace <配置文件> --session <�
 
 任务和传输的结果、日志、读取凭据、旧 helper 与遗留临时文件按保留规则自动回收，无需定期手工清理：
 
-- **两级触发**：远端查询类动作（status/output/transfer_status 与文件查询）顺带做一次有界懒清理（60 秒节流）；工作区 MCP 每个工具调用与 job CLI 每次运行触发本机维护检查，距上一轮完成超过 `policy.maintenance.intervalMs`（默认 1 小时）才真正执行一轮——每轮先回收本机登记（任务与传输记录同规则），再驱动远端一轮，两端各自有互斥锁、持久游标与项数/时长双预算（默认 100 项/2 秒），预算中断下轮从游标续扫。
+- **两级触发**：远端查询类动作（status/output/transfer_status 与文件查询）顺带做一次有界懒清理（60 秒节流）；工作区 MCP 在适用的在线操作结束后异步触发本机维护检查，同一工作区复用在途检查，不占用前台等待预算；job CLI 仍按原流程触发检查，距上一轮完成超过 `policy.maintenance.intervalMs`（默认 1 小时）才真正执行一轮——每轮先回收本机登记（任务与传输记录同规则），再驱动远端一轮，两端各自有互斥锁、持久游标与项数/时长双预算（默认 100 项/2 秒），预算中断下轮从游标续扫。
 - **离线补做**：完成时间戳持久化在本机状态目录；客户端退出或 SSH 断连期间到期不保证立即删除，重连后第一次操作自动补做。没有远端守护进程或 cron。
 - **期限**（policy.retention 可配，变更只影响新记录）：已确认任务日志自 ack 起 3 天；已确认任务/传输结果记录自 ack 起 30 天；已结束未确认结果自结束起 30 天；结果 unknown 的记录自首次观察起 30 天（查询不续期）；中断传输数据自最后实际进展（无进展则注册）起 3 天。
 - **读取凭据**：readToken 连续 3 天无成功相关读取或编辑即失效，失效的凭据记录与索引由维护轮物理删除；被回收后编辑按 READ_REQUIRED 拒绝，重新读取需要的片段即可继续编辑（旧已读范围不会复活）。

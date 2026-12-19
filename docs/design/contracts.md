@@ -141,10 +141,11 @@ policy 配置节 schema 与规格默认值：limits（本机/远端每工作区�
 
 ### 搜索分页与预算（2026-09-13 已实施，票据 #11）
 
-- 每页序列化结果上限 64 KiB（`limit` 条数与字节预算任一满即停，`reason=RESULT_LIMIT`）；默认扫描预算 512 MiB / 10 秒（`reason=SCAN_BYTE_LIMIT` / `SCAN_TIME_LIMIT`）。MCP 从工作区配置传送 `scanBudgetBytes` 和 `scanBudgetMs` 给远端 helper；helper 继续接受整秒字段 `scanBudgetSeconds`，等值毫秒保持既有游标身份，改变预算则返回 `STALE_CURSOR`。时间预算从候选文件列表建成并核对游标后起算，扫描字节按读取数据记账，单页最多超出一个读取块。**无单文件大小排除，200 MiB 网表可搜索**。
+- 每页序列化结果上限 64 KiB（`limit` 条数与字节预算任一满即停，`reason=RESULT_LIMIT`）；默认扫描预算 512 MiB / 10 秒（`reason=SCAN_BYTE_LIMIT` / `SCAN_TIME_LIMIT`）。MCP 从工作区配置传送 `scanBudgetBytes` 和 `scanBudgetMs` 给远端 helper；helper 继续接受整秒字段 `scanBudgetSeconds`，等值毫秒保持既有游标身份，改变预算则返回 `STALE_CURSOR`。时间预算从枚举候选文件前起算，覆盖过滤、内容扫描与外部后端排空；ZCode 全局插件的远端扫描另有 20 秒上限，绑定选定后搜索调用最多等 25 秒，保留原策略值参与游标校验，扫描字节按读取数据记账，单页最多超出一个读取块。**无单文件大小排除，200 MiB 网表可搜索**。
 - 预算或页满耗尽返回 `truncated=true`、`reason` 与 `nextCursor`，不冒充"没有匹配"；无匹配且扫完返回 `truncated=false, matches=[]`。
-- 游标（base64 JSON）绑定查询串、文件名过滤、隐藏/ignore 开关、预算参数与**候选文件列表摘要**：列表变化（目录增删文件）→ `STALE_CURSOR`，需新查询；续扫文件版本（stat 元数据哈希）变化 → `CURSOR_CONFLICT`。已扫完的文件不再重扫（按候选列表位置跳过）；当前文件按字节/行位置续扫，回退锚点保证不丢已见未留的命中，行号过滤保证不重复。跨文件目录是尽力枚举，不承诺快照。
-- 喂给扫描进程的输入流带背压（selectors 事件驱动读写，单行输出缓冲有界）；超时后强杀子进程时游标回退到最后一个已喂块，不越过被丢弃的输出。
+- 若首页在建成完整候选清单前超时，返回空的 `SCAN_TIME_LIMIT` 部分页，重启游标仅绑定当前查询条件，不记录未完成的列表。续页在枚举时再次超时，或后端超时且游标无法前进时，返回 `SCAN_TIME_LIMIT` 错误，需缩小目录或检查后端。
+- 正常续页游标（base64 JSON）绑定查询串、文件名过滤、隐藏/ignore 开关、预算参数与**候选文件列表摘要**：列表变化（目录增删文件）→ `STALE_CURSOR`，需新查询；续扫文件版本（stat 元数据哈希）变化 → `CURSOR_CONFLICT`。已扫完的文件不再重扫（按候选列表位置跳过）；当前文件按字节/行位置续扫，回退锚点保证不丢已见未留的命中，行号过滤保证不重复。跨文件目录是尽力枚举，不承诺快照。
+- 喂给扫描进程的输入流带背压（selectors 事件驱动读写，单行输出缓冲有界）；超时后强杀子进程时游标以最后返回命中为锚点；无命中时回退至本次首个未确认块，不越过被丢弃的输出。
 - 搜索结果不签发 readToken；Agent 仍须 remote_read 目标片段。
 
 **未实测边界**：上述行为已在 WSL（真 GNU grep + 假 rg/假 grep 后端）与 CentOS 7 VM（GNU grep 降级路径）自动化验证；内网离线现场已随 v2.0.0 于 2026-09-14 通过用户验收。
@@ -221,6 +222,8 @@ MCP 提供查询、列举、读日志、短时等待和取消能力。若另行�
 - 动作：`handshake`（幂等激活协议）、`task_register`（登记并分配标识）、`task_start`（执行已登记任务）。三个动作都要求显式 `protocol: 2` 字段，缺失返回 `INVALID_PROTOCOL`。
 - `task_start` 找不到登记记录（含记录已被清理删除）一律返回 `REQUEST_EXPIRED_OR_UNKNOWN`，不走创建分支；重复 `task_start`（含启动响应丢失后的重试）按登记幂等，同一登记至多执行一次。
 - 登记成功但从未启动的记录可观察为 `prepared` 状态；登记期参数校验失败（`INVALID_COMMAND` / `INVALID_ENV` / `INVALID_TIMEOUT` / `INVALID_LIMIT`）不产生任何本地或远端任务记录，错误原样透传。启动期工作目录缺失（`INVALID_CWD`）与远端记录消失（`REQUEST_EXPIRED_OR_UNKNOWN`）落本地 `rejected.json` 并归类 `START_REJECTED`，可按既有流程确认。
+- ZCode 插件 `remote_bash` 从绑定发现开始共用 25 秒前台预算，不限制命令自身的运行时间。取消或超时时，若尚未发送 `task_start`，返回 `START_NOT_SENT`，远端可能已有 `prepared` 登记；已建本机记录的任务会保存启动拒绝。若已发送但前台未完成，返回 `START_UNCONFIRMED` 和原 `jobId`，用原编号核对，不重新登记。迟到的启动回执和观察登记继续落盘。
+- 可取消的启动在本机记录中写入 `dispatchGuarded: true`，禁止其他进程在开通道期间通过对账发起执行。仅当启动请求已经发出但回执丢失时，才解除这一保护，允许沿用原编号幂等对账。共用状态目录的旧进程不识别该标记，升级须一起更新并重启。
 - 版本握手与排空门槛：升级时旧入口 `start` 在协议激活前仍可创建任务（升级窗口），激活后仅保留对已存在任务的幂等观察重放，创建一律拒绝 `PROTOCOL_UPGRADE_REQUIRED`。存在**观察上仍在运行**的旧协议任务时，握手与登记返回 `LEGACY_TASKS_PENDING` 并列出阻塞标识，不静默强杀；旧任务保持可查询、可取消、可确认。判活与 status 同源（describe）：worker 已消失而记录仅形态上未终态的旧任务观察为 unknown，不再写入任何数据，也不阻塞切换——其记录按「生命周期与回收」节的 unknown 期限在协议激活后回收（#20 收紧；此前仅按 state.json 字段判定，死记录会永久阻塞升级）。激活检查与旧入口创建经同一固定协议锁串行，两种协议不会同时接收新写入；文件锁槽的旧 per-path 锁切换门槛（`LOCK_SWITCH_BLOCKED`，#8）继续独立生效。
 - 本机跟进记录新增 `protocol: 2` 标记区分新旧任务：协议任务的对账重放走 `task_start`（仅携带标识）；无标记的旧记录继续按旧入口形状重放。旧任务记录迁移与到期回收不在本契约段（见 #20、#16）。
 
@@ -241,7 +244,8 @@ MCP 提供查询、列举、读日志、短时等待和取消能力。若另行�
 - `waitTimeout` 仅结束本次等待并返回当前状态，不杀远端进程。
 - `executionTimeout` 是显式的远端任务执行上限；未设定时不沿用上游 30 秒命令超时自动终止任务。
 - 本机 Shell 退出、MCP 重启或 SSH 断开都不是取消指令。
-- 取消首先验证任务的进程身份，再对受管理进程组请求终止；宽限期后按策略升级，并核对实际结果。不能只依赖可复用 PID，也不能将“发出信号”当成“已经终止”。
+- 若启动进程中断、原编号仍为 `prepared`，可显式调用 `remote_cancel`。取消与 `task_start` 持同一把任务锁；若尚未启动，则直接写终态 `cancelled`（`CANCELLED_BEFORE_START`，无退出码和执行日志），迟到的启动不得执行命令。核对后用 `remote_ack` 确认，按正常终态期限回收。
+- 已启动任务的取消首先验证任务的进程身份，再对受管理进程组请求终止；宽限期后按策略升级，并核对实际结果。不能只依赖可复用 PID，也不能将“发出信号”当成“已经终止”。
 - 取消与自然结束竞争时返回核实后的事实。主动逃离受管理进程组的程序不承诺全面回收，需在结果中区分控制范围。
 
 ### 日志与大输出
@@ -258,7 +262,7 @@ MCP 提供查询、列举、读日志、短时等待和取消能力。若另行�
 
 按 [ADR 0010](../adr/0010-state-cleanup-lifecycle.md) 与规格 7.1/7.2 实施两级触发与四类期限，#17 在同一轮次内追加凭据、helper 与遗留临时三类：
 
-- **触发**：懒清理挂在查询类 helper 动作上（status/output/transfer_status/file_read/file_list/file_find/file_search，在查询动作的结果计算完成后、响应发回前同步顺带执行，清理失败不影响查询结果本身），60 秒节流；由于 SSH exec 通道按进程交付输出，首个 60 秒节流窗口内的查询响应可能附带该延迟，至多占用一轮维护预算（默认 2 秒），窗口之后的查询不触发清理、无额外延迟；每小时在线维护由本机驱动——工作区 MCP 每个工具调用与 job CLI 每次运行触发 `maybeMaintain`（`pending` 保持离线安全查询不触发），按 `policy.maintenance.intervalMs`（默认 1 小时）节流，`ssh-mcp-job maintain` 可显式执行一轮。`lastCompletedAt` 持久化在本机 identity 目录：进程退出或 SSH 断连期间的到期数据在下一次触发（重连后首个操作）补做清理，无远端守护进程或 cron。
+- **触发**：懒清理挂在查询类 helper 动作上（status/output/transfer_status/file_read/file_list/file_find/file_search，在查询动作的结果计算完成后、响应发回前同步顺带执行，清理失败不影响查询结果本身），60 秒节流；由于 SSH exec 通道按进程交付输出，首个 60 秒节流窗口内的查询响应可能附带该延迟，至多占用一轮维护预算（默认 2 秒），窗口之后的查询不触发清理、无额外延迟；每小时在线维护由本机驱动——工作区 MCP 常规在线工具（含单条 `remote_ack`）在前台动作结束后异步触发 `maybeMaintain`，同一运行时合并在途维护；`pending` 和批量确认不触发，空间报告展示生成时已完成的维护。job CLI 仍按原路径同步维护，按 `policy.maintenance.intervalMs`（默认 1 小时）节流，`ssh-mcp-job maintain` 可显式执行一轮。`lastCompletedAt` 持久化在本机 identity 目录：进程退出或 SSH 断连期间的到期数据在下一次触发（重连后首个操作）补做清理，无远端守护进程或 cron。
 - **互斥与预算**：远端一轮持有 `<状态根>/locks/maintenance` flock（非阻塞，拿不到返回 `skipped:busy`），维护各段的名字序游标（jobs/transfers/reads/helpers/资源登记，扫到头重置）。每处理 16 项保存一次游标，正常结束或预算用尽时保存本轮进度。异常退出时，最近检查点之后未保存的游标推进最多涉及 16 项；已扫完的段照常重置游标，下一轮可从头扫描。懒清理的节流时间戳与本轮游标和计数一并保存。各轮受项数与时长双预算约束（默认 100 项 / 2 秒，`policy.maintenance` 可配，五段共享同一预算）；每轮结束把聚合计数（removedJobs/purgedLogs/markedUnknown/removedTransfers/removedReadTokens/removedReadIndexes/removedHelpers/reclaimedResources/unknownResources/itemsConsidered，#19 补记、#17 扩至五段）持久化进 maintenance.json 的 `lastSummary`，供空间汇总读取——逐条名字清单不落盘。本机一轮同样有双预算，按下文「状态与临时数据的空间额度」所述的本机状态锁跨进程互斥。删除任务目录持该任务锁、删除传输目录持其传输槽锁（与 #15 取消同款"无在途块"证据），拿不到锁的条目本轮跳过；资源登记的回收逐项持账本锁（maintenance 锁 → 账本锁方向，符合槽锁先于账本锁的锁序）。
 - **远端维护预算参数**：`maxItemsPerRun`（1–100000 项）和 `timeBudgetMs`（1–3600000 毫秒）按「请求 > 远端 `ledger/policy.json` 的 `maintenance` 节 > 默认值」选值，只接受范围内的整数。请求参数不合法时拒绝该请求；远端配置中的不合法值不参与覆盖，缺少合法覆盖时使用默认值。
 - **期限**（全部可经请求覆盖 > 远端 policy.json 的 retentionMs 节 > 规格默认；加速时钟 `SSH_MCP_TEST_CLOCK` 用于期限判定）：已确认任务日志自 ack 起 3 天（删 stdout/stderr/launcher.log 并写 purged.json，dedup 记录保留）；已确认任务/传输结果记录自 ack 起 30 天（整目录回收）；已结束未确认结果自 completedAt 起 30 天（整目录回收，含日志）；unknown 形态任务（starting 卡死/worker 消失的观察结论）自**首次观察**起 30 天——首次维护写入 `unknown.json` 仅记一次，查询与核实失败不续期；中断传输数据自最后实际进展（无进展则注册时刻）起 3 天。

@@ -1155,6 +1155,74 @@ class RemoteFilesTest(unittest.TestCase):
         self.assertIsNone(tail['nextOffset'])
         self.assertEqual(tail['text'], ''.join(line_of(size // 64 - index) for index in (2, 1, 0)))
 
+    def test_bounded_line_io_skips_unneeded_tail_and_never_rescans_prefix(self):
+        path = self.work / 'bounded.txt'
+        path.write_bytes(b'1234567\n' * (2 * 1024 * 1024))
+        service = self.service()
+        original_open = Path.open
+
+        def measure(**request):
+            reads = []
+
+            def observe(target, *args, **kwargs):
+                stream = original_open(target, *args, **kwargs)
+                if target == path and args == ('rb',):
+                    read = stream.read
+
+                    def counted(*params):
+                        chunk = read(*params)
+                        reads.append(len(chunk))
+                        return chunk
+
+                    stream.read = counted
+                return stream
+
+            with patch.object(Path, 'open', observe):
+                result = service.read(dict(request, path=path.name, maxBytes=4096))
+            self.assertTrue(reads)
+            return result, sum(reads)
+
+        for selectors in ({}, {'toLine': 2000000}):
+            with self.subTest(**selectors):
+                page, count = measure(**selectors)
+                self.assertEqual((page['nextOffset'], page['lineEnd'], page['lineEndComplete']),
+                                 (4096, 512, True))
+                self.assertLessEqual(count, 4096 + 3)  # delivery plus BOM probe
+        late, count = measure(fromLine=2000000, toLine=2000001)
+        self.assertEqual(late['text'], '1234567\n' * 2)
+        self.assertIsNone(late['nextOffset'])
+        self.assertLessEqual(count, late['startOffset'] + self.helper_module().MAX_STREAM_CHUNK + 4096 + 3)
+
+    def test_bounded_line_io_rejects_growth_past_original_window(self):
+        path = self.work / 'growing.txt'
+        path.write_bytes(b'a\n')
+        files = self.helper_module()
+        service = self.service()
+        locate = files.scan_to_line_start
+
+        def grow(*args):
+            with path.open('ab') as source:
+                source.write(b'b\nc\n')
+            return locate(*args)
+
+        with patch.object(files, 'scan_to_line_start', grow):
+            self.read_rejects(service, {'path': path.name, 'fromLine': 3, 'toLine': 3}, 'FILE_CONFLICT')
+
+    def test_bounded_line_io_honours_exact_limit_and_utf8_crlf_boundaries(self):
+        path = self.work / 'boundaries.txt'
+        path.write_bytes(b'\xef\xbb\xbf' + '中\r\n'.encode('utf8') + b'\xff\n')
+        service = self.service()
+        exact = service.read({'path': path.name, 'toLine': 1, 'maxBytes': 5})
+        self.assertEqual((exact['text'], exact['startOffset'], exact['endOffset'], exact['nextOffset']),
+                         ('中\r\n', 3, 8, None))
+        self.assertTrue(exact['lineEndComplete'])
+        self.assertFalse(exact['complete'])
+        partial = service.read({'path': path.name, 'toLine': 1, 'maxBytes': 4})
+        self.assertEqual((partial['text'], partial['lineEndComplete'], partial['nextOffset']),
+                         ('中\r', False, 7))
+        # Invalid bytes outside the requested line must never reach the decoder.
+        self.assertEqual(service.read({'path': path.name, 'toLine': 1})['text'], exact['text'])
+
     def test_line_requests_scan_to_boundaries_without_transmitting_the_prefix(self):
         size = 64 * 1024 * 1024
         total = size // 64

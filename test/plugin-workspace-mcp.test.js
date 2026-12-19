@@ -124,11 +124,44 @@ RemoteAgentClient.prototype.call = async function (action, request, options) {
 };`;
 }
 
+it('plugin discovery keeps cursor policy and caps both search and find before host timeout', async () => {
+  await withFixture('search-budget', async ({ root, connect }) => {
+    await writeSsh(root);
+    await writeProfile(root, '.ssh-mcp-workspace.json', profile({
+      policy: { search: { timeBudgetMs: 60000 } },
+    }));
+    const preload = await writePreload(root, genericCallPreload() + `
+const timeout = AbortSignal.timeout;
+let deadline;
+AbortSignal.timeout = ms => ms === 25000 ? (deadline = new AbortController()).signal : timeout(ms);
+const call = RemoteAgentClient.prototype.call;
+RemoteAgentClient.prototype.call = async function(action, request, options) {
+  if (request.pattern === 'hang') {
+    deadline.abort();
+    return new Promise(() => {});
+  }
+  return call.call(this, action, request, options);
+};`);
+    const client = await connect({ preload });
+    const query = (name, pattern) => client.callTool({
+      name, arguments: { pattern }, _meta: { session_id: 'session', workspace_path: root },
+    }, undefined, { timeout: 2000 });
+    for (const tool of ['remote_search', 'remote_find']) {
+      const result = parseResult(await query(tool, 'ordinary'));
+      assert.equal(result.request.scanBudgetMs, 60000);
+      assert.equal(result.request.hostBudgetMs, 20000);
+      assert.equal(result.options.timeoutMs, 25000);
+      expectError(await query(tool, 'hang'), 'SCAN_TIME_LIMIT');
+    }
+  });
+});
+
 function taskFakePreload({ logFile, failTaskStart = false } = {}) {
   return `import { appendFile } from 'node:fs/promises';
 import { RemoteAgentClient } from ${JSON.stringify(remoteClientUrl)};
 let nextJob = 1;
-RemoteAgentClient.prototype.call = async function (action, request) {
+RemoteAgentClient.prototype.call = async function (action, request, options) {
+  options?.beforeSend?.();
   ${logFile
     ? `if (action !== 'maintenance') await appendFile(${JSON.stringify(logFile)}, JSON.stringify({ action, request }) + '\\n');`
     : ''}
@@ -482,6 +515,97 @@ it('infers session identity from request metadata and only permits a matching or
       const reply = await client.callTool({ name, arguments: { jobId: 'job-1', sessionId: 'sess-meta' }, _meta: otherMeta });
       expectError(reply, 'SESSION_SCOPE_MISMATCH');
     }
+  });
+});
+
+it('remote_bash stops before task_start when the registration outlives the 25s request budget', async () => {
+  await withFixture('start-budget', async ({ root, connect }) => {
+    await writeSsh(root);
+    await writeProfile(root, '.ssh-mcp-workspace.json', profile());
+    const log = join(root, 'actions');
+    const preload = await writePreload(root, `
+import { appendFile } from 'node:fs/promises';
+import { RemoteAgentClient } from ${JSON.stringify(remoteClientUrl)};
+const deadline = new AbortController(), original = AbortSignal.timeout;
+AbortSignal.timeout = ms => ms === 25000 ? deadline.signal : original(ms);
+RemoteAgentClient.prototype.call = async (action, request, options) => {
+  options?.beforeSend?.();
+  await appendFile(${JSON.stringify(log)}, action + '\\n');
+  if (action === 'task_register') deadline.abort();
+  return { jobId: 'never-start' };
+};`);
+    const client = await connect({ preload });
+    const meta = { session_id: 'user', workspace_path: root };
+    const result = await client.callTool({ name: 'remote_bash', arguments: { intent: 'probe', command: 'true' }, _meta: meta });
+    expectError(result, 'START_NOT_SENT');
+    const pending = parseResult(await client.callTool({ name: 'remote_pending', arguments: {}, _meta: meta }));
+    assert.deepEqual(pending.tasks, []);
+    assert.equal((await readFile(log, 'utf8')).trim(), 'task_register');
+  });
+});
+
+it('remote_bash returns jobId on deadline after SSH dispatch, then persists the late receipt and inbox', async () => {
+  await withFixture('start-late', async ({ root, connect }) => {
+    await writeSsh(root);
+    const path = join(root, '.ssh-mcp-workspace.json');
+    await writeProfile(root, '.ssh-mcp-workspace.json', profile());
+    const preload = await writePreload(root, `
+import { RemoteAgentClient } from ${JSON.stringify(remoteClientUrl)};
+import { setTimeout as delay } from 'node:timers/promises';
+const deadline = new AbortController(), original = AbortSignal.timeout;
+AbortSignal.timeout = ms => ms === 25000 ? deadline.signal : original(ms);
+RemoteAgentClient.prototype.call = async (action, request, options) => {
+  options?.beforeSend?.();
+  if (action === 'task_start') {
+    deadline.abort();
+    await delay(150);
+  }
+  return { jobId: 'late' };
+};`);
+    const client = await connect({ preload });
+    const result = await client.callTool({ name: 'remote_bash', arguments: { intent: 'probe', command: 'true' },
+      _meta: { session_id: 'user', workspace_path: root } });
+    assert.equal(expectError(result, 'START_UNCONFIRMED').jobId, 'late');
+    const config = await loadWorkspaceConfig(path);
+    const dir = join(identityStateDirectory(config.localStateDir, config.identity), 'tasks', 'late');
+    const inbox = join(root, 'service-state', 'inbox');
+    for (let n = 0; n < 100 && !(await readdir(inbox).catch(() => [])).length; ++n) {
+      await new Promise(done => setTimeout(done, 20));
+    }
+    assert.equal((await readdir(inbox)).length, 1);
+    assert.deepEqual(JSON.parse(await readFile(join(dir, 'started.json'), 'utf8')), { confirmed: true });
+  });
+});
+
+it('online tools finish before maintenance and coalesce it across calls', async () => {
+  await withFixture('background-maintenance', async ({ root, connect }) => {
+    await writeSsh(root);
+    await writeProfile(root, '.ssh-mcp-workspace.json', profile());
+    const log = join(root, 'runs');
+    const release = join(root, 'release');
+    const url = new URL('../build/services/maintenance.js', import.meta.url).href;
+    const preload = await writePreload(root, `
+import { access as exists, appendFile as log } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { MaintenanceService } from ${JSON.stringify(url)};
+MaintenanceService.prototype.maybeMaintain = async function () {
+  await log(${JSON.stringify(log)}, 'start\\n');
+  while (!await exists(${JSON.stringify(release)}).then(() => true, () => false)) await delay(10);
+  throw new Error('ignored maintenance failure');
+};
+${genericCallPreload()}`);
+    const client = await connect({ preload });
+    try {
+      for (let n = 0; n < 2; n++) {
+        const reply = await client.callTool({ name: 'remote_workspace', arguments: {},
+          _meta: { workspace_path: root, session_id: 'user' } }, undefined, { timeout: 2000 });
+        assert.equal(reply.isError, undefined);
+      }
+      for (let n = 0; n < 100 && !(await readFile(log, 'utf8').catch(() => '')); ++n) {
+        await new Promise(done => setTimeout(done, 10));
+      }
+      assert.equal(await readFile(log, 'utf8'), 'start\n');
+    } finally { await writeFile(release, ''); }
   });
 });
 

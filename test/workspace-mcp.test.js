@@ -191,6 +191,88 @@ RemoteAgentClient.prototype.call = async function (action, { jobId, jobIds }, op
   return { directory, client, call, read, pending };
 }
 
+it('remote_wait observes a completed task with large logs in one metadata request', async t => {
+  const { directory, call, read } = await ackFixture(t, ['done'], {
+    preloadSetup: `
+import { appendFile } from 'node:fs/promises';
+import { join } from 'node:path';
+`,
+    beforeExchange: `
+if (action !== 'maintenance') await appendFile(join(directory, 'calls'), action + '\\n');
+const task = { jobId, state: 'exited', exitCode: 7, completedAt: 123 };
+if (action === 'wait_snapshot') return { task, stdoutOffset: 1048576, stderrOffset: 6 };
+if (action === 'status') return task;
+if (action === 'output') {
+  const { stdoutOffset, stderrOffset, maxBytes, tail } = arguments[1];
+  const chunk = (offset, size) => {
+    const start = tail ? Math.max(0, size - maxBytes) : offset;
+    const nextOffset = Math.min(size, start + maxBytes);
+    return { nextOffset, hasMore: nextOffset < size, data: Buffer.alloc(nextOffset - start).toString('base64') };
+  };
+  return { jobId, state: 'exited', terminal: true, stdout: chunk(stdoutOffset, 1048576), stderr: chunk(stderrOffset, 6) };
+}
+`,
+  });
+  const result = read(await call('remote_wait', { jobId: 'done' }));
+  assert.equal(result.timedOut, false);
+  assert.equal(result.task.exitCode, 7);
+  assert.ok(result.task.eventId);
+  assert.equal(result.stdoutOffset, 1048576);
+  assert.equal(result.stderrOffset, 6);
+  assert.equal(await readFile(join(directory, 'calls'), 'utf8'), 'wait_snapshot\n');
+});
+
+it('remote_wait keeps the last observed offsets on timeout and distinguishes unknown workers', async t => {
+  const { call, read } = await ackFixture(t, ['running', 'unknown'], {
+    beforeExchange: `
+if (action === 'wait_snapshot') return {
+  task: { jobId, state: jobId, reason: jobId === 'unknown' ? 'WORKER_UNAVAILABLE' : undefined },
+  stdoutOffset: 1048576, stderrOffset: 5,
+};
+`,
+  });
+  const running = read(await call('remote_wait', { jobId: 'running', waitTimeoutMs: 200 }));
+  assert.equal(running.timedOut, true);
+  assert.equal(running.task.state, 'running');
+  assert.deepEqual([running.stdoutOffset, running.stderrOffset], [1048576, 5]);
+  const unknown = read(await call('remote_wait', { jobId: 'unknown' }));
+  assert.equal(unknown.timedOut, false);
+  assert.equal(unknown.task.reason, 'WORKER_UNAVAILABLE');
+});
+
+it('remote_wait cancellation interrupts a blocked poll without cancelling the task', async t => {
+  const taskUrl = new URL('../build/services/task-service.js', import.meta.url).href;
+  const { directory, call, pending } = await ackFixture(t, ['running'], {
+    preloadSetup: `
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { TaskService } from ${JSON.stringify(taskUrl)};
+const wait = TaskService.prototype.wait;
+TaskService.prototype.wait = async function (...args) {
+  try { return await wait.apply(this, args); }
+  finally { await writeFile(join(directory, 'wait-finished'), ''); }
+};
+`,
+    beforeExchange: `
+if (action === 'wait_snapshot' || action === 'output') {
+  await writeFile(join(directory, 'poll-started'), '');
+  await new Promise(() => {});
+}
+if (action === 'cancel') await writeFile(join(directory, 'cancelled-task'), '');
+`,
+  });
+  const exists = name => access(join(directory, name)).then(() => true, () => false);
+  const controller = new AbortController();
+  const cancelled = assert.rejects(call('remote_wait', { jobId: 'running', waitTimeoutMs: 10000 },
+    'owner', { signal: controller.signal, timeout: 5000 }), /stop observation/);
+  await waitForAckTest(() => exists('poll-started'));
+  controller.abort(new Error('stop observation'));
+  await cancelled;
+  await waitForAckTest(() => exists('wait-finished'));
+  assert.equal(await exists('cancelled-task'), false);
+  assert.deepEqual(await pending(), ['running']);
+});
+
 it('remote_ack confirms a batch independently without changing the single-task contract', async t => {
   const { call, read, pending } = await ackFixture(t, ['done-a', 'running', 'done-b', 'single'], { foreign: ['foreign'] });
   const acknowledgement = await call('remote_ack', { jobIds: ['done-a', 'running', 'foreign', 'done-b', 'done-a'] });

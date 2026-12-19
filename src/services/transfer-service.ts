@@ -21,7 +21,7 @@
  *
  * Register-then-execute (issue #7 shape): transfer_register durably assigns
  * the identifier first, then start/resume/block/fetch/verify/commit only
- * accept that identifier. The start/resume budget (budgetMs) bounds one
+ * accept that identifier. The foreground start/resume budget (budgetMs) bounds one
  * driving call: when it runs out, the bounded progress returns with
  * budgetExhausted=true and a resume hint; nothing about the transfer itself
  * failed. Cancellation (issue #15) confirms the stop -- the remote lock for
@@ -83,7 +83,7 @@ const TERMINAL_TRANSFER_STATES = new Set(["completed", "failed", "cancelled", "i
  * offline stubs (the recovery hook lists registrations without any network). */
 export interface TransferRemote {
   call<T = Record<string, unknown>>(action: string, request: Record<string, unknown>, options?: { timeoutMs?: number }): Promise<T>;
-  exchange<T = Record<string, unknown>>(action: string, input: Buffer, options?: { timeoutMs?: number }): Promise<T>;
+  exchange<T = Record<string, unknown>>(action: string, input: Buffer, options?: { timeoutMs?: number; beforeSend?: () => void }): Promise<T>;
   exchangeBinary(action: string, input: Buffer, options?: { timeoutMs?: number }):
     Promise<{ control: Record<string, unknown>; payload: Buffer; result: Record<string, unknown> }>;
 }
@@ -258,13 +258,13 @@ export class TransferService {
   /** Issue one transfer action over the raw exchange path with the shared
    * request fields the remote boundary checks rebuild from. */
   private async raw<T = Record<string, unknown>>(action: string, sessionId: string, request: Record<string, unknown>,
-    signal?: AbortSignal): Promise<T> {
+    signal?: AbortSignal, beforeSend?: () => void): Promise<T> {
     throwIfStopped(signal);
     return this.remote.exchange<T>(action, Buffer.from(JSON.stringify({
       ...request, workspaceRoot: this.config.remoteRoot, sessionId,
       directoryScope: this.config.directoryScope,
       allowedRemotePaths: this.config.sshConfigs[this.config.connectionName].allowedRemotePaths ?? [],
-    }), "utf8"), { timeoutMs: EXCHANGE_TIMEOUT_MS });
+    }), "utf8"), { timeoutMs: EXCHANGE_TIMEOUT_MS, ...(beforeSend && { beforeSend }) });
   }
 
   private async localRecord(transferId: string, sessionId: string): Promise<LocalTransferRecord> {
@@ -633,6 +633,9 @@ export class TransferService {
   private async driveUpload(handle: FileHandle, record: LocalTransferRecord, sessionId: string,
     offset: number, deadline: number, signal?: AbortSignal): Promise<TransferOutcome> {
     const { chunkSize, totalBytes } = record;
+    // A background driver holds the execution claim and checkpoints every
+    // block. Only a real re-entry (e.g. after a disconnect) needs resume/heal.
+    if (record.background) deadline = Infinity;
     const buffer = Buffer.alloc(chunkSize);
     let blocksSent = 0;
     while (offset < totalBytes) {
@@ -665,6 +668,9 @@ export class TransferService {
       }
     }
     throwIfStopped(signal);
+    if (record.background && await this.cancelRequested(record.transferId)) {
+      throw new RemoteAgentError("TRANSFER_CANCEL_REQUESTED", "Cancellation requested before verification");
+    }
     // All blocks are confirmed now, but verify and commit each spend up to a
     // full exchange timeout (60 s apiece); running them past the deadline
     // would let one call overshoot budgetMs by up to two exchanges. With the
@@ -837,6 +843,8 @@ export class TransferService {
   private async driveDownload(record: LocalTransferRecord, sessionId: string,
     offset: number, deadline: number, signal?: AbortSignal): Promise<TransferOutcome> {
     const { chunkSize, totalBytes } = record;
+    // Keep the same verified receiver open while this driver owns the transfer.
+    if (record.background) deadline = Infinity;
     const handle = await open(record.tempPath!, "r+");
     let blocksFetched = 0;
     try {
@@ -879,6 +887,9 @@ export class TransferService {
         await this.saveRecord(record);
       }
       throwIfStopped(signal);
+      if (record.background && await this.cancelRequested(record.transferId)) {
+        throw new RemoteAgentError("TRANSFER_CANCEL_REQUESTED", "Cancellation requested before verification");
+      }
       // All blocks are persisted now, but the receiver digest, verify and
       // commit each spend up to the extended exchange timeout; when the budget
       // ran out with the last block, defer them to a resume (which skips the
@@ -1489,52 +1500,77 @@ export class TransferService {
 
   /** Consume a terminal result (issue #15). Kept separate from status, which
    * stays a read-only observation; an unknown outcome is never acknowledged. */
-  async acknowledge(sessionId: string, transferId: string): Promise<{ acknowledged: boolean; transferId: string; state: string }> {
+  async acknowledge(sessionId: string, transferId: string, requestSignal?: AbortSignal) {
+    if (!requestSignal) return this.confirmTransfer(sessionId, transferId);
+    // MCP has one deadline across lookup, SSH setup, ack and any commit replay.
+    // Do not drop the local receipt if an already-sent ack returns late.
+    const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(25_000)]);
+    const unknown = this.uncertainAck(transferId);
+    if (signal.aborted) throw unknown;
+    let stop!: () => void;
+    const stopped = new Promise<never>((_, reject) => { stop = () => reject(unknown); });
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      return await Promise.race([this.confirmTransfer(sessionId, transferId, signal), stopped]);
+    } catch (error) {
+      if (signal.aborted) throw unknown;
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", stop);
+    }
+  }
+
+  private uncertainAck(transferId: string) {
+    return Object.assign(new RemoteAgentError("ACK_OUTCOME_UNKNOWN",
+      "Confirmation not verified; check remote_transfer_pending for this transferId before retrying ack."),
+      { transferId, retriable: true });
+  }
+
+  private async confirmTransfer(sessionId: string, transferId: string, signal?: AbortSignal) {
     const record = await this.localRecord(transferId, sessionId);
-    if (record.background && record.state === "unknown") {
+    throwIfStopped(signal);
+    let state = record.state;
+    if (state === "unknown") {
       throw new RemoteAgentError("TRANSFER_STATE_UNKNOWN", "An unverified outcome cannot be acknowledged; inspect it first");
     }
-    if (record.background && !TERMINAL_TRANSFER_STATES.has(record.state ?? "preparing")) {
+    if ((record.background || record.direction === "download") && !TERMINAL_TRANSFER_STATES.has(state ?? "")) {
       throw new RemoteAgentError("TRANSFER_NOT_FINISHED",
         "Resume the original transfer until its local result is saved before acknowledging it");
     }
     const localOnly = record.background && record.initialRequest && !record.registrationPending;
-    const state = record.direction === "download" || localOnly
-      ? record.state ?? "prepared"
-      : await this.raw<{ state: string }>("transfer_status", sessionId, { transferId })
-        .then(observed => observed.state)
-        .catch(error => {
-          // The remote registration may already be reclaimed (#16). A locally
-          // converged terminal mirror is then the only authority left, and it
-          // is sufficient to consume: without this fallback a converged
-          // upload record could never be acknowledged at all.
-          if ((error as RemoteAgentError).code !== "REQUEST_EXPIRED_OR_UNKNOWN") throw error;
-          if (typeof record.state !== "string") throw error;
-          return record.state;
-        });
-    if (state === "unknown") {
-      throw new RemoteAgentError("TRANSFER_STATE_UNKNOWN", "An unverified outcome cannot be acknowledged; inspect it first");
-    }
-    if (!TERMINAL_TRANSFER_STATES.has(state)) {
-      throw new RemoteAgentError("TRANSFER_NOT_FINISHED", "Only a terminal transfer result can be acknowledged");
-    }
-    // A reclaimed remote registration has nothing left to consume remotely;
-    // the local ack.json is then the whole record.
     if (!localOnly) {
+      // The remote ack checks scope and terminal state under its transfer lock.
+      // A separate status request would be slower and could race reclamation.
+      let dispatched = false;
+      const beforeSend = signal ? () => {
+        signal.throwIfAborted();
+        dispatched = true;
+      } : undefined;
+      const ack = () => this.raw<{ acknowledged: boolean; transferId: string; state: string }>(
+        "transfer_ack", sessionId, { transferId }, signal, beforeSend);
       try {
-        await this.raw("transfer_ack", sessionId, { transferId }).catch(async error => {
+        const result = await ack().catch(async error => {
           if (error.code !== "TRANSFER_NOT_FINISHED" || record.direction !== "download" || state !== "completed") throw error;
-          // Shutdown can interrupt the sender commit after local publication.
-          // Only a matching durable receiver receipt authorizes this replay.
+          // Only a matching durable receiver receipt authorizes a missed sender commit.
           const receipt = JSON.parse(await readFile(join(this.directory, transferId, "receipt.json"), "utf8"));
           if (receipt.schemaVersion !== 1 || receipt.bytes !== record.totalBytes ||
               !Number.isFinite(receipt.committedAt) || receipt.committedAt !== record.completedAt) throw error;
-          await this.raw("transfer_commit", sessionId, { protocol: 2, transferId, targetIdentity: null });
-          await this.raw("transfer_ack", sessionId, { transferId });
+          await this.raw("transfer_commit", sessionId, { protocol: 2, transferId, targetIdentity: null }, signal, beforeSend);
+          return ack();
         });
+        if (result?.acknowledged !== true || result.transferId !== transferId || !TERMINAL_TRANSFER_STATES.has(result.state)) {
+          throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Expected a matching terminal transfer acknowledgement");
+        }
+        if (record.direction === "upload") state = result.state;
       } catch (error) {
-        if ((error as RemoteAgentError).code !== "REQUEST_EXPIRED_OR_UNKNOWN") throw error;
+        if (dispatched && (error as { retriable?: boolean }).retriable) throw this.uncertainAck(transferId);
+        // A reclaimed remote registration can only be consumed from an already
+        // terminal local mirror. Never turn missing evidence into success.
+        if ((error as RemoteAgentError).code !== "REQUEST_EXPIRED_OR_UNKNOWN" || !state) throw error;
       }
+    }
+    if (!state || !TERMINAL_TRANSFER_STATES.has(state)) {
+      throw new RemoteAgentError("TRANSFER_NOT_FINISHED", "Only a terminal transfer result can be acknowledged");
     }
     await atomicJson(join(this.directory, transferId, "ack.json"),
       { schemaVersion: 1, transferId, state, acknowledgedAt: new Date().toISOString() });

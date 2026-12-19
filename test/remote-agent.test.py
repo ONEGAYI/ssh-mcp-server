@@ -72,6 +72,22 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertEqual(base64.b64decode(output['result']['stderr']['data']), b'warning\n')
         self.assertTrue(output['result']['terminal'])
 
+    def test_wait_snapshot_observes_state_and_offsets_without_stream_data(self):
+        path = self.root / 'state' / 'jobs' / 'job-snapshot'
+        path.mkdir(parents=True)
+        request = {'jobId': 'job-snapshot'}
+        state = dict(request, state='exited', exitCode=7, completedAt=123)
+        (path / 'state.json').write_text(json.dumps(state))
+        (path / 'stdout').write_bytes(b'x' * 1048576)
+        (path / 'stderr').write_bytes('警告'.encode('utf8'))
+        snapshot = self.call('wait_snapshot', request)
+        self.assertEqual(snapshot, {'ok': True, 'result': {
+            'task': dict(state, cancelRequested=False), 'stdoutOffset': 1048576, 'stderrOffset': 6}})
+        (path / 'stderr').unlink()
+        self.assertEqual(self.call('wait_snapshot', request)['result']['stderrOffset'], 0)
+        (path / 'purged.json').write_text('{}')
+        self.assertEqual(self.call('wait_snapshot', request)['error']['code'], 'LOGS_PURGED')
+
     def test_retrying_start_returns_original_task_without_reexecuting_command(self):
         request = {'jobId': 'job-retry', 'cwd': str(self.root), 'command': 'printf x >> counter'}
         first = self.call('start', request)
@@ -249,6 +265,62 @@ class RemoteAgentTest(unittest.TestCase):
         legacy = self.call('start', {'jobId': 'legacy-fresh', 'cwd': str(self.root), 'command': 'printf x'})
         self.assertFalse(legacy['ok'])
         self.assertEqual(legacy['error']['code'], 'PROTOCOL_UPGRADE_REQUIRED')
+
+    def test_cancel_prepared_is_terminal_and_late_start_cannot_revive_it(self):
+        job_id = self.call('task_register', {'protocol': 2, 'cwd': str(self.root),
+                                             'command': 'touch unexpected'})['result']['jobId']
+        ref = {'jobId': job_id}
+        stopped = self.call('cancel', ref)['result']
+        self.assertEqual(stopped['state'], 'cancelled')
+        self.assertEqual(stopped['reason'], 'CANCELLED_BEFORE_START')
+        self.assertTrue(stopped['cancelRequested'])
+        self.assertIn('completedAt', stopped)
+        self.assertNotIn('exitCode', stopped)
+        self.assertEqual(self.call('cancel', ref)['result'], stopped)
+        self.assertEqual(self.call('task_start', dict(ref, protocol=2))['result'], stopped)
+        output = self.call('output', ref)['result']
+        self.assertTrue(output['terminal'])
+        self.assertEqual(output['stdout']['totalBytes'] + output['stderr']['totalBytes'], 0)
+        self.assertFalse((self.root / 'state' / 'jobs' / job_id / 'request.json').exists())
+        self.assertTrue(self.call('ack', ref)['ok'])
+        reclaimed = self.call('maintenance', {'retentionMs': {'confirmedResultMs': 0}})
+        self.assertEqual(reclaimed['result']['removedJobs'], [job_id])
+        self.assertEqual(self.call('task_start', dict(ref, protocol=2))['error']['code'],
+                         'REQUEST_EXPIRED_OR_UNKNOWN')
+        self.assertFalse((self.root / 'unexpected').exists())
+
+    def test_cancel_prepared_marker_survives_crash_before_terminal_write(self):
+        job_id = self.call('task_register', {'protocol': 2, 'cwd': str(self.root),
+                                             'command': 'touch unexpected'})['result']['jobId']
+        path = self.root / 'state' / 'jobs' / job_id
+        # Both a legacy cancel and a crash can leave only a cancel marker.
+        (path / 'cancel.json').write_text(json.dumps({'requestedAt': time.time()}))
+        (path / 'request.json').write_text((path / 'registration.json').read_text())
+        reply = self.call('task_start', {'protocol': 2, 'jobId': job_id})
+        self.assertEqual(reply['result']['state'], 'cancelled')
+        self.assertFalse((path / 'launcher.log').exists())
+
+    def test_cancel_prepared_rechecks_state_under_the_start_lock(self):
+        sys.path.insert(0, str(HELPER.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import agent
+        job_id = self.call('task_register', {'protocol': 2, 'cwd': str(self.root),
+                                             'command': 'true'})['result']['jobId']
+        root = self.root / 'state'
+        flock = agent.fcntl.flock
+
+        def start_won(lock, mode):
+            self.assertEqual(Path(lock.name), root / 'locks' / job_id)
+            self.assertEqual(mode, agent.fcntl.LOCK_EX)
+            # Model task_start winning the job lock and publishing state.
+            agent.atomic_json(root / 'jobs' / job_id / 'state.json',
+                              {'state': 'starting', 'createdAt': time.time(), 'jobId': job_id})
+            flock(lock, mode)
+
+        with mock.patch.object(agent.fcntl, 'flock', start_won):
+            result = agent.cancel(root, {'jobId': job_id})
+        self.assertEqual(result['state'], 'starting')
+        self.assertTrue(result['cancelRequested'])
 
     def test_task_start_recovers_from_a_crash_between_the_two_startup_writes(self):
         # 崩溃窗口：request.json 已写、state.json 未写。该窗口内 worker 必然

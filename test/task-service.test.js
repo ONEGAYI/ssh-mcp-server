@@ -29,6 +29,52 @@ function fakeRemote(handlers = {}) {
   return remote;
 }
 
+it('a cancelled launch cannot be started by a second runtime during or after delayed SSH setup', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'ssh-mcp-aborted-'));
+  const controller = new AbortController();
+  const replay = fakeRemote();
+  const second = new TaskService(replay, directory, 'workspace');
+  let sent = false;
+  try {
+    const first = new TaskService({
+      async call(action, request, options) {
+        if (action === 'task_register') return { jobId: 'cancelled' };
+        controller.abort();
+        await second.reconcile(request.jobId);
+        options?.beforeSend?.();
+        sent = true;
+      },
+    }, directory, 'workspace');
+    await assert.rejects(first.start({ sessionId: 's', cwd: '/work', command: 'true' },
+      { signal: controller.signal }), { code: 'START_NOT_SENT' });
+    await second.reconcile('cancelled');
+    assert.equal(sent, false);
+    assert.equal(replay.calls.length, 0);
+    assert.equal((await second.status('cancelled')).state, 'interrupted');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+it('only an ambiguous dispatched plugin start may be reconciled using the original id', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'ssh-mcp-dispatch-'));
+  try {
+    for (const sent of [false, true]) {
+      const jobId = sent ? 'sent' : 'not-sent';
+      const service = new TaskService({
+        async call(action, request, options) {
+          if (action === 'task_register') return { jobId };
+          if (sent) options.beforeSend();
+          throw new Error('connection lost');
+        },
+      }, directory, 'workspace');
+      await assert.rejects(service.start({ sessionId: 's', cwd: '/work', command: 'true' },
+        { signal: new AbortController().signal }), { code: sent ? 'START_UNCONFIRMED' : 'START_NOT_SENT', jobId });
+      const replay = fakeRemote();
+      await new TaskService(replay, directory, 'workspace').reconcile(jobId);
+      assert.deepEqual(replay.calls, sent ? [['task_start', {protocol: 2, jobId}]] : []);
+    }
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 it('a new local service restores a task without restarting it and keeps the result pending until acknowledged', async () => {
   let Service;
   try { ({ TaskService: Service } = await import('../build/services/task-service.js')); }
