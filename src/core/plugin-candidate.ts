@@ -104,7 +104,7 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
     resolveSessionId: (_, extra) => identityOf(extra).sessionId,
     resolveOrigin: async config => taskOriginFor(config, options.host,
       options.host === "codex" ? await trustedCodexHome() : undefined),
-    loadBindingConfig: options.loadBindingConfig ?? (binding => loadWorkspaceConfig(binding.profilePath, options.host)),
+    loadBindingConfig: options.loadBindingConfig ?? (binding => loadWorkspaceConfig(binding.profilePath, options.host, "plugin")),
   });
   return { toolNames, close: workspace.close };
 }

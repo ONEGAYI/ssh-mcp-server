@@ -2,7 +2,7 @@ import { link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, rmdi
 import { randomUUID, createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, toNamespacedPath, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { agyPluginNameForWorkspaceId, bindingNamePattern, identityStateDirectory, loadWorkspaceConfig, profileSchema, serverNameForWorkspaceId, WorkspaceConfig } from "../config/workspace.js";
+import { agyPluginNameForWorkspaceId, bindingNamePattern, identityStateDirectory, loadWorkspaceConfig, readProjectFile, profileSchema, serverNameForWorkspaceId, WorkspaceConfig } from "../config/workspace.js";
 import { TaskService } from "./task-service.js";
 import { TransferService } from "./transfer-service.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
@@ -930,10 +930,10 @@ export interface RemoveOutcome {
 /** Removes one binding's local integration. With a revision the removal runs;
  * without one nothing is touched and a preview with the current revision and
  * pending state is returned (the manual CLI's two-step flow). */
-export async function removeWorkspaceBinding(profilePath: string, revision?: string): Promise<RemoveOutcome | RemovalPreview> {
+export async function removeWorkspaceBinding(profilePath: string, revision?: string, projectOnly = false): Promise<RemoveOutcome | RemovalPreview> {
   const absolute = resolve(profilePath);
   let content: string;
-  try { content = await readFile(absolute, "utf8"); }
+  try { content = projectOnly ? await readProjectFile(absolute) : await readFile(absolute, "utf8"); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new RemoteAgentError("SETUP_PROFILE_NOT_FOUND", `No workspace profile at ${absolute}`);
     throw error;
@@ -948,8 +948,9 @@ export async function removeWorkspaceBinding(profilePath: string, revision?: str
     throw new RemoteAgentError("SETUP_CONFLICT", "The profile changed since it was inspected (stale revision); inspect again for the current revision and retry");
   }
   let config: WorkspaceConfig;
-  try { config = await loadWorkspaceConfig(absolute); }
+  try { config = projectOnly ? await loadWorkspaceConfig(absolute, undefined, "setup", content) : await loadWorkspaceConfig(absolute); }
   catch (error) {
+    if (error instanceof RemoteAgentError && ["WORKSPACE_MISMATCH", "SETUP_CONFLICT", "SETUP_INVALID_PATH"].includes(error.code)) throw error;
     const detail = error instanceof Error ? error.message : String(error);
     throw new RemoteAgentError("SETUP_INVALID_SSH_CONFIG", `Could not derive the binding identity (${detail}); the profile's referenced SSH config must stay readable until removal, and the profile was left untouched`);
   }

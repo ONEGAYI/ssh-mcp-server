@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -11,9 +11,10 @@ import { setupFromTool } from '../build/core/setup-server.js';
 import { identityStateDirectory, loadWorkspaceConfig, profileSchema } from '../build/config/workspace.js';
 import { removeWorkspaceBinding, revisionOf } from '../build/services/workspace-setup.js';
 import { legacyV3 } from './legacy-doc-generations.mjs';
-import { discoverWorkspaceBindings } from '../build/services/plugin-bindings.js';
+import { CommandLineParser } from '../build/cli/command-line-parser.js';
+import { discoverHookBindings, discoverWorkspaceBindings } from '../build/services/plugin-bindings.js';
 
-async function fixture(t, host) {
+async function fixture(t, host, afterDiscovery) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'dual setup ')));
   const workspaceRoot = join(home, 'project');
   const sshConfigFile = join(home, 'external.json');
@@ -26,7 +27,11 @@ async function fixture(t, host) {
   const tools = registerCandidatePluginTools(server, {
     host,
     resolveIdentity: async () => ({ workspaceRoot, sessionId: 'current' }),
-    discoverBindings: root => discoverWorkspaceBindings(root, host),
+    async discoverBindings(root) {
+      const result = await discoverWorkspaceBindings(root, host);
+      await afterDiscovery?.();
+      return result;
+    },
   });
   t.after(async () => {
     await tools.close(); await client.close(); await server.close();
@@ -40,7 +45,7 @@ async function fixture(t, host) {
     assert.doesNotMatch(body, /hidden-test-value/);
     return JSON.parse(body);
   }
-  return { home, root: workspaceRoot, auth, client,
+  return { home, root: workspaceRoot, auth, client, call,
     input: { sshConfigFile, localStateDir: join(home, 'state'), remoteRoot: '/work', remoteStateDir: '/state' },
     setup: args => call('remote_setup', args), list: () => call('remote_bindings', {}) };
 }
@@ -211,3 +216,73 @@ test('changing session settings never rewrites an existing AGY registration', as
   assert.equal(result.status, 'updated');
   assert.equal(await readFile(path, 'utf8'), hooks);
 });
+
+
+for (const host of ['codex', 'zcode']) {
+  test(host + ': copied foreign profiles cannot list, run or inspect outside the host root', async t => {
+    const { root, home, setup, list, input, call } = await fixture(t, host);
+    const { profilePath } = await setup(input);
+    const other = join(home, 'other');
+    await mkdir(other);
+    const copied = JSON.stringify({ ...JSON.parse(await readFile(profilePath)), localRoot: other });
+    await writeFile(profilePath, copied);
+    // Standalone --workspace retains its explicit target, unlike the global plugin.
+    assert.equal((await loadWorkspaceConfig(profilePath)).localRoot, other);
+    const parser = t.mock.method(CommandLineParser, 'parseArgs');
+    const summary = await list();
+    assert.equal(parser.mock.callCount(), 0, 'foreign library read before root verification');
+    assert.equal(summary.defaultBinding, null);
+    assert.deepEqual(summary.bindings, [], 'even the foreign binding name must not be advertised');
+    assert.ok(!JSON.stringify(summary).includes('vm'));
+    assert.equal((await discoverHookBindings(root, host)).bindings.length, 0);
+    const reply = await call('remote_transfer_pending', {});
+    assert.ok(['BINDING_CONFIG_INVALID', 'WORKSPACE_NOT_CONFIGURED'].includes(reply.code));
+    for (const action of ['inspect', 'update', 'remove']) {
+      assert.equal((await setup({ action, revision: revisionOf(copied) })).code, 'WORKSPACE_MISMATCH');
+    }
+    assert.equal(parser.mock.callCount(), 0);
+    assert.equal(await readFile(profilePath, 'utf8'), copied);
+  });
+
+  for (const redirect of ['foreign', 'link']) {
+    test(host + ': selection cannot reload a ' + redirect + ' replacement with unchanged summary', async t => {
+      let replace;
+      const { home, setup, input, call } = await fixture(t, host, () => replace?.());
+      const { profilePath } = await setup(input);
+      const other = join(home, 'other');
+      await mkdir(other);
+      const original = JSON.parse(await readFile(profilePath));
+      const next = join(other, 'profile.json');
+      await writeFile(next, JSON.stringify({ ...original, localRoot: redirect === 'link' ? '.' : other }));
+      replace = async () => {
+        await rm(profilePath);
+        if (redirect === 'link') await link(next, profilePath);
+        else await writeFile(profilePath, await readFile(next));
+      };
+      const parser = t.mock.method(CommandLineParser, 'parseArgs');
+      const result = await call('remote_transfer_pending', {});
+      assert.equal(parser.mock.callCount(), 1, 'only the original, validated discovery may load a library');
+      assert.ok(['BINDING_CHANGED', 'WORKSPACE_MISMATCH', 'SETUP_INVALID_PATH'].includes(result.code), JSON.stringify(result));
+      if (redirect === 'link') {
+        assert.equal((await setup({ action: 'inspect' })).code, 'SETUP_INVALID_PATH');
+        assert.equal((await setup({ action: 'migrate_codex' })).code, 'SETUP_INVALID_PATH');
+      }
+      assert.equal(parser.mock.callCount(), 1);
+    });
+  }
+
+  test(host + ': a symlink profile is never opened even when its declared root matches', async t => {
+    const { root, home, setup, list, input } = await fixture(t, host);
+    const { profilePath } = await setup(input);
+    const external = join(home, 'external-profile.json');
+    await writeFile(external, await readFile(profilePath));
+    await rm(profilePath);
+    try { await symlink(external, profilePath, 'file'); }
+    catch (e) { if (e.code === 'EPERM') return t.skip('file symlinks unavailable'); throw e; }
+    const parser = t.mock.method(CommandLineParser, 'parseArgs');
+    assert.equal((await list()).defaultBinding, null);
+    assert.equal((await discoverHookBindings(root, host)).bindings.length, 0);
+    assert.equal((await setup({ action: 'inspect' })).code, 'SETUP_INVALID_PATH');
+    assert.equal(parser.mock.callCount(), 0);
+  });
+}
