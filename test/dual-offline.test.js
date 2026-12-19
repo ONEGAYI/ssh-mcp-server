@@ -1,3 +1,4 @@
+import { assertPluginDirectory } from './fixtures/plugin-directory.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -53,11 +54,11 @@ async function checkAgy(client, host, plugin, node, root, env) {
   } finally { await legacy.close(); }
 }
 
-test('candidate offline directory relocates with two distinct local markets and standalone runtimes', async t => {
+test('default offline directory relocates with two distinct local markets and standalone runtimes', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), '双宿主 离线 ')));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
   const pack = join(root, 'pack'), preview = join(root, 'preview'), moved = join(root, '搬迁 后');
-  run(process.execPath, ['scripts/package-offline.mjs', '--candidate', '--output', pack, '--market-output', preview], { cwd: repo });
+  run(process.execPath, ['scripts/package-offline.mjs', '--output', pack, '--market-output', preview], { cwd: repo });
   await rename(pack, moved);
   const node = join(moved, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node');
   const env = { HOME: root, USERPROFILE: root, CODEX_HOME: root, NODE_PATH: '', NODE_OPTIONS: '', PATH: '',
@@ -70,6 +71,20 @@ test('candidate offline directory relocates with two distinct local markets and 
   const codex = await json(join(moved, 'codex-market/.agents/plugins/marketplace.json'));
   assert.deepEqual(zcode.plugins.map(p => p.source), ['./plugins/' + name]);
   assert.deepEqual(codex.plugins.map(p => p.source), [{ source: 'local', path: './plugins/' + name }]);
+  // Only the ZCode inventory is simulated; the installer, SDK, runtime and
+  // tools/list probe all come from the relocated production directory.
+  const desktop = join(root, 'ZCode.exe');
+  await mkdir(join(root, 'resources/glm'), { recursive: true });
+  await writeFile(desktop, '');
+  const market = { name, source: { source: 'directory', path: moved } };
+  const installed = { name, id: name + '@' + name, version, enabled: true, skillCount: 1,
+    rootPath: join(moved, 'plugins', name), mcpServerNames: ['plugin:' + name + ':ssh-mcp-workspace'],
+    hookDetails: ['Stop', 'UserPromptSubmit', 'SessionStart'].map(event => ({ event, runnable: true })) };
+  await writeFile(join(root, 'resources/glm/zcode.cjs'), `
+    if (!process.argv.includes('list')) process.exit(1);
+    console.log(JSON.stringify(process.argv.includes('marketplace') ? ${JSON.stringify([market])} : ${JSON.stringify([installed])}));
+  `);
+  assert.match(run(node, ['scripts/zcode-offline.mjs', '--desktop', desktop], { cwd: moved, env }), /21 个工具/);
   const zip = unzipSync(await readFile(join(preview, name + '-' + version + '.zip')));
   for (const host of ['zcode', 'codex']) {
     const isCodex = host === 'codex';
@@ -87,7 +102,9 @@ test('candidate offline directory relocates with two distinct local markets and 
     assert.equal(manifest.version, version);
     const skill = join(plugin, manifest.skills, 'setup');
     assert.equal(paths.filter(p => p.endsWith('/SKILL.md')).length, 1);
-    assert.match(await readFile(join(skill, 'SKILL.md'), 'utf8'), /^name: setup$/m);
+    const guide = await readFile(join(skill, 'SKILL.md'), 'utf8');
+    assert.match(guide, /^name: setup$/m);
+    for (const [, link] of guide.matchAll(/\]\((references\/[^)]+\.md)\)/g)) await readFile(join(skill, link));
     const hooks = (await json(join(plugin, 'hooks/hooks.json'))).hooks;
     assert.ok(hooks[isCodex ? 'PreToolUse' : 'Stop']);
     assert.ok(!hooks[isCodex ? 'Stop' : 'PreToolUse']);
@@ -108,13 +125,10 @@ test('candidate offline directory relocates with two distinct local markets and 
     try {
       await client.connect(transport);
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 21);
-      assert.equal(new Set(tools.map(tool => tool.name)).size, 21);
-      assert.ok(Buffer.byteLength(JSON.stringify(tools)) <= 20480);
-      assert.ok(tools.some(tool => tool.name === 'remote_setup'));
+      assertPluginDirectory(tools, t, host);
       await checkAgy(client, host, plugin, node, root, env);
     } finally { await client.close(); }
   }
   assert.match(await readFile(join(moved, 'AGENTS.md'), 'utf8'), /codex-market/);
-  assert.ok(!files.includes('ZCode-Offline.cmd'), 'the released installer requires two MCPs');
+  for (const file of ['ZCode-Offline.cmd', 'scripts/zcode-offline.mjs', 'build/cli/codex-wake.js']) assert.ok(files.includes(file), file);
 });

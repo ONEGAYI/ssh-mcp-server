@@ -24,7 +24,8 @@ export async function buildCodexCandidate(output) {
   await mkdir(join(skill, 'references'));
   await copyFile(join(source, 'codex.md'), join(skill, 'SKILL.md'));
   for (const file of ['scripts/manage-connections.mjs', 'scripts/set-default-config.mjs',
-    'references/connections.md', 'references/workspace.md', 'references/advanced.md', 'references/session-context.md']) {
+    'references/connections.md', 'references/workspace.md', 'references/advanced.md', 'references/session-context.md',
+    'references/migration.md']) {
     await copyFile(join(source, file), join(skill, file));
   }
   await mkdir(join(output, 'hooks'));

@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+
+// Compare to frozen v4 wire schemas, not to the candidate's own validators.
+const baseline = JSON.parse(await readFile(new URL('./registration-v4.json', import.meta.url), 'utf8'));
+function constraints(schema) {
+  return JSON.parse(JSON.stringify(schema, (key, value) => key === 'description' ? undefined : value));
+}
+
+export function assertPluginDirectory(tools, t, host) {
+  assert.equal(tools.length, 21);
+  const bytes = Buffer.byteLength(JSON.stringify(tools));
+  t.diagnostic(`${host}: ${bytes} UTF-8 bytes`);
+  assert.ok(bytes <= 20 * 1024);
+  for (const previous of [...baseline.setup, ...baseline.plugin]) {
+    const tool = tools.find(entry => entry.name === previous.name);
+    assert.deepEqual(tool.annotations, previous.annotations);
+    const expected = constraints(previous.inputSchema);
+    if (previous.name === 'remote_setup') {
+      expected.properties.action.enum.push('migrate_codex');
+      expected.properties.migration = { type: 'string', enum: ['apply', 'rollback'] };
+    }
+    delete expected.properties.sessionId;
+    expected.additionalProperties = false;
+    assert.deepEqual(constraints(tool.inputSchema), expected, previous.name);
+  }
+  const setup = tools.find(tool => tool.name === 'remote_setup');
+  assert.match(setup.inputSchema.properties.privateKey.description, /never key contents/);
+  assert.match(setup.inputSchema.properties.directoryScope.description, /explicit consent/);
+  assert.match(setup.inputSchema.properties.sessionStart.description, /0 removes the byte limit/);
+  assert.match(setup.description, /remove.*explicit/);
+}

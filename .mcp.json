@@ -1,14 +1,9 @@
 {
   "mcpServers": {
-    "ssh-mcp-setup": {
-      "type": "stdio",
-      "command": "node",
-      "args": ["${ZCODE_PLUGIN_ROOT}/build/index.js", "--setup"]
-    },
     "ssh-mcp-workspace": {
       "type": "stdio",
       "command": "node",
-      "args": ["${ZCODE_PLUGIN_ROOT}/build/core/plugin-workspace-server.js"]
+      "args": ["${ZCODE_PLUGIN_ROOT}/build/core/plugin-zcode.js"]
     }
   }
 }

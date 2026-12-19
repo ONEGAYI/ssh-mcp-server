@@ -13,7 +13,9 @@ import { toolFailure, toolSuccess, type ToolRegistrar, type WorkspaceToolRequest
 
 export interface CandidatePluginOptions {
   host: "codex" | "zcode";
-  resolveIdentity(name: string, extra: WorkspaceToolRequestExtra): Promise<{ workspaceRoot: string; sessionId: string }>;
+  resolveIdentity(name: string, extra: WorkspaceToolRequestExtra): Promise<{
+    workspaceRoot: string; sessionId: string; confirmBindings?: () => Promise<void>;
+  }>;
   guide?: string;
   discoverBindings?(workspaceRoot: string): Promise<WorkspaceBindingDiscovery>;
   loadBindingConfig?: PluginWorkspaceToolOptions["loadBindingConfig"];
@@ -79,7 +81,9 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
             }
             input = { ...input, localRoot: identity.workspaceRoot };
           }
-          return await handler(input, { ...extra, identity });
+          const result = await handler(input, { ...extra, identity });
+          if (name === "remote_bindings" && !result.isError) await identity.confirmBindings?.();
+          return result;
         } catch (error) {
           return toolFailure(error);
         }

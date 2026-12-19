@@ -9,7 +9,7 @@ description: 在 ZCode 配置或排查 SSH 远程开发。用于首次接入 Lin
 
 ## 首次接入
 
-1. 确认有 `remote_setup` 和 `remote_bindings`。缺少时先看[安装与排障](references/troubleshooting.md)。预构建插件不需要 npm，不改插件缓存、不重复注册 MCP。
+1. 确认同一个 `ssh-mcp-workspace` 提供 `remote_setup` 和 `remote_bindings`，不传 `sessionId`。缺少时先看[安装与排障](references/troubleshooting.md)。预构建插件不需要 npm，不改插件缓存、不重复注册 MCP。
 2. 用 `remote_bindings({})` 查看当前项目的 `workspaceRoot`、已有绑定和异常项。让用户确认本机项目绝对路径；不要拿进程工作目录代替。已有目标先核对，别重复创建。
    在合并版 `ssh-mcp-workspace` 中调用 `remote_setup` 时省略 `localRoot`。默认只接入 ZCode；用户明确要求双端共享才传 `"clients":["zcode","codex"]`。若工具来自旧版独立 `ssh-mcp-setup`，需要显式项目路径，新增 Codex 会写项目级配置；要用插件模式时先停下核对版本。
 3. 已有连接库或未指定连接方式时，用 `remote_setup({"action":"list_connections"})` 列出名称和用途。用户指定了库就带 `sshConfigFile`。未配置、要新建或要记住默认库时，按[连接与认证](references/connections.md)处理。只用一次且已提供私钥路径或 agent 时，可直接配置而不建库。
