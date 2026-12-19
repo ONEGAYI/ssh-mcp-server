@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// Local protocol candidate only. Distribution, helpers and notices belong to package-offline.
-import { build } from 'esbuild';
+import { buildPluginRuntime } from './build-plugin-runtime.mjs';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -18,7 +17,7 @@ export async function buildCodexCandidate(output) {
   await mkdir(join(output, '.codex-plugin'));
   const put = (file, data) => writeFile(join(output, file), JSON.stringify(data, null, 2) + '\n');
   await put('.codex-plugin/plugin.json', { ...manifest, version });
-  await put('package.json', { name: manifest.name, type: 'module', private: true, version });
+  await copyFile(join(repo, 'LICENSE'), join(output, 'LICENSE'));
   const source = join(repo, 'plugin-skills/setup');
   const skill = join(output, 'skills/setup');
   await mkdir(join(skill, 'scripts'), { recursive: true });
@@ -36,25 +35,7 @@ export async function buildCodexCandidate(output) {
   await put('.mcp.json', { mcpServers: {
     'ssh-mcp-workspace': { command: 'node', args: ['build/core/codex-server.js'], cwd: '.', env_vars: ['CODEX_HOME'] },
   } });
-  await build({
-    absWorkingDir: repo,
-    entryPoints: { 'core/codex-server': 'src/core/codex-server.ts', 'cli/codex-pretool': 'src/cli/codex-pretool.ts',
-      'cli/command-line-parser': 'src/cli/command-line-parser.ts', 'services/workspace-setup': 'src/services/workspace-setup.ts' },
-    outdir: join(output, 'build'), platform: 'node', format: 'esm', target: 'node20',
-    bundle: true, splitting: true, chunkNames: 'chunks/[name]-[hash]',
-    // Match build-zcode-plugin: ssh2 catches these optional native imports.
-    plugins: [{ name: 'pure-js-ssh2', setup(ctx) {
-      ctx.onResolve({ filter: /^(cpu-features|\.\/crypto\/build\/Release\/sshcrypto\.node)$/ }, args => {
-        if (/[\\/]ssh2[\\/]lib[\\/]protocol[\\/]/.test(args.importer)) {
-          return { path: args.path, namespace: 'optional-ssh2' };
-        }
-      });
-      ctx.onLoad({ filter: /.*/, namespace: 'optional-ssh2' }, () => ({
-        contents: 'throw new Error("ssh2 optional accelerator not bundled");',
-      }));
-    } }],
-    banner: { js: 'import { createRequire as __makeRequire } from "node:module"; const require = __makeRequire(import.meta.url);' },
-  });
+  return buildPluginRuntime(output, manifest, ['core/codex-server', 'cli/codex-pretool']);
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
