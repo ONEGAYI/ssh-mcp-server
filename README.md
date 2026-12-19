@@ -327,6 +327,7 @@ CLI 等待时不逐块输出进度，断线后自动退避重试。项目模式 
 | 找不到 remote_move / remote_delete / remote_mkdir / remote_rmdir | 这些工具已移除，改用远端 Shell 命令（两端插件用 `remote_bash` 执行 mv、rm、mkdir 等）；Shell 侧不设 readToken 保护 |
 | 只有 remote_setup，没有文件工具 | 检查是否误用了独立 setup；插件应仅有一个 `ssh-mcp-workspace`，包括 21 个工具。AGY 或旧项目检查项目工作区 MCP |
 | 主回合被后台等待挂住或没有完成唤醒 | ZCode 插件模式用 `remote_bash`（不要再用原生后台 Shell/`ssh-mcp-job run` 等待器）；检查共享服务 `ssh-mcp-job service status`、扩展是否已授权 `sessions.write`、完成事件是否在 `service list`/`remote_pending` 中待恢复 |
+| Codex 已授权却没有提醒 | 在原会话用 `remote_pending` 查询，不重跑命令。用 `remote_setup` 的 `inspect` 核对 `codexWake`。若为 `SERVICE_CODEX_HOME_MISMATCH`，等待现有任务结束和服务退出，再从当前 Codex 启动新任务；不要强停共用服务或改用别的用户目录 |
 | 首条消息没有恢复信息 | ZCode 插件模式检查插件已启用、绑定配置在项目根存在、`UserPromptSubmit` 服务状态；Codex 插件检查 PreToolUse 和 UserPromptSubmit 信任；旧工作区/项目模式 Codex/AGY 检查项目钩子信任是否确认。不要让 Agent 猜 sessionId |
 | 旧项目仍出现重复 hook/旧 ssh-workspace MCP | 用 `remote_setup action="migrate_zcode"` 先预览再按 revision 清理；只移除归属旧条目 |
 | 返回 SETUP_CONFLICT | 检查已有工作区配置是否指向另一个目标或存在同名服务；迁移过期 revision 需重新预览，不要直接覆盖旧配置 |
