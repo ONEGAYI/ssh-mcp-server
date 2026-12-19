@@ -181,19 +181,15 @@ RemoteAgentClient.prototype.call = async function (action, request, options) {
 };`;
 }
 
-it('registers the plugin-global workspace MCP in .mcp.json next to setup and ships the build entry', async () => {
+it('registers the single ZCode entry in .mcp.json and ships its build entry', async () => {
   const mcp = JSON.parse(await readFile(join(repoRoot, '.mcp.json'), 'utf8'));
-  assert.deepEqual(mcp.mcpServers['ssh-mcp-setup'], {
-    type: 'stdio',
-    command: 'node',
-    args: ['${ZCODE_PLUGIN_ROOT}/build/index.js', '--setup'],
-  });
+  assert.deepEqual(Object.keys(mcp.mcpServers), ['ssh-mcp-workspace']);
   const workspace = mcp.mcpServers['ssh-mcp-workspace'];
   assert.ok(workspace, 'ssh-mcp-workspace must be registered');
   assert.equal(workspace.type, 'stdio');
   assert.equal(workspace.command, 'node');
-  assert.deepEqual(workspace.args, ['${ZCODE_PLUGIN_ROOT}/build/core/plugin-workspace-server.js']);
-  await access(join(repoRoot, 'build/core/plugin-workspace-server.js'));
+  assert.deepEqual(workspace.args, ['${ZCODE_PLUGIN_ROOT}/build/core/plugin-zcode.js']);
+  await access(join(repoRoot, 'build/core/plugin-zcode.js'));
 });
 
 it('advertises the plugin tool surface with strict remote_bash schema, annotations and plugin guidance', async () => {

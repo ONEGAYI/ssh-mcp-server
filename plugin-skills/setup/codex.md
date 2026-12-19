@@ -11,13 +11,13 @@ description: 在 Codex 中配置 SSH MCP 远端开发。用于首次接入、管
 4. 按[工作区与绑定](references/workspace.md)调用 `remote_setup`，省略 `localRoot`。默认仅 Codex；用户同意双端共享才传 `"clients":["codex","zcode"]`。按 `needs_input.questions` 追问缺项，复用已确认值。更新或移除前先 `inspect`，只用当前 revision，解绑须明确授权。
 5. 本机配置成功后再查 `remote_bindings`。多个目标时指定 `binding`。只有用户同意连接才用 `remote_workspace` 验证，首次可能上传辅助脚本和创建远端状态目录。未验证时明确说明。
 
-按需查看[配额与边界](references/advanced.md)和[会话上下文](references/session-context.md)。日常工作用 `remote_help`。
+按需查看[配额与边界](references/advanced.md)、[会话上下文](references/session-context.md)和[旧项目迁移与回退](references/migration.md)。日常工作用 `remote_help`。
 
 ## 用户想在任务结束时自动继续
 
 先用 `remote_setup` 的 `inspect` 查看选中绑定的 `codexWake`。通知默认关闭，与会话规则无关。只向用户说明下列步骤，不代为运行授权命令、输入确认码或修改钩子信任。
 
-开启后，实验接口会向原线程排入一条用户角色消息，可能消耗模型额度，可能延迟到再次打开线程才执行。为核对通知是否处理完毕，等待服务会在本机读取原线程的回合摘要，可能接触同页其他消息正文，不保存、记录或外发正文。通知不批准任何操作。关闭后停止新投递，已入队消息不能保证撤回。
+开启后，实验接口会向原线程排入一条用户角色消息，可能消耗模型额度，可能延迟到再次打开线程才执行。为核对通知是否处理完毕，等待服务会在本机读取原线程的回合摘要，可能接触同页其他消息正文，不保存、记录或外发正文。仅当消息 ID 唯一对应已完成回合时才允许下一批，异常即暂停，不改用 CLI 重投。通知不批准任何操作。关闭后停止新投递，已入队消息不能保证撤回。
 
 用户在与 Codex 相同的本机账户和 `CODEX_HOME` 下，进入离线包根目录，按需在 PowerShell 执行一条命令。将占位符替换为 `inspect` 返回的 `profilePath` 和本人核实过的项目外 Codex 可执行文件路径：
 

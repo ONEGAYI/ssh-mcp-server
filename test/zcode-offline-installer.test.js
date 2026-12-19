@@ -4,11 +4,14 @@ import { spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, copyFile, rm, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 
 const name = 'ssh-mcp-server', id = name + '@' + name;
+const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url)));
 
 async function setup(t) {
-  const dir = await mkdtemp(join(tmpdir(), 'ZCode 离线安装 '));
+  // Use the same SDK dependency as the production outer bundle.
+  const dir = await mkdtemp(fileURLToPath(new URL('../build/ZCode 离线安装 ', import.meta.url)));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 4 }));
   const desktop = join(dir, 'ZCode.exe'), plugin = join(dir, 'plugins', name);
   for (const path of [plugin, join(dir, 'scripts'), join(dir, 'resources/glm')]) await mkdir(path, { recursive: true });
@@ -16,14 +19,17 @@ async function setup(t) {
   const script = join(dir, 'scripts/zcode-offline.mjs');
   await copyFile(new URL('../scripts/zcode-offline.mjs', import.meta.url), script);
   await writeFile(join(dir, 'marketplace.json'), JSON.stringify({
-    name, plugins: [{ name, version: '3.1.0', source: './plugins/' + name }],
+    name, plugins: [{ name, version, source: './plugins/' + name }],
   }));
-  await writeFile(join(plugin, 'release.json'), JSON.stringify({ pluginName: name, pluginVersion: '3.1.0' }));
-  await mkdir(join(plugin, 'build'));
+  await writeFile(join(plugin, 'release.json'), JSON.stringify({ pluginName: name, pluginVersion: version }));
+  await mkdir(join(plugin, 'build/core'), { recursive: true });
+  await copyFile(new URL('../.mcp.json', import.meta.url), join(plugin, '.mcp.json'));
+  await writeFile(join(plugin, 'build/core/plugin-zcode.js'),
+    'import {runZcodePluginServer} from "' + new URL('../build/core/plugin-zcode.js', import.meta.url).href + '"; await runZcodePluginServer();');
   await writeFile(join(plugin, 'build/index.js'), '// built v1');
   const market = { name, source: { source: 'directory', path: dir } };
-  const installed = { id, name, enabled: true, version: '3.1.0', rootPath: plugin, skillCount: 1,
-    mcpServerNames: ['plugin:' + name + ':ssh-mcp-workspace', 'plugin:' + name + ':ssh-mcp-setup'],
+  const installed = { id, name, enabled: true, version, rootPath: plugin, skillCount: 1,
+    mcpServerNames: ['plugin:' + name + ':ssh-mcp-workspace'],
     hookDetails: ['Stop', 'UserPromptSubmit', 'SessionStart'].map(event => ({ event, runnable: true })),
     diagnostics: [] };
   const state = join(dir, 'state.json');
@@ -76,10 +82,11 @@ test('offline installer refuses conflicts, disabled plugins, downgrades and inco
     [[{ ...market, source: { source: 'github' } }], []],
     [[{ ...market, source: { source: 'directory', path: tmpdir() } }], []],
     [[], [installed]], [[market], [{ ...installed, enabled: false }]],
-    [[market], [{ ...installed, version: '3.10.0' }]],
+    [[market], [{ ...installed, version: '999.0.0' }]],
     [[market], [{ ...installed, version: 'unknown' }]],
     [[market], [{ ...installed, id: name + '@other' }]],
     [[market], [{ ...installed, mcpServerNames: [] }]],
+    [[market], [{ ...installed, mcpServerNames: [...installed.mcpServerNames, 'plugin:' + name + ':ssh-mcp-setup'] }]],
     [[market], [{ ...installed, hookDetails: [] }]],
     [[market], [{ ...installed, rootPath: tmpdir() }]],
   ]) {
@@ -96,4 +103,22 @@ test('offline installer refuses conflicts, disabled plugins, downgrades and inco
   assert.deepEqual(staleResult.writes, []);
   const incomplete = await run([], [], ['--install'], { installed: { ...installed, skillCount: 0 } });
   assert.notEqual(incomplete.status, 0, 'must verify registration after install');
+});
+
+test('offline installer rejects a registered MCP with a substituted tool before installing or launching', async t => {
+  const { run, market, installed } = await setup(t);
+  const v4 = JSON.parse(await readFile(new URL('./fixtures/registration-v4.json', import.meta.url)));
+  const names = [...v4.setup, ...v4.plugin].map(tool => tool.name === 'remote_ack' ? 'remote_wrong' : tool.name);
+  await writeFile(join(installed.rootPath, 'build/core/plugin-zcode.js'), `
+    import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+    import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+    const server = new McpServer({ name: 'ssh-mcp-workspace', version: ${JSON.stringify(version)} });
+    for (const name of ${JSON.stringify(names)}) server.registerTool(name, {}, async () => ({content:[]}));
+    await server.connect(new StdioServerTransport());
+  `);
+  for (const result of [await run([], []), await run([market], [installed])]) {
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /remote_ack/);
+    assert.deepEqual(result.writes, []);
+  }
 });

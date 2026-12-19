@@ -7,6 +7,8 @@ import { join, resolve, dirname, delimiter, relative } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const root = resolve(fileURLToPath(new URL('../', import.meta.url)));
 const name = 'ssh-mcp-server', id = name + '@' + name;
@@ -40,10 +42,40 @@ function needsUpgrade(current, target) {
   return false;
 }
 
-function checkRegistration(item, version) {
-  const ready = item?.enabled && item.version === version && item.rootPath && item.skillCount > 0 &&
+const required = [
+  'setup', 'bindings', 'help', 'workspace', 'service', 'list', 'find', 'search', 'read', 'edit', 'write',
+  'bash', 'wait', 'pending', 'status', 'output', 'cancel', 'ack', 'upload', 'download', 'transfer_pending',
+].map(tool => 'remote_' + tool);
+
+async function checkTools(dir, version) {
+  const { mcpServers } = json(join(dir, '.mcp.json'));
+  const server = mcpServers?.['ssh-mcp-workspace'];
+  const entry = 'build/core/plugin-zcode.js';
+  if (!server || Object.keys(mcpServers).length !== 1 || server.type !== 'stdio' ||
+      server.command !== 'node' || server.args?.length !== 1 || server.args[0] !== '${ZCODE_PLUGIN_ROOT}/' + entry) {
+    throw Error('预期仅注册 ssh-mcp-workspace。请检查离线包来源。');
+  }
+  // Probe the actual stdio entry without any workspace, credentials or SSH calls.
+  const client = new Client({ name: 'offline-check', version });
+  const timeout = { timeout: 10000 };
+  try {
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [join(dir, entry)], cwd: dir }), timeout);
+    const info = client.getServerVersion();
+    if (info?.version !== version || info.name !== 'ssh-mcp-workspace') throw Error('MCP 名称或版本不符。');
+    const { tools, nextCursor } = await client.listTools({}, timeout);
+    const names = new Set(tools.map(tool => tool.name));
+    const missing = required.filter(tool => !names.has(tool));
+    if (missing.length || tools.length !== required.length || nextCursor !== undefined ||
+        Buffer.byteLength(JSON.stringify(tools)) > 20480) {
+      throw Error('MCP 工具目录不符合 21 项、20 KiB 约定。' + (missing.length ? '缺少：' + missing.join(', ') : ''));
+    }
+  } finally { await client.close(); }
+}
+
+async function checkRegistration(item, version) {
+  const ready = item?.enabled && item.version === version && item.rootPath && item.skillCount === 1 &&
     !item.diagnostics?.length &&
-    ['ssh-mcp-setup', 'ssh-mcp-workspace'].every(s => item.mcpServerNames?.includes('plugin:' + name + ':' + s)) &&
+    item.mcpServerNames?.length === 1 && item.mcpServerNames[0] === 'plugin:' + name + ':ssh-mcp-workspace' &&
     ['Stop', 'UserPromptSubmit', 'SessionStart'].every(e => item.hookDetails?.some(h => h.event === e && h.runnable));
   if (!ready) throw Error('插件注册不完整，请在 ZCode 中检查版本、启用状态和诊断。');
   // A previous source install or a different local build can share this
@@ -56,7 +88,8 @@ function checkRegistration(item, version) {
       throw Error('同版本缓存内容不符：' + cached + '。请核对来源后从原市场重新安装。');
     }
   }
-  console.log('已确认 SSH MCP Server ' + version + '：两个 MCP、三个钩子、setup 技能。\n缓存：' + item.rootPath);
+  await checkTools(item.rootPath, version);
+  console.log('已确认 SSH MCP Server ' + version + '：一个 MCP、21 个工具、三个钩子、setup 技能。\n缓存：' + item.rootPath);
 }
 
 async function main() {
@@ -99,18 +132,19 @@ async function main() {
     if (values.interactive) {
       const input = createInterface({ input: process.stdin, output: process.stdout });
       try {
-        const answer = await input.question('请保存工作并完全退出 ZCode（含托盘）。确认安装并启动？[y/N] ');
+        const answer = await input.question('请排空任务和传输，退出共用状态的宿主（含托盘）、MCP、CLI 和等待服务并备份状态。确认安装并启动？[y/N] ');
         if (!/^y(es)?$/i.test(answer.trim())) return;
       } finally { input.close(); }
     } else if (!values.install) {
       console.log('仅预览。添加 --install 执行安装。');
       return;
     }
+    await checkTools(plugin, version);
     if (!local) call('marketplace', 'add', root, '--scope', 'user');
     else call('marketplace', 'update', name);
     call(current ? 'update' : 'install', id, '--scope', 'user');
   }
-  checkRegistration(change ? call('list').find(p => p.id === id) : current, version);
+  await checkRegistration(change ? call('list').find(p => p.id === id) : current, version);
   if (values.launch || values.interactive) {
     const child = spawn(desktop, [], { env, detached: true, stdio: 'ignore', cwd: dirname(desktop) });
     await once(child, 'spawn');

@@ -10,7 +10,7 @@ import { buildCodexCandidate } from './build-codex-plugin.mjs';
 
 const { values } = parseArgs({ options: {
   output: { type: 'string' }, 'market-output': { type: 'string' }, help: { type: 'boolean' },
-  candidate: { type: 'boolean' },
+  candidate: { type: 'boolean' }, // Accepted for existing build scripts; dual markets are now the default.
 } });
 const source = fileURLToPath(new URL('../', import.meta.url));
 const readJson = async name => JSON.parse(await readFile(join(source, name), 'utf8'));
@@ -40,28 +40,26 @@ async function copyProduction(output) {
   }
 }
 
-async function packageMarket(output, preview, candidate) {
+async function packageMarket(output, preview) {
   const market = await readJson('marketplace.json');
   const plugin = await readJson('.zcode-plugin/plugin.json');
   const name = plugin.name;
   const parent = join(output, 'plugins');
   await mkdir(parent);
   const root = join(parent, name);
-  const { pluginVersion: version } = await buildZcodePlugin(root, { candidate });
+  const { pluginVersion: version } = await buildZcodePlugin(root);
   const entry = market.plugins.find(item => item.name === name);
   entry.description_i18n['zh-CN'] = plugin.description + '。已预构建，安装后直接配置连接。';
   entry.source = './plugins/' + name;
   await writeJson(output, 'marketplace.json', market);
-  if (candidate) {
-    const codex = join(output, 'codex-market');
-    await mkdir(join(codex, 'plugins'), { recursive: true });
-    await buildCodexCandidate(join(codex, 'plugins', name));
-    await mkdir(join(codex, '.agents/plugins'), { recursive: true });
-    await writeJson(codex, '.agents/plugins/marketplace.json', { name, plugins: [{
-      name, source: { source: 'local', path: './plugins/' + name },
-      policy: { installation: 'AVAILABLE', authentication: 'ON_INSTALL' },
-    }] });
-  }
+  const codex = join(output, 'codex-market');
+  await mkdir(join(codex, 'plugins'), { recursive: true });
+  await buildCodexCandidate(join(codex, 'plugins', name));
+  await mkdir(join(codex, '.agents/plugins'), { recursive: true });
+  await writeJson(codex, '.agents/plugins/marketplace.json', { name, plugins: [{
+    name, source: { source: 'local', path: './plugins/' + name },
+    policy: { installation: 'AVAILABLE', authentication: 'ON_INSTALL' },
+  }] });
   if (!preview) return;
 
   // Archive the very same files, including dotfiles, without a wrapping directory.
@@ -107,7 +105,7 @@ const packageFilter = entry =>
   && !/\.py[co]$/i.test(entry)
   && !/\.tmp$/i.test(entry);
 if (values.help) {
-  console.log('node scripts/package-offline.mjs --output <new-directory> [--market-output <separate-new-directory>] [--candidate]\nIncludes a prebuilt ZCode market, Node runtime and standalone CLI/AGY. Optionally stage a matching release ZIP and marketplace, without publishing. Use --candidate for the single-MCP ZCode and Codex local markets.');
+  console.log('node scripts/package-offline.mjs --output <new-directory> [--market-output <separate-new-directory>]\nIncludes prebuilt ZCode and Codex local markets, Node runtime and standalone CLI/AGY. Optionally stage the matching ZCode ZIP and marketplace, without publishing.');
 } else {
   if (!values.output) throw new Error('--output is required');
   const output = resolve(values.output);
@@ -119,16 +117,14 @@ if (values.help) {
   }
   await mkdir(output); // Existing destinations are never overwritten.
   if (preview) await mkdir(preview);
-  await packageMarket(output, preview, values.candidate);
+  await packageMarket(output, preview);
   await copyBuild(output);
   await copyProduction(output);
   for (const name of trees) {
     await cp(join(source, name), join(output, name), { recursive: true, filter: path => packageFilter(relative(source, path)) });
   }
-  // The released double-click installer checks the old two-MCP contract.
-  await copyFile(join(source, values.candidate ? 'offline/candidate.md' : 'offline/AGENTS.md'), join(output, 'AGENTS.md'));
-  const launcher = values.candidate ? [] : ['offline/ZCode-Offline.cmd', 'scripts/zcode-offline.mjs'];
-  for (const name of ['package.json', 'package-lock.json', 'LICENSE', 'README.md', ...launcher,
+  for (const name of ['package.json', 'package-lock.json', 'LICENSE', 'README.md',
+    'offline/AGENTS.md', 'offline/ZCode-Offline.cmd', 'scripts/zcode-offline.mjs',
     'scripts/setup-workspace.mjs', 'scripts/install-agy-plugin.mjs', 'plugin-skills/setup/scripts/set-default-config.mjs']) {
     const dest = join(output, name.replace(/^offline\//, ''));
     await mkdir(dirname(dest), { recursive: true });

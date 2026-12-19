@@ -28,6 +28,7 @@
 - 需求、术语和调查记录统一放在 `docs/design/`；已确认且难以逆转的架构决策放在 `docs/adr/`，按需创建。
 - 未确认的建议必须标明待定；客户端支持、远端环境未经实测不得写成既成事实。
 - **分发纪律**：对外分发一律使用 `scripts/package-offline.mjs` 生成的离线目录包（外层含 Node 与生产依赖，ZCode 插件内联 JS 依赖、不带 Node）。在线插件市场只使用该脚本从同一成品生成的原生 ZIP，离线验收和对应资产发布前不切换市场；不提供轻量分发包（package-dist 已于 2026-09-14 移除）。每次版本发布（`gh release create`）必须附带对应版本的离线包资产：先 `npm run build`，再打包输出到 `ssh-mcp-<版本>-offline` 目录并压缩为同名 zip 上传 Release（先例：v2.0.1、v2.1.0）；只发 CHANGELOG 不附包不算发布完成。版本号须在 `package.json`、`package-lock.json`、`.zcode-plugin/plugin.json`、`marketplace.json` 四处同步递增；完整发布流程与插件渠道说明见 `.agents/skills/release/SKILL.md`（维护者向）。
+- **v5 本地集成检查**：V5-17 起默认生成两个本地市场，取代旧发布技能与 v4 验收清单中的 ZCode 双 MCP 检查。包根装 ZCode，`codex-market/` 装 Codex；各端隔离安装，核对一个 `ssh-mcp-workspace`、一个 setup 技能、三个本端钩子，ZCode 另验扩展。实际 tools/list 为旧 20 项加 remote_setup，名称唯一、注解与约束齐全，完整数组各 ≤20,480 B。保留四个旧入口的独立握手与 sessionId 契约。Codex 插件清单从 package.json 生成，不另设版本源；核对两端清单、release.json 与握手版本。升级回退先排空、停写、备份；不得用旧快照覆盖新增任务。详见 `docs/design/usage.md` 离线交付。仅本地构建，不代表已发布或人工验收。
 - 功能实施遵守测试先行。用户已授权创建个人 fork 并推送，变更通过 fork 内的 PR 审阅；未授权直接合并或向上游提交 PR。
 - `AGENTS.md` 为通用规则入口；`CLAUDE.md` 仅导入并附加专属规则。
 
@@ -64,8 +65,10 @@
 - `docs/design/session-start-context.md`：ZCode/Codex/AGY 会话注入、每绑定开关与验收边界。
 - `docs/design/agy-adapter.md`：AGY 宿主适配、工作区插件隔离、`PreInvocation` 防刷屏与全局插件安装器设计。
 - `src/cli/plugin-hook.ts` / `hooks/` / `extension/`：ZCode 插件级 Stop/UserPromptSubmit/SessionStart hook 实现与稳定包装器、扩展入口与唤醒引擎；`extension/index.js` 是跟踪包装入口，`build/extension/main.js` 由 setup 技能构建。
-- `src/core/plugin-workspace-server.ts`：插件全局工作区 MCP（按工作区发现 `.ssh-mcp-workspace*.json`，工具按请求 `_meta` 推断会话）；旧 `--workspace` 服务保留给 Codex/AGY 与未迁移旧项目。
+- `src/core/plugin-zcode.ts` / `src/core/codex-server.ts`：各端单注册入口，通过 `plugin-candidate.ts` 共用 setup 和工作区工具；`plugin-workspace-server.ts` 保留旧 ZCode 入口和工作区工具注册。旧 `--workspace` 供项目模式 Codex、AGY 和旧项目。
 - `src/services/wait-service-*.ts`：共享等待服务协议/服务端/客户端/管理、任务观察、完成事件账本与投递状态机、传输托管；状态目录默认 `~/.ssh-mcp-agent/service/`。`src/cli/service-host.ts` 是服务宿主入口。
+- `src/services/codex-identity.ts` / `codex-migration.ts`：Codex 调用配对、成功探测和旧项目逐绑定迁移。
+- `src/cli/codex-wake.ts`：本机用户逐绑定授权、查询和关闭实验提醒。
 - `src/services/local-state-index.ts`：任务摘要与完成事件的进程内只读索引；按文件版本复用解析结果，限制并发读取。回归见 `test/wait-service-index.test.js`。
 - `src/services/plugin-bindings.ts` / `src/services/workspace-setup.ts`：插件绑定发现与会话归属解析、ZCode/Codex/AGY 项目接入及 `migrate_zcode` 迁移预览/应用。
 - `src/cli/transfer-worker.ts`：旧版独立本机传输驱动入口，仅兼容既有旧记录；当前任务与传输驱动由共享等待服务托管，不再由 MCP/CLI 派生，不是人工 CLI 入口。
@@ -76,11 +79,11 @@
 - `remote/`：Python 3.6 标准库执行器、持久任务、受保护文件操作与有界搜索。
 - `test/` / `scripts/`：上游测试和构建脚本。
 - `scripts/probes/`：ZCode 后台/恢复与 Linux 存活探针；可接正式工作区验证真实任务恢复，不是产品执行器。
-- `scripts/setup-workspace.mjs`：合并生成项目级接入配置（ZCode 只生成绑定/连接配置，Codex/AGY 保持原接入）及 `--zcode-migration` 旧 ZCode 条目预览/按 revision 清理。
+- `scripts/setup-workspace.mjs`：合并生成项目级接入配置（ZCode 只生成绑定/连接配置，Codex/AGY 保持原接入）及 `--zcode-migration` 旧 ZCode 条目预览/按 revision 清理；`--codex-migration` 预览、迁移或回退单个旧 Codex 绑定。
 - `scripts/install-agy-plugin.mjs`：将自包含 AGY 全局插件（含生产依赖与 `build/`）安装到 `~/.gemini/config/plugins/ssh-mcp-server/`。
-- `scripts/package-offline.mjs`：生成本地市场、便携 Node、独立入口、生产依赖及 SHA-256 清单；可另存同一插件的市场 ZIP 与候选清单。
-- `scripts/build-zcode-plugin.mjs`：构建时内联 ZCode 插件 JS 依赖，保留多入口与辅助文件；`src/services/ssh-libraries.cts` 保留 SSH 惰性加载。
+- `scripts/package-offline.mjs`：生成 ZCode 和 Codex 两个本地市场、便携 Node、独立入口、生产依赖及 SHA-256 清单；可另存同一插件的市场 ZIP 与候选清单。
+- `scripts/build-zcode-plugin.mjs` / `scripts/build-codex-plugin.mjs`：通过 `scripts/build-plugin-runtime.mjs` 内联插件 JS 依赖，保留多入口与辅助文件；`src/services/ssh-libraries.cts` 保留 SSH 惰性加载。
 - `offline/`、`scripts/zcode-offline.mjs`：外层离线包安装说明、Windows 双击入口与 ZCode CLI 本地安装/启动逻辑。
 - `.agents/skills/release/`：维护者向的版本发布流程技能（版本同步、CHANGELOG、离线包与 Release 核对、插件渠道）。
-- `plugin-skills/setup/`：ZCode 配置技能，`references/` 按需指导连接、工作区、策略、会话上下文、迁移及排障。`scripts/manage-connections.mjs` 管理本机连接库，`scripts/set-default-config.mjs` 只保存默认路径；`development.md` 只随源码提供。
+- `plugin-skills/setup/`：两端配置技能（`SKILL.md` 用于 ZCode，`codex.md` 用于 Codex），`references/` 按需指导连接、工作区、策略、会话上下文、迁移及排障。`scripts/manage-connections.mjs` 管理本机连接库，`scripts/set-default-config.mjs` 只保存默认路径；`development.md` 只随源码提供。
 - `images/`：上游说明文档图片。

@@ -13,6 +13,7 @@ import { registerCandidatePluginTools } from '../build/core/plugin-candidate.js'
 import { setupFromTool } from '../build/core/setup-server.js';
 import { loadWorkspaceConfig, identityStateDirectory } from '../build/config/workspace.js';
 import { registerCodexCall, claimCodexCall } from '../build/services/codex-identity.js';
+import { discoverWorkspaceBindings } from '../build/services/plugin-bindings.js';
 import { taskOriginFor } from '../build/services/task-origin.js';
 import { TaskService } from '../build/services/task-service.js';
 import { TransferService } from '../build/services/transfer-service.js';
@@ -214,12 +215,37 @@ test('broken project files and path escapes are rejected without following links
 });
 
 
-async function pair(root) {
+async function pair(root, fail = false) {
   await registerCodexCall({ hook_event_name: 'PreToolUse', session_id: 'original', turn_id: 'turn',
     tool_use_id: 'call', tool_name: 'mcp__ssh_mcp_workspace__remote_bindings', cwd: root });
-  await claimCodexCall('remote_bindings', { threadId: 'original', callId: 'call',
-    'x-codex-turn-metadata': { turn_id: 'turn' } });
+  const server = new McpServer({ name: 'migration', version: 'test' });
+  const client = new Client({ name: 'test', version: 'test' });
+  const tools = registerCandidatePluginTools(server, {
+    host: 'codex', resolveIdentity: (name, extra) => claimCodexCall(name, extra._meta),
+    discoverBindings: path => {
+      if (fail) throw new Error('Discovery failed');
+      return discoverWorkspaceBindings(path, 'codex');
+    },
+  });
+  const [left, right] = InMemoryTransport.createLinkedPair();
+  try {
+    await server.connect(left);
+    await client.connect(right);
+    const result = await client.callTool({ name: 'remote_bindings', arguments: {},
+      _meta: { threadId: 'original', callId: 'call', 'x-codex-turn-metadata': { turn_id: 'turn' } } });
+    assert.equal(!!result.isError, fail, result.content[0].text);
+  } finally { await tools.close(); await client.close(); await server.close(); }
 }
+
+test('paired but failed remote_bindings is not evidence for migration', async t => {
+  const { root, legacy, migrate, preview, snapshot } = await fixture(t);
+  await legacy();
+  const { revision } = await preview();
+  const before = await snapshot();
+  await pair(root, true);
+  await assert.rejects(migrate('apply', revision), { code: 'CODEX_PLUGIN_REQUIRED' });
+  assert.deepEqual(await snapshot(), before);
+});
 
 test('apply needs explicit confirmation, current revision and live project-bound plugin evidence', async t => {
   const { root, legacy, migrate, preview, snapshot, toml, cli } = await fixture(t);

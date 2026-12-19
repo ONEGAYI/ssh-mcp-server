@@ -235,14 +235,13 @@ export async function claimCodexCall(tool: string, meta: unknown) {
     } else {
       checkPin(prior, current);
     }
-    // Only the plugin's paired binding probe can attest the deployment.
-    // This also lets the separate CLI check availability without trusting
-    // a project marker or a caller-provided "plugin installed" flag.
-    if (tool === "remote_bindings") {
+    // The transport consumes the call before schema validation. Only a
+    // successful binding listing may issue proof for the separate CLI.
+    const confirmBindings = tool === "remote_bindings" ? async () => {
       await replace(join(dirname(pin), digest(current.id) + ".probe"),
-        { ...current, issued: Date.now(), pid: process.pid });
-    }
-    return { workspaceRoot: current.root, sessionId: threadId };
+        { ...current, issued: Date.now(), pid: process.pid }).catch(() => { throw unavailable(); });
+    } : undefined;
+    return { workspaceRoot: current.root, sessionId: threadId, confirmBindings };
   });
 }
 
