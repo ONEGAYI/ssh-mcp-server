@@ -786,16 +786,22 @@ it('download budget exhaustion returns bounded progress and resume finishes with
   } finally { await fake.cleanup(); }
 });
 
-it('download budget exhaustion right after the last block defers verify and commit to resume', async () => {
+it('download budget exhaustion right after the last block defers verify and commit to resume', async t => {
   const { fake, transfers } = await buildHarness();
   try {
     const data = Buffer.concat([Buffer.alloc(CHUNK, 7), Buffer.alloc(CHUNK + 100, 9), Buffer.from(randomUUID())]);
     const name = 'tail-dl-' + randomUUID() + '.bin';
     await writeSource(fake.workspace, name, data);
-    fake.fetchDelayMs = 400;
-    // Three 400 ms fetches cross the 1000 ms budget only after the last block
-    // persists (the third pre-loop checkpoint sits at ~800 ms), so the fetch
-    // loop completes and only the digest/verify/commit tail is unaffordable.
+    // Charge only completed fetches. At 800 ms the third block must still
+    // start; at 1200 ms the verify/commit tail must wait for resume.
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const fetch = fake.fetchBlock.bind(fake);
+    t.mock.method(fake, 'fetchBlock', async input => {
+      const result = await fetch(input);
+      now += 400;
+      return result;
+    });
     const partial = await transfers.download('session-a', {
       path: name, localPath: 'tail-dl.bin', chunkSize: CHUNK, budgetMs: 1000,
     });
@@ -807,7 +813,6 @@ it('download budget exhaustion right after the last block defers verify and comm
     const downloadActions = downloadExchanges.map(exchange => exchange.action);
     assert.ok(!downloadActions.includes('transfer_verify'), 'verify must stay inside the budget');
     assert.ok(!downloadActions.includes('transfer_commit'), 'commit must stay inside the budget');
-    fake.fetchDelayMs = 0;
     const done = await transfers.resume('session-a', partial.transferId);
     assert.equal(done.state, 'completed');
     assert.equal(done.blocksFetched, 0); // nothing left to fetch; resume only verifies and commits
