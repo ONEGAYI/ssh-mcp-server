@@ -392,6 +392,8 @@ export class TaskService {
 
   async wait(jobId: string, options: {
     waitTimeoutMs?: number;
+    /** MCP observes sizes only; CLI output streaming keeps its original path. */
+    snapshotOnly?: boolean;
     onOutput?: (stream: "stdout" | "stderr", data: Buffer) => void;
     displayBytes?: number;
     signal?: AbortSignal;
@@ -432,28 +434,47 @@ export class TaskService {
             reconciled = true;
             if (await guarded(this.rejection(jobId))) return { task: await guarded(this.status(jobId)), timedOut: false, stdoutOffset, stderrOffset };
           }
-          // Once the displayed prefix is exhausted, read only a tiny tail to obtain
-          // current sizes/state. Do not transfer hundreds of MiB just to discard them.
-          const skipping = delivered >= displayBytes;
-          const output = await guarded(observedBefore(this.remote.call<TaskOutput>("output", { jobId, stdoutOffset, stderrOffset,
-            maxBytes: skipping ? 1 : 32768, ...(skipping ? { tail: true } : {}) }), deadline));
-          if (output === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
-          if (output.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
-          last = { jobId, state: output.state };
-          for (const name of ["stdout", "stderr"] as const) {
-            const chunk = Buffer.from(output[name].data, "base64");
-            const shown = chunk.subarray(0, Math.max(0, displayBytes - delivered));
-            delivered += shown.length;
-            if (shown.length) options.onOutput?.(name, shown);
-          }
-          stdoutOffset = output.stdout.nextOffset;
-          stderrOffset = output.stderr.nextOffset;
-          if ((output.terminal && !output.stdout.hasMore && !output.stderr.hasMore) || output.state === "unknown") {
-            const task = await guarded(observedBefore(this.status(jobId), deadline));
-            return { task: task === WAIT_ELAPSED ? last : task, timedOut: task === WAIT_ELAPSED, stdoutOffset, stderrOffset };
+          let moreOutput = false;
+          if (options.snapshotOnly) {
+            const snapshot = await guarded(observedBefore(this.remote.call<{
+              task: RemoteTask; stdoutOffset: number; stderrOffset: number;
+            }>("wait_snapshot", { jobId }), deadline));
+            if (snapshot === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
+            if (!snapshot?.task || ![snapshot.stdoutOffset, snapshot.stderrOffset].every(n => Number.isSafeInteger(n) && n >= 0)) {
+              throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Invalid wait snapshot");
+            }
+            if (snapshot.task.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote task identity mismatch");
+            ({ stdoutOffset, stderrOffset } = snapshot);
+            last = { jobId, state: snapshot.task.state };
+            if (TERMINAL.has(last.state) || last.state === "unknown") {
+              const task = await guarded(observedBefore(this.saveCompletion(jobId, snapshot.task), deadline));
+              return { task: task === WAIT_ELAPSED ? last : task, timedOut: task === WAIT_ELAPSED, stdoutOffset, stderrOffset };
+            }
+          } else {
+            // Once the displayed prefix is exhausted, read only a tiny tail to obtain
+            // current sizes/state. Do not transfer hundreds of MiB just to discard them.
+            const skipping = delivered >= displayBytes;
+            const output = await guarded(observedBefore(this.remote.call<TaskOutput>("output", { jobId, stdoutOffset, stderrOffset,
+              maxBytes: skipping ? 1 : 32768, ...(skipping ? { tail: true } : {}) }), deadline));
+            if (output === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
+            if (output.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
+            last = { jobId, state: output.state };
+            for (const name of ["stdout", "stderr"] as const) {
+              const chunk = Buffer.from(output[name].data, "base64");
+              const shown = chunk.subarray(0, Math.max(0, displayBytes - delivered));
+              delivered += shown.length;
+              if (shown.length) options.onOutput?.(name, shown);
+            }
+            stdoutOffset = output.stdout.nextOffset;
+            stderrOffset = output.stderr.nextOffset;
+            if ((output.terminal && !output.stdout.hasMore && !output.stderr.hasMore) || output.state === "unknown") {
+              const task = await guarded(observedBefore(this.status(jobId), deadline));
+              return { task: task === WAIT_ELAPSED ? last : task, timedOut: task === WAIT_ELAPSED, stdoutOffset, stderrOffset };
+            }
+            moreOutput = output.stdout.hasMore || output.stderr.hasMore;
           }
           if (Date.now() >= deadline) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
-          if (output.stdout.hasMore || output.stderr.hasMore) continue;
+          if (moreOutput) continue;
           retryDelay = 500;
         } catch (error) {
           if (!(error as { retriable?: boolean })?.retriable) throw error;

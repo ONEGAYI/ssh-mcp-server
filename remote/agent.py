@@ -407,11 +407,28 @@ def collect_process(root, process, path, request, stdout, stderr):
         process.stderr.close()
 
 
-def output(root, request):
+def task_logs(root, request):
     state = describe(root, request.get('jobId'))
     path = job_path(root, request['jobId'])
     if (path / 'purged.json').exists():
         raise AgentError('LOGS_PURGED', 'Acknowledged logs were explicitly cleaned; the task outcome and deduplication record remain')
+    return state, path
+
+
+def wait_snapshot(root, request):
+    """Short MCP observations need byte cursors, not log contents."""
+    state, path = task_logs(root, request)
+    result = {'task': state}
+    for name in ('stdout', 'stderr'):
+        try:
+            result[name + 'Offset'] = (path / name).stat().st_size
+        except FileNotFoundError:
+            result[name + 'Offset'] = 0
+    return result
+
+
+def output(root, request):
+    state, path = task_logs(root, request)
     limit = request.get('maxBytes', 65536)
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1048576:
         raise AgentError('INVALID_LIMIT', 'maxBytes must be between 1 and 1048576')
@@ -561,6 +578,8 @@ def main():
         result = start(root, request)
     elif args.action == 'status':
         result = describe(root, request.get('jobId'))
+    elif args.action == 'wait_snapshot':
+        result = wait_snapshot(root, request)
     elif args.action == 'output':
         result = output(root, request)
     elif args.action == 'cancel':

@@ -273,9 +273,9 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
     });
   register("remote_wait", options.waitDescription,
     { ...job(), waitTimeoutMs: z.number().int().min(0).max(10000).default(1000) },
-    async ({ input, sessionId: owner, context }) => {
+    async ({ input, sessionId: owner, context, signal }) => {
       await own(context, owner, input.jobId);
-      return context.runtime.tasks.wait(input.jobId, { waitTimeoutMs: input.waitTimeoutMs });
+      return context.runtime.tasks.wait(input.jobId, { waitTimeoutMs: input.waitTimeoutMs, snapshotOnly: true, signal });
     });
   register("remote_cancel", "Request command-task cancellation by jobId; verify state. Transfers use upload/download action=cancel with transferId. ack never cancels.", job(), async ({ input, sessionId: owner, context }) => {
     await own(context, owner, input.jobId);

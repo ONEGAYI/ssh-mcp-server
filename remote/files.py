@@ -138,24 +138,31 @@ def scan_to_line_start(stream, first, bom_size, chunk_size=MAX_STREAM_CHUNK):
         consumed += len(block)
 
 
-def scan_to_line_end(stream, last, bom_size, size, chunk_size=MAX_STREAM_CHUNK):
-    """End byte after the newline of 1-based line `last`, or the file end
-    when the file has fewer lines."""
-    stream.seek(bom_size)
-    consumed = bom_size
-    seen = 0
-    while True:
-        block = stream.read(chunk_size)
+def read_line_window(stream, start, size, limit, lines):
+    """Read at most the byte budget, stopping at the requested final LF.
+
+    If that LF is outside the window, the file size is a sufficient upper
+    bound to tell whether another page exists. Never scan ahead to locate it.
+    """
+    stream.seek(start)
+    remaining = min(size - start, limit)
+    parts = []
+    while remaining > 0:
+        block = stream.read(min(remaining, 8192))
         if not block:
-            return size
+            break
         count = block.count(b'\n')
-        if seen + count >= last:
+        if count >= lines:
             index = -1
-            for _ in range(last - seen):
+            for _ in range(lines):
                 index = block.index(b'\n', index + 1)
-            return consumed + index + 1
-        seen += count
-        consumed += len(block)
+            parts.append(block[:index + 1])
+            data = b''.join(parts)
+            return data, start + len(data)
+        lines -= count
+        parts.append(block)
+        remaining -= len(block)
+    return b''.join(parts), size
 
 
 def decode_utf8_prefix(chunk):
@@ -819,6 +826,7 @@ class FileService:
                 has_bom = size >= 3 and read_window(stream, 0, len(BOM)) == BOM
                 bom_size = 3 if has_bom and not binary else 0
                 line_window = False
+                lines = None
                 if 'offset' in request or binary:
                     offset = request.get('offset', 0)
                     if not isinstance(offset, int) or isinstance(offset, bool) or not 0 <= offset <= size:
@@ -834,17 +842,19 @@ class FileService:
                     first, last = request.get('fromLine', 1), request.get('toLine')
                     if not isinstance(first, int) or isinstance(first, bool) or first < 1:
                         raise AgentError('INVALID_LINE_RANGE', 'Line ranges are one-based and inclusive')
-                    if last is None:
-                        last = first + size + 1  # sentinel: deliver through end of file
-                    if not isinstance(last, int) or isinstance(last, bool) or last < 1 or last < first:
-                        raise AgentError('INVALID_LINE_RANGE', 'Line ranges are one-based and inclusive')
+                    if last is not None:
+                        if not isinstance(last, int) or isinstance(last, bool) or last < first:
+                            raise AgentError('INVALID_LINE_RANGE', 'Line ranges are one-based and inclusive')
+                        lines = last - first + 1
                     line_window = True
                     start = scan_to_line_start(stream, first, bom_size)
                     if start is None:
-                        start = end = size  # past the last line: empty delivery
-                    else:
-                        end = scan_to_line_end(stream, last, bom_size, size)
-                chunk = read_window(stream, start, min(end - start, limit))
+                        start = size  # past the last line: empty delivery
+                    end = size
+                if lines is None:
+                    chunk = read_window(stream, start, min(end - start, limit))
+                else:
+                    chunk, end = read_line_window(stream, start, size, limit, lines)
                 budgeted = request.get('grantRead', True) is not False
                 if binary:
                     shown = base64.b64encode(chunk).decode('ascii')

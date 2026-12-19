@@ -72,6 +72,22 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertEqual(base64.b64decode(output['result']['stderr']['data']), b'warning\n')
         self.assertTrue(output['result']['terminal'])
 
+    def test_wait_snapshot_observes_state_and_offsets_without_stream_data(self):
+        path = self.root / 'state' / 'jobs' / 'job-snapshot'
+        path.mkdir(parents=True)
+        request = {'jobId': 'job-snapshot'}
+        state = dict(request, state='exited', exitCode=7, completedAt=123)
+        (path / 'state.json').write_text(json.dumps(state))
+        (path / 'stdout').write_bytes(b'x' * 1048576)
+        (path / 'stderr').write_bytes('警告'.encode('utf8'))
+        snapshot = self.call('wait_snapshot', request)
+        self.assertEqual(snapshot, {'ok': True, 'result': {
+            'task': dict(state, cancelRequested=False), 'stdoutOffset': 1048576, 'stderrOffset': 6}})
+        (path / 'stderr').unlink()
+        self.assertEqual(self.call('wait_snapshot', request)['result']['stderrOffset'], 0)
+        (path / 'purged.json').write_text('{}')
+        self.assertEqual(self.call('wait_snapshot', request)['error']['code'], 'LOGS_PURGED')
+
     def test_retrying_start_returns_original_task_without_reexecuting_command(self):
         request = {'jobId': 'job-retry', 'cwd': str(self.root), 'command': 'printf x >> counter'}
         first = self.call('start', request)
