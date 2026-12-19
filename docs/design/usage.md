@@ -333,6 +333,7 @@ ZCode 插件模式（推荐）：
 
 - 直接调用 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId` 与 `state=starting`；主回合不被等待占用，不需要 ZCode 原生后台 Shell，也不需要 `ssh-mcp-job run` 等待器。返回中的 `registration` 显示 inbox/服务登记状态；失败 warning 不丢失 `jobId`。
 - 启动调用最多等 25 秒，不限制任务运行时长。`START_NOT_SENT` 表示未发送启动请求；`START_UNCONFIRMED` 表示已发送但尚未核实，请用原 `jobId` 查 `remote_status`，不要重新运行命令。若宿主取消后没有收到编号，先查原会话的 `remote_pending`。
+- 若客户端异常退出后，任务一直为 `prepared`，先确认原任务是否仍需要执行。若要放弃，用原 `jobId` 调用 `remote_cancel`，核实状态变为 `cancelled` 后再 `remote_ack`。取消不会启动命令。
 - 升级或回退前请停止共用同一状态目录的旧 MCP、CLI 和等待服务，再统一更新。旧版本不识别禁止补发启动请求的 `dispatchGuarded` 标记。
 - `remote_wait` 仅观察状态和日志长度，不取日志正文。需要查看输出时用 `remote_output`，从你上次实际读取的位置继续；等待结束不等于日志已读。
 - 共享等待服务观察命令任务并持久化完成事件。扩展通过会话摘要确认空闲后发一条短唤醒，按宿主返回的操作编号追踪。排队、运行和等待审批期间不再发送；Stop、任务确认和超时均不能证明提醒结束。状态不明时等待下次 Prompt 恢复。
