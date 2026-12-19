@@ -14,19 +14,21 @@ import {
   COMPLETION_EVENT_REQUEST_ID_PATTERN,
   type CompletionEventDeliveryOutcome,
   type CompletionEventSummary,
+  type WakeProgress,
+  type WakeWatch,
 } from "./wait-service-events.js";
 import type { TransferOutcome } from "./transfer-service.js";
 
 export const WAIT_SERVICE_MAX_LINE_BYTES = 1024 * 1024;
 export const WAIT_SERVICE_METHODS = [
-  "status", "list", "stop", "registerTask", "sessionStopped",
-  "listDeliverableEvents", "beginDelivery", "reportDelivery",
+  "status", "list", "stop", "registerTask", "promptCovered",
+  "listDeliverableEvents", "beginDelivery", "reportDelivery", "wakeProgress",
   "startTask", "waitTask", "taskStatus", "taskCancel", "taskAck",
   "transferStart", "transferWait", "transferStatus", "transferResume",
   "transferCancel", "transferAck", "transferRegister",
 ] as const;
 export const WAIT_SERVICE_DELIVERY_METHODS = [
-  "listDeliverableEvents", "beginDelivery", "reportDelivery",
+  "listDeliverableEvents", "beginDelivery", "reportDelivery", "wakeProgress",
 ] as const;
 export const WAIT_SERVICE_TASK_METHODS = [
   "startTask", "waitTask", "taskStatus", "taskCancel", "taskAck",
@@ -164,6 +166,7 @@ export interface WaitServiceDeliveryReportParams {
 }
 
 export interface WaitServiceDeliverableEventsResult {
+  watches: WakeWatch[];
   events: CompletionEventSummary[];
 }
 
@@ -318,7 +321,8 @@ export type ParamsValidation =
     ok: true;
     scope?: WaitServiceScope;
     stop?: WaitServiceStopParams;
-    stoppedSessionId?: string;
+    promptCovered?: { sessionId: string; eventIds: string[] };
+    wakeProgress?: WakeProgress;
     registration?: TaskObservationRegistration;
     deliveryClaim?: WaitServiceDeliveryClaimParams;
     deliveryReport?: WaitServiceDeliveryReportParams;
@@ -651,11 +655,21 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
       },
     };
   }
-  if (method === "sessionStopped") {
-    if (Object.keys(params).length !== 1 || typeof params.sessionId !== "string" || !IDENTITY_FIELD_PATTERN.test(params.sessionId)) {
-      return invalidParams("Expected only a valid sessionStopped sessionId");
-    }
-    return { ok: true, stoppedSessionId: params.sessionId };
+  if (method === "promptCovered") {
+    const { sessionId, eventIds } = params;
+    if (Object.keys(params).length !== 2 || typeof sessionId !== "string" || !IDENTITY_FIELD_PATTERN.test(sessionId)
+      || !Array.isArray(eventIds) || !eventIds.length || eventIds.length > 1024
+      || !eventIds.every(id => typeof id === "string" && /^[0-9a-f]{64}$/.test(id))) return invalidParams("Invalid prompt snapshot");
+    return { ok: true, promptCovered: { sessionId, eventIds } };
+  }
+  if (method === "wakeProgress") {
+    const { sessionId, requestId, commandId, status } = params;
+    if (typeof sessionId !== "string" || !IDENTITY_FIELD_PATTERN.test(sessionId)) return invalidParams("Invalid wake sessionId");
+    if (status === "busy" && Object.keys(params).length === 2) return { ok: true, wakeProgress: { sessionId, status } };
+    if (Object.keys(params).length !== 4 || typeof requestId !== "string" || !COMPLETION_EVENT_REQUEST_ID_PATTERN.test(requestId)
+      || typeof commandId !== "string" || !IDENTITY_FIELD_PATTERN.test(commandId)
+      || (status !== "completed" && status !== "failed" && status !== "interrupted")) return invalidParams("Invalid wake progress");
+    return { ok: true, wakeProgress: { sessionId, requestId, commandId, status } };
   }
   if (method === "reportDelivery") {
     const allowed = ["sessionId", "requestId", "outcome", "delivery", "inputId", "commandId", "reason"];

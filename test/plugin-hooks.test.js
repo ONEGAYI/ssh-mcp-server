@@ -192,7 +192,7 @@ it('ensures service for unconfirmed completion events in the ledger', async () =
   });
 });
 
-it('signals only the current session on an already running service even without local bindings', async () => {
+it('does not infer wake progress from unrelated Stop hooks', async () => {
   await withRoot('stop-signal', async ({ root, env, stateDir }) => {
     await writeSshConfig(root);
     const profile = await writeProfile(root, 'not-a-binding.json');
@@ -208,10 +208,10 @@ it('signals only the current session on an already running service even without 
     stop('session-other');
     assert.equal((await read()).startedAt, undefined);
     stop('session-own');
-    assert.ok((await read()).startedAt);
+    assert.equal((await read()).startedAt, undefined);
     assert.equal((await read()).consumedAt, undefined);
     stop('session-own');
-    assert.ok((await read()).consumedAt);
+    assert.equal((await read()).consumedAt, undefined);
   });
 });
 

@@ -40,6 +40,7 @@ import type {
 } from "./wait-service-protocol.js";
 import {
   completionEventMatchesScope,
+  completionEventIssueMessage,
   readCompletionEvents,
   summarizeCompletionEvent,
 } from "./wait-service-events.js";
@@ -293,7 +294,7 @@ export async function listWaitService(options: WaitServiceListAdminOptions = {})
         source: "ledger",
         code: issue.code,
         file: issue.file,
-        message: issue.code === "INVALID_JSON" ? "Completion event file is not valid JSON" : "Completion event file is invalid",
+        message: completionEventIssueMessage(issue),
       });
     }
   }

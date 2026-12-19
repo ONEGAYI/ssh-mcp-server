@@ -22,7 +22,7 @@ Windows x64 内网电脑请完整解压离线包到固定目录，退出 ZCode�
 插件全局提供 `ssh-mcp-setup` 与 `ssh-mcp-workspace`（`.mcp.json`）：
 
 - `ssh-mcp-setup`（`build/index.js --setup`）用于 `remote_setup` 配置、检查、更新、移除与旧项目迁移；它只在项目根生成 `.ssh-mcp-workspace*.json` 与连接配置，**不向项目 `.zcode/config.json` 写入 hook/MCP**，全新项目不会创建 `.zcode` 目录，也不需要 ZCode 工作区 hook 信任。
-- `ssh-mcp-workspace`（`build/core/plugin-workspace-server.js`）按工作区发现绑定配置与请求 `_meta.session_id` 推断会话；主命令入口是 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId`；每用户单例共享等待服务观察任务，插件扩展按 2 秒合并窗经 `sessions.sendToSession` 唤醒原会话，处理结果后用 `remote_ack` 确认。
+- `ssh-mcp-workspace`（`build/core/plugin-workspace-server.js`）按工作区发现绑定配置与请求 `_meta.session_id` 推断会话；主命令入口是 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId`；每用户单例共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒，处理结果后用 `remote_ack` 确认。
 - 插件级 `Stop`/`UserPromptSubmit` hook 负责按需 ensure 共享服务与离线恢复提示（不连 SSH，无需工作区信任）；`SessionStart` 按每绑定 `sessionStart` 开关注入远端规则/技能，默认关闭。
 - 传输（`remote_upload`/`remote_download`）的后台驱动由共享等待服务托管，不进入扩展唤醒完成事件账本；`remote_transfer_pending` / CLI `transfer ...` 用于找回与接续，处理终态后 `ack`。
 - 旧项目迁移：`remote_setup action="migrate_zcode"` 无 revision 只预览，带同一 revision 确认后按 hooks→MCP 顺序清理归属旧条目；Codex/AGY、外来条目、profile、任务/传输状态与 SSH 配置保留。手动入口见 `scripts/setup-workspace.mjs --zcode-migration`。
@@ -199,7 +199,7 @@ node build/cli/job.js doctor --workspace D:/RemoteWork/example/.ssh-mcp-workspac
 ### ZCode 插件模式与旧工作区差异
 
 - ZCode 插件全局工作区 MCP（`ssh-mcp-workspace`）暴露 `remote_bash`、`remote_bindings`、`remote_service`、`remote_help` 与受保护文件/任务/传输工具；会话身份默认由请求 `_meta.session_id` 推断（含子代理，不读取 `root_session_id`），`sessionId` 仅在宿主未提供时补充，冲突会被拒绝。旧工作区 MCP（Codex/AGY/未迁移旧项目）继续要求恢复钩子提供的真实 `sessionId`。
-- ZCode 远端命令统一使用 `remote_bash`（第一参数 `intent`，第二参数 `command`）：登记并启动持久任务后立即返回 `jobId` 与 `state=starting`，不阻塞主回合，不写观察进程；共享等待服务观察任务，插件扩展按 2 秒合并窗经 `sessions.sendToSession` 唤醒原会话。处理结果后 `remote_ack`（多项 `jobIds` 批量），`remote_wait` 仅作最多 10 秒短观察。
+- ZCode 远端命令统一使用 `remote_bash`（第一参数 `intent`，第二参数 `command`）：登记并启动持久任务后立即返回 `jobId` 与 `state=starting`，不阻塞主回合，不写观察进程；共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒。处理结果后 `remote_ack`（多项 `jobIds` 批量），`remote_wait` 仅作最多 10 秒短观察。
 - 多绑定用 `remote_bindings` 查看列表，需要选择的工具传 `binding`（绑定名或 workspaceId）；`remote_service` 只读查询服务 `status`/`list`，服务写操作只经 CLI `ssh-mcp-job service ensure|status|list|stop|reap`。
 - 插件 `Stop`/`UserPromptSubmit` hook 在有待处理任务/登记/事件/传输时 ensure 共享服务；`UserPromptSubmit` 离线注入恢复上下文（不连 SSH）；`SessionStart` 复用 `sessionStart` 开关默认关闭。
 - 传输驱动由共享服务托管（`remote_upload`/`remote_download` start 只登记返回 `preparing`），传输不进入扩展唤醒完成事件账本；处理终态后 `ack`。
@@ -330,8 +330,8 @@ node <安装目录>/build/cli/job.js transfer pending --workspace <配置文件>
 ZCode 插件模式（推荐）：
 
 - 直接调用 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId` 与 `state=starting`；主回合不被等待占用，不需要 ZCode 原生后台 Shell，也不需要 `ssh-mcp-job run` 等待器。返回中的 `registration` 显示 inbox/服务登记状态；失败 warning 不丢失 `jobId`。
-- 共享等待服务观察任务（1 秒轮询，断线 500ms–8s 退避）；任务完成后写稳定 `eventId` 的完成事件账本；插件扩展每 1 秒轮询可投递事件，同会话 2 秒合并窗经 `sessions.sendToSession` 队列唤醒原会话。摘要包含 `jobId`、`intent`、有界命令预览、状态、退出码/错误、耗时与 `eventId`，并注明这是自动通知而非用户新指令；不内嵌完整日志/环境变量。
-- 会话忙时只投一批，后来完成的任务先留在账本。整批确认后，或服务根据 Stop 推断该轮已完成后，再合并补投。排队通知的第一次 Stop 只表示前一轮结束；若一直没有后续信号，服务从接受或推定开始处理时起等 5 分钟再放行。超过 10 项或摘要长度上限时分批补投。[同会话合并规则](wake-single-flight.md)
+- 共享等待服务观察命令任务并持久化完成事件。扩展通过会话摘要确认空闲后发一条短唤醒，按宿主返回的操作编号追踪。排队、运行和等待审批期间不再发送；Stop、任务确认和超时均不能证明提醒结束。状态不明时等待下次 Prompt 恢复。
+- 全局 `UserPromptSubmit` 钩子从本机账本读取本会话的结果，按绑定和任务编号去重，失败优先、同类最新优先。完成结果、未完成任务和传输合计最多 10 条，整个提示最多 8 KiB。其余只报数量，按绑定查 `remote_pending`、`remote_service action=list` 或 `remote_transfer_pending`。若主动唤醒未附摘要，也用这些工具查询。[同会话唤醒规则](wake-single-flight.md)
 - 收到唤醒后核对状态、读取日志并处理结果，再调用 `remote_ack`；一次处理多项结果时用 `sessionId` 和 `jobIds`（1–50 个编号）批量确认。`remote_pending` 可离线查看本会话未确认任务；`remote_service` 只读查看服务观察摘要。
 - 未授权 `sessions.write`、扩展离线或会话不可达时，事件在账本中按有界退避后转 `deferred` 待恢复，不无限占用空闲租约，也不转发其他会话；`UserPromptSubmit` 恢复提示与 `remote_pending` 接管。冷会话是否自动拉起新轮待真实 4.2.1 实测。
 
@@ -363,7 +363,7 @@ node <安装目录>/build/cli/job.js run --workspace <配置文件> --session <�
 ## 断线、重启与恢复
 
 - SSH 断开时，共享等待服务退避重试（任务 500ms–8s），状态记录连接不可用与最近接触时间；远端任务继续。
-- ZCode 插件模式：ZCode 退出、会话去激活（>10 分钟）或 MCP 进程关闭时，共享等待服务仍可继续观察任务并写完成事件账本；扩展在线时按 2 秒合并窗唤醒原会话，已去激活/冷会话是否拉起新轮待真实 4.2.1 实测。重新进入原对话时，`UserPromptSubmit` 插件 hook 离线注入真实会话标识、绑定、未确认任务/完成事件/待处理传输与服务状态；按原 `jobId` 查询或接续，不要重新执行原命令；未自动唤醒的事件由恢复提示/`remote_pending` 接管。
+- ZCode 插件模式：ZCode 退出、会话去激活（>10 分钟）或 MCP 进程关闭时，共享等待服务仍可继续观察任务并写完成事件账本；扩展在线且确认空闲时唤醒原会话，已去激活/冷会话是否拉起新轮待真实 4.2.1 实测。重新进入原对话时，`UserPromptSubmit` 插件 hook 离线注入真实会话标识、绑定、未确认任务/完成事件/待处理传输与服务状态；按原 `jobId` 查询或接续，不要重新执行原命令；未自动唤醒的事件由恢复提示/`remote_pending` 接管。
 - 旧工作区/Codex/AGY：恢复钩子继续提供真实对话标识与待处理任务/传输；用原 `jobId` 执行 `wait` 接回任务，不能再次 run 原命令。CLI 自动 ensure 服务。
 - 服务崩溃/被杀：下一个 ensure/CLI 重新拉起；启动时从 inbox、任务记录、事件账本与传输登记恢复，不重复执行远端命令、不重复生成完成事件、不重传已确认传输块；未知投递/结果不自动重发。
 - 启动确认丢失时，服务/CLI 以原编号和原参数核对远端记录。已有执行意图不重跑，无法确认时返回 unknown。

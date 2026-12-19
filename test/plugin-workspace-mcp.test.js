@@ -238,6 +238,8 @@ it('advertises the plugin tool surface with strict remote_bash schema, annotatio
     }
     assert.match(guide, /共享等待服务|shared wait service/);
     assert.match(guide, /唤醒|wake/);
+    assert.match(guide, /UserPromptSubmit.*10 条/);
+    assert.match(guide, /remote_pending/);
     assert.match(guide, /ssh-mcp-job service/);
     assert.match(guide, /传输[^\n]*共享等待服务|共享等待服务[^\n]*传输/);
     assert.doesNotMatch(guide, /run_in_background/);

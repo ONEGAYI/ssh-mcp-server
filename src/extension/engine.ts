@@ -1,15 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { SERVER_CONFIG } from "../config/server.js";
 import { resolveWaitServiceStateDir } from "../services/wait-service-common.js";
 import { connectWaitService } from "../services/wait-service-client.js";
-import type { CompletionEventSummary, CompletionEventDeliveryOutcome } from "../services/wait-service-events.js";
+import type { CompletionEventSummary, WakeWatch, WakeProgress } from "../services/wait-service-events.js";
 import {
   MAX_QUEUED_EVENTS_PER_SESSION,
   resolveExtensionWakeOptions,
   type ExtensionWakeOptions,
   type ResolvedExtensionWakeOptions,
 } from "./config.js";
-import { buildWakePrompt } from "./summary.js";
+import { WAKE_PROMPT } from "./summary.js";
 import { classifySendError, classifySendResult, type DeliveryReceipt } from "./receipt.js";
 
 /**
@@ -50,6 +49,8 @@ export interface ExtensionContextLike {
   extension?: { id?: string; version?: string; path?: string; dataPath?: string };
   log?: Partial<ExtensionLogger>;
   sessions?: {
+    readSession(input: { sessionId: string; view: "summary" }): unknown | Promise<unknown>;
+    waitSessions(input: { operations: unknown[]; mode: "all"; timeoutMs: number }): unknown | Promise<unknown>;
     sendToSession(input: { sessionId: string; prompt: string; requestId: string }): unknown | Promise<unknown>;
   };
   grants?: {
@@ -58,19 +59,16 @@ export interface ExtensionContextLike {
 }
 
 export interface ExtensionServiceClient {
-  listDeliverableEvents(): Promise<{ events: CompletionEventSummary[] }>;
+  listDeliverableEvents(): Promise<{ events: CompletionEventSummary[]; watches: WakeWatch[] }>;
+  wakeProgress(input: WakeProgress): Promise<{ ok: true }>;
   beginDelivery(input: {
     sessionId: string;
     requestId: string;
     eventIds: string[];
   }): Promise<{ requestId: string; sessionId: string; eventIds: string[] }>;
-  reportDelivery(input: {
+  reportDelivery(input: DeliveryReceipt & {
     sessionId: string;
     requestId: string;
-    outcome: CompletionEventDeliveryOutcome;
-    inputId?: string;
-    commandId?: string;
-    reason?: string;
   }): Promise<{ requestId: string; sessionId: string; matched: number; updated: number }>;
   close(): void;
 }
@@ -85,7 +83,7 @@ export interface ExtensionWakeEngineOptions extends ExtensionWakeOptions {
 
 interface PendingBatch {
   sessionId: string;
-  events: Map<string, CompletionEventSummary>;
+  eventIds: Set<string>;
   requestId: string;
   timer?: unknown;
 }
@@ -100,6 +98,10 @@ const TRANSPORT_ERROR_CODES = new Set([
   "SERVICE_VERSION_BUSY",
   "SERVICE_TOKEN_UNAVAILABLE",
 ]);
+
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
 
 function isTransportError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -134,7 +136,9 @@ export class ExtensionWakeEngine {
   private pollTimer?: unknown;
   private reconnectTimer?: unknown;
   private readonly batches = new Map<string, PendingBatch>();
-  private readonly inFlightEventIds = new Set<string>();
+  private readonly sending = new Set<string>();
+  private readonly observing = new Set<string>();
+  private readonly operations = new Map<string, unknown>();
 
   constructor(ctx: ExtensionContextLike, options: ExtensionWakeEngineOptions = {}) {
     this.ctx = ctx ?? {};
@@ -174,6 +178,7 @@ export class ExtensionWakeEngine {
     if (this.stopped) return;
     this.stopped = true;
     this.started = false;
+    this.operations.clear();
     this.clearPollTimer();
     this.clearReconnectTimer();
     this.clearBatches();
@@ -304,6 +309,7 @@ export class ExtensionWakeEngine {
     }
     this.clearPollTimer();
     this.clearBatches();
+    this.operations.clear();
     if (!this.stopped) {
       this.log("warn", `Lost connection to shared wait service (${describeError(error)}); reconnecting`);
       this.scheduleReconnect();
@@ -332,20 +338,27 @@ export class ExtensionWakeEngine {
     this.polling = true;
     this.clearPollTimer();
     try {
-      let result: { events: CompletionEventSummary[] };
+      let result: { events: CompletionEventSummary[]; watches: WakeWatch[] };
       try {
         result = await client.listDeliverableEvents();
       } catch (error) {
         if (this.stopped) return;
+        // A transient ledger read failure isn't a disconnect. Closing here
+        // would discard host receipts still in flight on this connection.
+        if (record(error) && error.code === "EVENT_UNREADABLE") {
+          this.schedulePoll();
+          return;
+        }
         this.log("warn", `Could not list deliverable events (${describeError(error)})`);
         if (this.client === client) this.handleConnectionLost(error);
         return;
       }
       if (this.stopped || this.client !== client) return;
-      if (!result || !Array.isArray(result.events)) {
+      if (!result || !Array.isArray(result.events) || !Array.isArray(result.watches)) {
         this.handleConnectionLost(new Error("Invalid deliverable events response"));
         return;
       }
+      for (const watch of result.watches) void this.observeWake(client, watch);
       this.enqueueEvents(result.events);
       this.schedulePoll();
     } finally {
@@ -354,24 +367,19 @@ export class ExtensionWakeEngine {
   }
 
   private enqueueEvents(events: CompletionEventSummary[]): void {
-    const queued = new Set<string>();
-    for (const batch of this.batches.values()) {
-      for (const eventId of batch.events.keys()) queued.add(eventId);
-    }
     for (const event of events) {
       if (!event || typeof event !== "object") continue;
       if (typeof event.eventId !== "string" || typeof event.sessionId !== "string" || !event.sessionId) continue;
-      if (this.inFlightEventIds.has(event.eventId) || queued.has(event.eventId)) continue;
+      if (this.sending.has(event.sessionId)) continue;
       let batch = this.batches.get(event.sessionId);
       if (!batch) {
         batch = {
           sessionId: event.sessionId,
-          events: new Map(),
+          eventIds: new Set(),
           requestId: this.createRequestId(),
         };
         this.batches.set(event.sessionId, batch);
-        queued.add(event.eventId);
-        batch.events.set(event.eventId, event);
+        batch.eventIds.add(event.eventId);
         const targetBatch = batch;
         batch.timer = this.clock.setTimeout(() => {
           targetBatch.timer = undefined;
@@ -382,84 +390,107 @@ export class ExtensionWakeEngine {
             this.log("error", `Wake batch failed: ${describeError(error)}`);
           });
         }, this.options.mergeWindowMs);
-      } else if (batch.events.size < MAX_QUEUED_EVENTS_PER_SESSION) {
-        batch.events.set(event.eventId, event);
-        queued.add(event.eventId);
+      } else if (batch.eventIds.size < MAX_QUEUED_EVENTS_PER_SESSION) {
+        batch.eventIds.add(event.eventId);
       }
     }
   }
 
-  private async flushBatch(batch: PendingBatch): Promise<void> {
-    if (this.stopped) return;
-    const events = [...batch.events.values()];
-    if (events.length === 0) return;
-    const built = buildWakePrompt(events, {
-      maxEventsPerBatch: this.options.maxEventsPerBatch,
-      maxPromptChars: this.options.maxPromptChars,
-    });
-    if (built.includedEventIds.length === 0) {
-      this.log("warn", `Wake summary for session ${batch.sessionId} listed no events; deferring to a later batch`);
-      return;
-    }
-    const client = this.client;
-    if (!client) {
-      // Leave events deliverable in the service ledger; a later poll after reconnect picks them up.
-      return;
-    }
-    const included = new Set(built.includedEventIds);
-    for (const eventId of included) this.inFlightEventIds.add(eventId);
+  // Poll exact host operations, not whole-session transitions. One bad target
+  // must not block the other sessions or the service poll loop.
+  private async observeWake(client: ExtensionServiceClient, watch: WakeWatch): Promise<void> {
+    const sessions = this.ctx.sessions;
+    if (!sessions?.waitSessions || this.observing.size >= 4 || this.observing.has(watch.requestId)) return;
+    this.observing.add(watch.requestId);
     try {
+      // Prefer the original opaque operation. After restart the host also
+      // accepts the persisted (sessionId, commandId) target.
+      const original = this.operations.get(watch.requestId);
+      const target = original ?? { sessionId: watch.sessionId, commandId: watch.commandId };
+      const result = await sessions.waitSessions({ operations: [target], mode: "all", timeoutMs: 0 });
+      if (this.stopped || this.client !== client || !record(result) || !Array.isArray(result.operations)) return;
+      const snapshot = result.operations.find(item => record(item) && this.matchesOperation(item.operation, watch));
+      const status = snapshot?.status;
+      // The outer "completed" can also mean a question or approval is pending.
+      if (status === "queued" || status === "running" || status === "needs_attention" || status === "accepted") {
+        await client.wakeProgress({ sessionId: watch.sessionId, status: "busy" });
+      } else if (result.status === "completed" && (status === "completed" || status === "interrupted" || status === "failed")) {
+        await client.wakeProgress({ ...watch, status });
+        this.operations.delete(watch.requestId);
+      }
+    } catch {
+      // Missing permission, unavailable host, or observation loss: no new
+      // input. The next poll retries observation; Prompt recovery still works.
+    } finally {
+      this.observing.delete(watch.requestId);
+    }
+  }
+
+  private matchesOperation(operation: unknown, watch: Pick<WakeWatch, "sessionId" | "commandId">): boolean {
+    return record(operation) && operation.sessionId === watch.sessionId && operation.commandId === watch.commandId
+      && (operation.session === undefined || (record(operation.session) && operation.session.sessionId === watch.sessionId));
+  }
+
+  private async flushBatch(batch: PendingBatch): Promise<void> {
+    const client = this.client;
+    const sessions = this.ctx.sessions;
+    const { sessionId, requestId } = batch;
+    if (this.stopped || !client || !sessions?.readSession || !sessions.waitSessions || !sessions.sendToSession
+      || this.sending.has(sessionId)) return;
+    this.sending.add(sessionId);
+    try {
+      let summary;
       try {
-        await client.beginDelivery({
-          sessionId: batch.sessionId,
-          requestId: batch.requestId,
-          eventIds: [...built.includedEventIds],
-        });
+        const result = await sessions.readSession({ sessionId, view: "summary" });
+        if (!record(result) || result.view !== "summary" || !record(result.summary)) return;
+        summary = result.summary;
+      } catch {
+        return; // Never infer idle from an error.
+      }
+      if (this.stopped || this.client !== client || !record(summary.session)
+        || summary.session.sessionId !== sessionId || summary.archived === true) return;
+      if (summary.status !== "idle" || summary.executionId) {
+        if (summary.status === "running" || summary.status === "needs_attention") {
+          await client.wakeProgress({ sessionId, status: "busy" });
+        }
+        return;
+      }
+      try {
+        await client.beginDelivery({ sessionId, requestId, eventIds: [...batch.eventIds] });
       } catch (error) {
-        this.log("warn", `Could not persist delivery attempt for session ${batch.sessionId}: ${describeError(error)}`);
+        // A user prompt or a second extension can win this race.
         if (this.client === client && isTransportError(error)) this.handleConnectionLost(error);
         return;
       }
+      if (this.stopped || this.client !== client) return;
       let receipt: DeliveryReceipt;
-      const sessions = this.ctx.sessions;
-      const send = sessions && typeof sessions.sendToSession === "function" ? sessions.sendToSession : undefined;
-      if (!send) {
-        receipt = { outcome: "unknown", reason: "sessions.sendToSession is unavailable" };
-      } else {
-        try {
-          const result = await send.call(sessions, {
-            sessionId: batch.sessionId,
-            prompt: built.prompt,
-            requestId: batch.requestId,
-          });
-          receipt = classifySendResult(result);
-        } catch (error) {
-          receipt = classifySendError(error);
+      try {
+        const result = await sessions.sendToSession({ sessionId, requestId, prompt: WAKE_PROMPT });
+        receipt = classifySendResult(result);
+        if (this.client !== client) return;
+        if (record(result) && receipt.commandId && (receipt.outcome === "accepted" || receipt.outcome === "unknown")) {
+          if (this.matchesOperation(result.operation, { sessionId, commandId: receipt.commandId })
+            && (result.requestId === undefined || result.requestId === requestId)) {
+            this.operations.set(requestId, result.operation);
+          } else {
+            receipt = { outcome: "unknown", reason: "Mismatched wake operation" };
+          }
         }
-      }
-      if (receipt.outcome === "accepted") {
-        this.log("info", `Wake delivered to session ${batch.sessionId} (${built.includedEventIds.length} task(s))`);
-      } else {
-        this.log(
-          "warn",
-          `Wake delivery for session ${batch.sessionId} was not accepted: ${receipt.outcome}${receipt.reason ? ` (${receipt.reason})` : ""}`,
-        );
+      } catch (error) {
+        receipt = classifySendError(error);
       }
       if (this.client !== client) return;
+      if (receipt.outcome !== "accepted") {
+        this.log("warn", `Wake for ${sessionId}: ${receipt.outcome} ${receipt.reason ?? ""}`);
+      }
       try {
-        await client.reportDelivery({
-          sessionId: batch.sessionId,
-          requestId: batch.requestId,
-          ...receipt,
-        });
+        await client.reportDelivery({ sessionId, requestId, ...receipt });
       } catch (error) {
-        this.log("warn", `Could not report delivery result for session ${batch.sessionId}: ${describeError(error)}`);
-        // Close the connection so the service reconciles the persisted attempt as unknown;
-        // the event is never blindly re-sent.
+        this.log("warn", `Could not report wake receipt: ${describeError(error)}`);
         if (this.client === client) this.handleConnectionLost(error);
       }
     } finally {
-      for (const eventId of included) this.inFlightEventIds.delete(eventId);
+      this.sending.delete(sessionId);
     }
   }
 }

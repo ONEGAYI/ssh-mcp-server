@@ -23,8 +23,10 @@ import {
   getCompletionEvent,
   deferExpiredCompletionEvents,
   deliveryWindowStart,
-  notificationDeadlines,
+  pausedWakeSessions,
+  receiptDeadline,
   DEFAULT_CONSUME_TIMEOUT_MS,
+  completionEventIssueMessage,
   readCompletionEvents,
   summarizeCompletionEvent,
   markCompletionEventConfirmed,
@@ -300,8 +302,14 @@ export class TaskObservationEngine {
   }
 
   pendingEvents(): number {
-    // Release the lease only after expiry has actually reached the ledger.
     return this.ledgerEvents.filter(event => event.delivery.status === "pending").length;
+  }
+
+  /** A detached extension must not indefinitely pin the shared daemon. */
+  hasRunnableEvents(): boolean {
+    const paused = pausedWakeSessions(this.ledgerEvents);
+    return this.ledgerEvents.some(e => e.delivery.status === "pending"
+      && (!paused.has(e.sessionId) || receiptDeadline(e, this.consumeTimeoutMs) !== undefined));
   }
 
   connectionUnavailableCount(): number {
@@ -468,7 +476,7 @@ export class TaskObservationEngine {
       source: "ledger" as const,
       code: issue.code,
       file: issue.file,
-      message: issue.code === "INVALID_JSON" ? "Completion event file is not valid JSON" : "Completion event file is invalid",
+      message: completionEventIssueMessage(issue),
     }));
   }
 
@@ -977,12 +985,12 @@ export class TaskObservationEngine {
     if (!this.running || this.stopping) return;
     this.clearWindowTimer();
     const now = this.clock.now();
-    const held = notificationDeadlines(this.ledgerEvents, this.consumeTimeoutMs);
     let earliest: number | undefined;
+    const paused = pausedWakeSessions(this.ledgerEvents);
     for (const event of this.ledgerEvents) {
-      if (event.delivery.status !== "pending") continue;
-      const release = event.wakeEligible === false ? undefined : held.get(event.sessionId);
-      const deadline = release ?? (deliveryWindowStart(event) + this.deliveryWindowMs);
+      const receipt = receiptDeadline(event, this.consumeTimeoutMs);
+      if (receipt === undefined && (event.delivery.status !== "pending" || paused.has(event.sessionId))) continue;
+      const deadline = receipt ?? (deliveryWindowStart(event) + this.deliveryWindowMs);
       if (earliest === undefined || deadline < earliest) earliest = deadline;
     }
     if (earliest === undefined) return;

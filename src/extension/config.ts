@@ -10,8 +10,6 @@ export const DEFAULT_EXTENSION_MERGE_WINDOW_MS = 2000;
 export const DEFAULT_EXTENSION_POLL_INTERVAL_MS = 1000;
 export const DEFAULT_EXTENSION_RECONNECT_BASE_MS = 1000;
 export const DEFAULT_EXTENSION_RECONNECT_MAX_MS = 30000;
-export const DEFAULT_EXTENSION_MAX_EVENTS_PER_BATCH = 10;
-export const DEFAULT_EXTENSION_MAX_PROMPT_CHARS = 4000;
 export const DEFAULT_EXTENSION_CONNECT_TIMEOUT_MS = 2000;
 export const DEFAULT_EXTENSION_REQUEST_TIMEOUT_MS = 3000;
 /** Upper bound for events queued locally per session before the next window flush. */
@@ -23,8 +21,6 @@ export interface ExtensionWakeOptions {
   pollIntervalMs?: number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
-  maxEventsPerBatch?: number;
-  maxPromptChars?: number;
   connectTimeoutMs?: number;
   requestTimeoutMs?: number;
   buildVersion?: string;
@@ -36,8 +32,6 @@ export interface ResolvedExtensionWakeOptions {
   pollIntervalMs: number;
   reconnectBaseMs: number;
   reconnectMaxMs: number;
-  maxEventsPerBatch: number;
-  maxPromptChars: number;
   connectTimeoutMs: number;
   requestTimeoutMs: number;
   buildVersion?: string;
@@ -59,12 +53,6 @@ export function resolveExtensionWakeOptions(options: ExtensionWakeOptions = {}):
   if (reconnectMaxMs < reconnectBaseMs) {
     throw new RangeError("reconnectMaxMs must be at least reconnectBaseMs");
   }
-  const maxEventsPerBatch = positiveInteger(
-    "maxEventsPerBatch",
-    options.maxEventsPerBatch,
-    DEFAULT_EXTENSION_MAX_EVENTS_PER_BATCH,
-  );
-  const maxPromptChars = positiveInteger("maxPromptChars", options.maxPromptChars, DEFAULT_EXTENSION_MAX_PROMPT_CHARS);
   const connectTimeoutMs = positiveInteger(
     "connectTimeoutMs",
     options.connectTimeoutMs,
@@ -81,8 +69,6 @@ export function resolveExtensionWakeOptions(options: ExtensionWakeOptions = {}):
     pollIntervalMs,
     reconnectBaseMs,
     reconnectMaxMs,
-    maxEventsPerBatch,
-    maxPromptChars,
     connectTimeoutMs,
     requestTimeoutMs,
     ...(options.buildVersion !== undefined ? { buildVersion: options.buildVersion } : {}),

@@ -27,5 +27,5 @@
 
 - `UserPromptSubmit` 在原会话恢复绑定与待处理事项，不连 SSH。先查 `remote_pending`、`remote_service` 的 `status` 和 `list`（后者按绑定与会话过滤），保留原 jobId。不要猜 sessionId 或重跑命令。
 - `Stop` 和 `UserPromptSubmit` 有工作时才确保服务运行。空闲约 5 分钟退出属正常。需要本机详情可用 `node "<插件根>/build/cli/job.js" service status` 或 `service list`。状态位于 `~/.ssh-mcp-agent/service/`，不展示 token。启动、停止、回收是 CLI 写操作，不在诊断中自动执行。
-- 同会话只排一批。用 `service list` 看事件的 `delivery`：`queuedAt` 表示提交时排队，`startedAt` 表示已开始或推定开始，`consumedAt` 表示服务已放行；以 `confirmed` 判断任务是否确认。后续任务仍为 `pending` 不一定是故障。若无确认或 Stop，5 分钟后再合并补投；不要重复启动任务。
+- 会话忙或等待审批时只积攒。全局 `UserPromptSubmit` 去重后最多注入 10 条，剩余按绑定查询。查 `service list` 看 `delivery`：`coveredAt` 代表无需另发，`wakePending` 表示未证实宿主操作结束，`wakeResult` 为操作终态。只有 `confirmed` 表示任务已确认。操作不明时不会靠超时再发，下一次输入仍可恢复。
 - 核对扩展激活和用户授权。命令完成事件有约 2 秒合并窗；未授权或冷会话未拉起时从原会话恢复。上传和下载不产生这种唤醒，用 `remote_transfer_pending`、对应工具的 `status` 或 `resume` 按原 transferId 跟进，处理结果后才确认。

@@ -4,6 +4,8 @@ import { access, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { loadWorkspaceConfig, identityStateDirectory } from '../build/config/workspace.js';
+import { connectWaitService } from '../build/services/wait-service-client.js';
+import { getCompletionEvent } from '../build/services/wait-service-events.js';
 import { getWaitServiceStatus } from '../build/services/wait-service-admin.js';
 import {
   countServiceHosts,
@@ -110,6 +112,18 @@ it('injects session, binding and new plugin workflow guidance without starting t
     assert.equal(await exists(join(home, '.ssh-mcp-agent')), false, 'no work must not create service state');
     assert.equal(countServiceHosts(stateDir), 0);
     await assert.rejects(access(join(root, '.zcode')), { code: 'ENOENT' });
+  });
+});
+
+it('does not tell the model there is no work when the prompt ledger scan is incomplete', async () => {
+  await withRoot('incomplete', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    const profile = await writeProfile(root);
+    const event = await writeEvent(stateDir, profile);
+    await writeFile(join(stateDir, 'events', event.eventId + '.json'), '{bad');
+    const context = assertPromptOutput(runHook('user-prompt-submit', { input: promptInput(root), env }));
+    assert.doesNotMatch(context, /当前没有未确认任务|当前没有待处理工作/);
+    assert.match(context, /不可据此认定没有未完成任务/);
   });
 });
 
@@ -369,10 +383,10 @@ it('bounds many pending tasks and tells the model to query remote_pending', asyn
     const context = assertPromptOutput(run, 'many tasks');
     assert.ok(Buffer.byteLength(context, 'utf8') <= MAX_CONTEXT_BYTES);
     assert.match(context, /未确认任务（25 个）/);
-    assert.match(context, /其余 5 个未确认任务/);
+    assert.match(context, /其余 15 个未确认任务/);
     assert.match(context, /还有更多.*remote_pending/);
     const listed = context.match(/"jobId":"job-many-\d+"/g) ?? [];
-    assert.ok(listed.length > 0 && listed.length <= 20, `listed ${listed.length} tasks`);
+    assert.ok(listed.length === 10, `listed ${listed.length} tasks`);
     await stopService(stateDir);
     await waitNoServiceHosts(stateDir, 4000);
   });
@@ -392,12 +406,76 @@ it('bounds many completion events and points at service list tooling', async () 
     const context = assertPromptOutput(run, 'many events');
     assert.ok(Buffer.byteLength(context, 'utf8') <= MAX_CONTEXT_BYTES);
     assert.match(context, /待处理完成事件（25 个/);
-    assert.match(context, /其余 5 个完成事件/);
+    assert.match(context, /其余 15 个完成事件/);
     assert.match(context, /remote_service action=list/);
     assert.match(context, /ssh-mcp-job service list/);
     const listed = context.match(/"jobId":"job-ev-\d+"/g) ?? [];
-    assert.ok(listed.length > 0 && listed.length <= 20, `listed ${listed.length} events`);
+    assert.ok(listed.length === 10, `listed ${listed.length} events`);
     await stopService(stateDir);
     await waitNoServiceHosts(stateDir, 4000);
+  });
+});
+
+it('shares ten slots across bindings and registries, with failures first and no duplicate job', async () => {
+  await withRoot('digest', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    const a = await writeProfile(root);
+    const b = await writeProfile(root, '.ssh-mcp-workspace.beta.json', { workspaceId: 'ws-beta', localStateDir: './b' });
+    for (let i = 0; i < 14; i++) {
+      await writeEvent(stateDir, i < 7 ? a : b, {
+        jobId: 'id-' + i, completedAt: new Date(Date.UTC(2026, 11, 19, 0, 0, i)).toISOString(), exitCode: 0, intent: '测试😀'.repeat(80),
+        commandPreview: '中'.repeat(190), reason: '🚀'.repeat(200),
+      });
+    }
+    for (const profile of [a,b]) {
+      await offlineTask(profile, { jobId: 'duplicate-job' });
+      await writeInbox(stateDir, profile, { jobId: 'duplicate-job' });
+      await writeEvent(stateDir, profile, { jobId: 'duplicate-job', exitCode: 2, intent: '检查日志' });
+    }
+    const { runUserPromptSubmitInput } = await import('../build/cli/plugin-hook.js');
+    const output = await runUserPromptSubmitInput(promptInput(root), {
+      env, ensureService: async () => ({ running: false }), getServiceStatus: async () => ({ running: false }),
+    });
+    const context = output.hookSpecificOutput.additionalContext;
+    const ids = [...context.matchAll(/"jobId":"([^"]+)"/g)].map(m => m[1]);
+    assert.equal(ids.length, 10);
+    const rows = context.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line));
+    assert.equal(rows.length, 10);
+    assert.deepEqual(ids.slice(0, 3), ['duplicate-job', 'duplicate-job', 'id-13']);
+    assert.equal(ids.filter(id => id === 'duplicate-job').length, 2);
+    assert.match(context, /其余 6 个完成事件/);
+    assert.ok(Buffer.byteLength(context) <= MAX_CONTEXT_BYTES);
+  });
+});
+
+it('a global prompt covers its whole snapshot, never confirms jobs and does not steal later results', async () => {
+  await withRoot('prompt-covers', async ({ root, env, stateDir }) => {
+    await writeSshConfig(root);
+    const profile = await writeProfile(root);
+    const events = [];
+    for (let n = 0; n < 12; n++) events.push(await writeEvent(stateDir, profile, { jobId: 'seen-' + n }));
+    const other = await writeEvent(stateDir, profile, { sessionId: 'other', jobId: 'private' });
+    const context = assertPromptOutput(runHook('user-prompt-submit', { input: promptInput(root), env }));
+    assert.equal((context.match(/"jobId":/g) ?? []).length, 10);
+    assert.match(context, /其余 2 个完成事件/);
+    const fresh = await writeEvent(stateDir, profile, { jobId: 'late' });
+    const extension = await connectWaitService({ stateDir, clientType: 'extension' });
+    try {
+      assert.deepEqual((await extension.listDeliverableEvents()).events.map(e => e.jobId).sort(), ['late','private']);
+      for (const event of events) {
+        const { delivery } = await getCompletionEvent(event.eventId, { stateDir });
+        assert.notEqual(delivery.status, 'confirmed');
+        assert.ok(delivery.coveredAt);
+      }
+      const claim = { sessionId: fresh.sessionId, requestId: 'stale', eventIds: [events[0].eventId] };
+      await assert.rejects(extension.beginDelivery(claim), { code: 'EVENT_NOT_DELIVERABLE' });
+      const input = { sessionId: fresh.sessionId, eventIds: [other.eventId] };
+      await assert.rejects(extension.request('promptCovered', input), { code: 'SERVICE_FORBIDDEN' });
+      const hook = await connectWaitService({ stateDir, clientType: 'hook' });
+      try {
+        await assert.rejects(hook.request('promptCovered', { ...input, extra: 1 }), { code: 'SERVICE_INVALID_PARAMS' });
+        await assert.rejects(hook.request('promptCovered', input), { code: 'EVENT_SESSION_MISMATCH' });
+      } finally { hook.close(); }
+    } finally { extension.close(); }
   });
 });

@@ -188,10 +188,10 @@ it('bounds many pending transfers in the recovery prompt and points at transfer 
     const context = parseHookOutput(run, 'many transfers').hookSpecificOutput.additionalContext;
     assert.ok(Buffer.byteLength(context, 'utf8') <= 8192);
     assert.match(context, /待处理大文件传输（25 个/);
-    assert.match(context, /其余 5 个传输未展开/);
+    assert.match(context, /其余 15 个传输未展开/);
     assert.match(context, /还有更多.*remote_transfer_pending/);
     const listed = context.match(/"transferId":"[a-f0-9]{32}"/g) ?? [];
-    assert.ok(listed.length > 0 && listed.length <= 20, `listed ${listed.length} transfers`);
+    assert.ok(listed.length === 10, `listed ${listed.length} transfers`);
     await stopService(stateDir);
     await waitNoServiceHosts(stateDir, 4000);
   });

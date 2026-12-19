@@ -2,6 +2,13 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [Unreleased]
+
+### 修复
+
+- ZCode 会话忙碌时先积攒结果，空闲后只发一条短提醒。按宿主操作编号追踪，避免排队或等待审批超过 5 分钟后再次唤醒。状态不明时由下次输入恢复。
+- 插件全局 `UserPromptSubmit` 按绑定与任务编号去重，失败优先、同类最新优先。所有绑定共用 10 条明细和 8 KiB 上限。超出部分只报数量，不拆分成更多提醒。
+
 ## [4.0.1] - 2026-12-18
 
 ZCode 会话忙碌时，后续完成的任务先留在账本，等上一批通知处理结束再合并补投，不再每隔一个短窗口就占用一个新回合。无需新增会话读取权限。详见 [PR #73](https://github.com/ONEGAYI/ssh-mcp-server/pull/73)。[下载 v4.0.1 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v4.0.1)。
