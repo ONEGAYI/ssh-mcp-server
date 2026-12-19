@@ -433,19 +433,29 @@ export async function configureFromTool(input: SetupInput, defaultSshConfigFile?
     instructions: integration.note + " Guidance lives in the plugin workspace MCP's remote_help tool; legacy markdown files configure used to write are reclaimed and reported in legacyDocs when they still match known generated text. ZCode tools and session recovery are provided by the plugin's global MCP and hooks; after the plugin is installed, use remote_bash/remote_workspace and remote_help. Call remote_setup again with a new bindingName whenever the user wants another remote target in this project." };
 }
 
-export async function runSetupServer(defaultSshConfigFile?: string): Promise<void> {
-  const server = new McpServer({ ...SERVER_CONFIG, name: "ssh-mcp-setup" }, {
-    instructions: "Use remote_setup for binding configuration, not remote commands. Call without arguments to discover missing inputs; ask the user and reuse confirmed values. list_connections reads JSON connection names from sshConfigFile, the saved machine default, or --config-file; never search ~/.ssh or request passwords/private-key contents. inspect precedes update/remove; remove requires explicit user request. ZCode tools and session recovery come from the plugin global MCP and hooks: setup writes only binding/connection config and no project .zcode/config.json hook/MCP entries, so no project hook trust is needed. migrate_zcode with localRoot previews old setup-written project ZCode entries; pass its revision back to confirm removal (no SSH).",
-  });
+export interface SetupToolOptions {
+  defaultSshConfigFile?: string;
+  defaultsPath?: string;
+}
+
+/** The embedding entry point owns the server, transport and shutdown handlers. */
+export function registerSetupTool(server: McpServer, { defaultSshConfigFile, defaultsPath }: SetupToolOptions = {}): void {
   server.registerTool("remote_setup", { description: "Configure/manage a project SSH binding without SSH. ZCode tools are plugin-provided: setup writes binding/connection config, no project .zcode/config.json hooks/MCP. Missing fields return questions; ask the user, never guess credentials or paths. list_connections lists JSON-library names and descriptions. inspect returns sanitized config and revision for update/remove. update accepts only policy, directoryScope, pythonPath, clients, sessionStart. remove needs explicit user request and no unacknowledged tasks/transfers. migrate_zcode previews and, with its revision, removes old setup-written project ZCode entries; no SSH. A new target needs a new bindingName.",
     inputSchema, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } }, async input => {
-    try { return { content: [{ type: "text" as const, text: JSON.stringify(await setupFromTool(input, defaultSshConfigFile)) }] }; }
+    try { return { content: [{ type: "text" as const, text: JSON.stringify(await setupFromTool(input, defaultSshConfigFile, defaultsPath)) }] }; }
     catch (error) {
       const known = error instanceof RemoteAgentError;
       return { isError: true, content: [{ type: "text" as const, text: JSON.stringify({ code: known ? error.code : "SETUP_FAILED",
         message: known ? error.message : "Could not prepare project integration. Check directory access and existing configuration. Retry after resolving the error.", retriable: false }) }] };
     }
   });
+}
+
+export async function runSetupServer(defaultSshConfigFile?: string): Promise<void> {
+  const server = new McpServer({ ...SERVER_CONFIG, name: "ssh-mcp-setup" }, {
+    instructions: "Use remote_setup for binding configuration, not remote commands. Call without arguments to discover missing inputs; ask the user and reuse confirmed values. list_connections reads JSON connection names from sshConfigFile, the saved machine default, or --config-file; never search ~/.ssh or request passwords/private-key contents. inspect precedes update/remove; remove requires explicit user request. ZCode tools and session recovery come from the plugin global MCP and hooks: setup writes only binding/connection config and no project .zcode/config.json hook/MCP entries, so no project hook trust is needed. migrate_zcode with localRoot previews old setup-written project ZCode entries; pass its revision back to confirm removal (no SSH).",
+  });
+  registerSetupTool(server, { defaultSshConfigFile });
   let closing = false;
   const close = async () => { if (closing) return; closing = true; await server.close(); };
   process.once("SIGINT", () => void close()); process.once("SIGTERM", () => void close()); process.stdin.once("end", () => void close());
