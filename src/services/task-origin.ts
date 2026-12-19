@@ -52,6 +52,16 @@ export function sameOrigin(a?: TaskOrigin, b?: TaskOrigin): boolean {
   return a === b || (!!a && !!b && a.host === b.host && a.environmentId === b.environmentId && a.bindingKey === b.bindingKey);
 }
 
+export type LegacyZcodeCheck = (item: { jobId: string; wakeEligible?: boolean }) => Promise<boolean>;
+
+/** Never use a legacy wake flag as authority over an origin-bearing result. */
+export async function matchesTaskOrigin(
+  item: { jobId: string; origin?: TaskOrigin; wakeEligible?: boolean }, origin?: TaskOrigin, legacyZcode?: LegacyZcodeCheck,
+): Promise<boolean> {
+  if (item.origin || !legacyZcode) return sameOrigin(item.origin, origin);
+  return (!origin || origin.host === "zcode") && legacyZcode(item);
+}
+
 /** Only unscoped administration may span all origins. Legacy session queries
  * stay in the legacy partition and cannot guess an upgraded task's owner. */
 export function originInScope(origin: TaskOrigin | undefined, scope: { sessionId?: string; origin?: TaskOrigin }): boolean {

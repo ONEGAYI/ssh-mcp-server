@@ -1,4 +1,4 @@
-import { isTaskOrigin, sameOrigin, type TaskOrigin } from "./task-origin.js";
+import { isTaskOrigin, matchesTaskOrigin, sameOrigin, type LegacyZcodeCheck, type TaskOrigin } from "./task-origin.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
@@ -318,11 +318,11 @@ export class TaskService {
   }
 
   /** Only cache the display projection; never retain credentials, env or full commands. */
-  async pendingSummaries(sessionId: string, origin?: TaskOrigin) {
+  async pendingSummaries(sessionId: string, origin?: TaskOrigin, legacyZcode?: LegacyZcodeCheck) {
     const acknowledgements = new Map<string, boolean>();
     const issues: typeof this.registryIssues = [];
     const records = await this.unacknowledged<PendingSummary>(record =>
-      record.sessionId === sessionId && sameOrigin(record.origin, origin), jobId => {
+      record.sessionId === sessionId && matchesTaskOrigin(record, origin, legacyZcode), jobId => {
       const path = join(this.taskPath(jobId), "record.json");
       return this.summaries.read(path, async () => {
         const { createdAt, sessionId, wakeEligible, origin, command, cwd } = await this.record(jobId);
@@ -333,7 +333,7 @@ export class TaskService {
   }
 
   private async unacknowledged<T extends Pick<TaskRecord, "sessionId" | "createdAt">>(
-    matches: ((record: T) => boolean) | null, load: (id: string) => Promise<T>,
+    matches: ((record: T) => boolean | Promise<boolean>) | null, load: (id: string) => Promise<T>,
     issues = this.registryIssues, acknowledgements?: Map<string, boolean>,
   ): Promise<T[]> {
     issues.length = 0;
@@ -351,7 +351,7 @@ export class TaskService {
         issues.push({ jobId, code });
         return;
       }
-      if (matches && !matches(record)) return;
+      if (matches && !await matches(record)) return;
       try {
         const ack = JSON.parse(await readFile(join(this.taskPath(jobId), "ack.json"), "utf8"));
         if (ack.jobId !== jobId || typeof ack.acknowledgedAt !== "string") throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid result acknowledgement");
@@ -387,7 +387,7 @@ export class TaskService {
 
   /** One SSH dispatch. Only validated, owned registrations may leave the client. */
   async acknowledgeBatch(jobIds: string[], sessionId: string, signal: AbortSignal,
-    eligible?: (record: TaskRecord) => boolean, origin?: TaskOrigin) {
+    eligible?: (record: TaskRecord) => boolean, origin?: TaskOrigin, legacyZcode?: LegacyZcodeCheck) {
     const ids = [...new Set(jobIds)];
     // Absent = not yet dispatched. Unknown = sent but no durable local receipt.
     const outcomes = new Map<string, true | AckFailure>();
@@ -415,7 +415,7 @@ export class TaskService {
       const candidates = await Promise.all(ids.map(async jobId => {
         try {
           const record = await this.record(jobId);
-          if (record.sessionId !== sessionId || !sameOrigin(record.origin, origin) || (eligible && !eligible(record))) {
+          if (record.sessionId !== sessionId || !await matchesTaskOrigin(record, origin, legacyZcode) || (eligible && !eligible(record))) {
             throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another conversation or host");
           }
           const rejected = await this.rejection(jobId);

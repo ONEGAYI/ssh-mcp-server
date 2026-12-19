@@ -37,6 +37,9 @@ export async function observeUnconfirmedStart(
     // Preserve the original error code and jobId even if the inbox is unavailable.
     if (error instanceof Error) error.message += "; observation registration failed, use wait with the original jobId";
   }
+  if (origin && error instanceof Error) {
+    error.message += ". Use remote_wait with the original jobId to reconcile, not another remote_bash.";
+  }
   throw error;
 }
 

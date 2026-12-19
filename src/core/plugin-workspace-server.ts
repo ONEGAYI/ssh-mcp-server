@@ -164,12 +164,16 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     pool.reconcile(discovery);
     return discovery;
   };
-  const runtimeFor = async (binding: WorkspaceBindingSummary, signal?: AbortSignal): Promise<WorkspaceToolContext> => {
+  const configFor = async (binding: WorkspaceBindingSummary) => {
     const config = await loadBindingConfig(binding);
     if (!config || config.workspaceId !== binding.workspaceId || config.remoteRoot !== binding.remoteRoot
         || config.connectionName !== binding.connectionName || (config.bindingName ?? null) !== binding.bindingName) {
       throw new RemoteAgentError("BINDING_CHANGED", "Binding changed during selection; check remote_bindings");
     }
+    return config;
+  };
+  const runtimeFor = async (binding: WorkspaceBindingSummary, signal?: AbortSignal): Promise<WorkspaceToolContext> => {
+    const config = await configFor(binding);
     const origin = await resolveOrigin?.(config);
     const info = await stat(config.profilePath, { bigint: true });
     signal?.throwIfAborted();
@@ -237,14 +241,15 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         : context.runtime.config.remoteRoot;
       const runtime = context.runtime;
       const record = await runtime.start({
-        wakeEligible: true,
+        origin: context.origin,
+        wakeEligible: context.origin?.host !== "codex",
         sessionId: ownerSession,
         command: input.command,
         cwd,
         env: input.env ?? {},
         executionTimeoutMs: input.executionTimeoutMs,
         maxOutputBytes: input.maxOutputBytes,
-      }, start).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent));
+      }, start).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent, {}, context?.origin));
       let registration: Record<string, unknown>;
       let warning: string | undefined;
       const registrationId = taskObservationRegistrationId(context.runtime.config.workspaceId, record.jobId);
@@ -254,6 +259,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
           workspaceId: context.runtime.config.workspaceId,
           bindingName: selected.bindingName ?? undefined,
           sessionId: ownerSession,
+          origin: record.origin,
           jobId: record.jobId,
           intent: input.intent,
           createdAt: record.createdAt,
@@ -284,7 +290,9 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
             "SERVICE_DISCONNECTED",
             "SERVICE_REQUEST_TIMEOUT",
           ]);
-          if (!fault?.code || !unavailableCodes.has(fault.code)) {
+          if (fault?.code && unavailableCodes.has(fault.code)) {
+            if (context.origin) registration.service = { status: "unavailable", code: fault.code };
+          } else {
             const code = typeof fault?.code === "string" && fault.code
               ? fault.code
               : "SERVICE_NOTIFICATION_FAILED";
@@ -320,7 +328,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         intent: input.intent,
         registration,
         ...(warning ? { warning } : {}),
-        message: "Task registered and started. The shared wait service collects results; the plugin extension wakes the idle session. Check remote_pending, read remote_output/remote_status, then remote_ack. Use remote_wait only for a short observation (<=10s).",
+        message: "Task started. The shared wait service can resume observation from the inbox when available. Keep this jobId; do not restart. Check remote_pending, read remote_output/remote_status, then remote_ack. Use remote_wait only for a short observation (<=10s).",
       });
     } catch (error) {
       return toolFailure(error, input);
@@ -384,7 +392,8 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
       // Scope contract for #64: workspaceId is the profile workspaceId and
       // binding is the binding identity (bindingName when named, otherwise the
       // unnamed binding's workspaceId, matching discovery summaries).
-      const scope = { workspaceId: selected.workspaceId, binding: selected.binding, sessionId: ownerSession };
+      const origin = await resolveOrigin?.(await configFor(selected));
+      const scope = { workspaceId: selected.workspaceId, binding: selected.binding, sessionId: ownerSession, origin };
       const result = await listWaitService({ clientType: "mcp", scope });
       return toolSuccess({
         action: "list",

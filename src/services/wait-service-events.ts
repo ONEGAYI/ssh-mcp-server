@@ -924,9 +924,14 @@ export async function listCompletionEvents(
   filter: CompletionEventFilter = {},
   options: WaitServiceStateDirOptions = {},
   index?: StateFileIndex<CompletionEvent>,
+  { includeLegacyZcode = false }: { includeLegacyZcode?: boolean } = {},
 ): Promise<CompletionEvent[]> {
   const read = await readCompletionEvents(options, index);
-  return read.events.filter(event => completionEventMatchesScope(event, filter));
+  // Only the ZCode plugin pending view checks v4 rows against the original
+  // profile path. Keep ordinary service queries in their exact partition.
+  const legacy = includeLegacyZcode && filter.origin?.host === "zcode"
+    ? { ...filter, origin: undefined } : undefined;
+  return read.events.filter(event => completionEventMatchesScope(event, legacy && !event.origin ? legacy : filter));
 }
 
 /** Events still in the immediate delivery window (read-only; does not persist transitions). */

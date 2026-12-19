@@ -5,6 +5,8 @@ import { z } from "zod";
 import { discoverWorkspaceBindings, type WorkspaceBindingDiscovery } from "../services/plugin-bindings.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
 import { loadWorkspaceConfig } from "../config/workspace.js";
+import { trustedCodexHome } from "../services/codex-identity.js";
+import { taskOriginFor } from "../services/task-origin.js";
 import { registerPluginWorkspaceTools, type PluginWorkspaceToolOptions } from "./plugin-workspace-server.js";
 import { configureFromTool, registerSetupTool } from "./setup-server.js";
 import { toolFailure, toolSuccess, type ToolRegistrar, type WorkspaceToolRequestExtra } from "./workspace-tools.js";
@@ -96,6 +98,8 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
       return discoverWorkspaceBindings(workspaceRoot);
     },
     resolveSessionId: (_, extra) => identityOf(extra).sessionId,
+    resolveOrigin: async config => taskOriginFor(config, options.host,
+      options.host === "codex" ? await trustedCodexHome() : undefined),
     loadBindingConfig: options.loadBindingConfig ?? (binding => loadWorkspaceConfig(binding.profilePath, options.host)),
   });
   return { toolNames, close: workspace.close };
