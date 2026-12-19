@@ -446,14 +446,40 @@ def cancel(root, request):
     return describe(root, request['jobId'])
 
 
-def acknowledge(root, request):
-    state = describe(root, request.get('jobId'))
+def acknowledge_task(root, job_id):
+    state = describe(root, job_id)
+    if state.get('jobId') != job_id:
+        raise AgentError('TASK_SCOPE_MISMATCH', 'Remote task identity mismatch')
     if state['state'] not in TERMINAL:
         raise AgentError('TASK_NOT_FINISHED', 'Only a terminal result can be acknowledged')
-    path = job_path(root, request['jobId'])
+    path = job_path(root, job_id)
     if not (path / 'ack.json').exists():
-        atomic_json(path / 'ack.json', {'acknowledgedAt': time.time(), 'jobId': request['jobId']})
-    return {'acknowledged': True, 'jobId': request['jobId']}
+        atomic_json(path / 'ack.json', {'acknowledgedAt': time.time(), 'jobId': job_id})
+    return state
+
+
+def acknowledge(root, request):
+    task = acknowledge_task(root, request.get('jobId'))
+    return {'acknowledged': True, 'jobId': task['jobId']}
+
+
+def acknowledge_batch(root, request):
+    from concurrent.futures import ThreadPoolExecutor
+    ids = request.get('jobIds')
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 50 or
+            not all(isinstance(job, str) for job in ids) or len(set(ids)) != len(ids)):
+        raise AgentError('INVALID_REQUEST', 'Expected 1-50 distinct task identifiers')
+
+    def confirm(job_id):
+        try:
+            return {'jobId': job_id, 'task': acknowledge_task(root, job_id)}
+        except Exception as error:
+            return {'jobId': job_id, 'error': {'code': getattr(error, 'code', 'HELPER_ERROR'),
+                                               'message': str(error)}}
+
+    # Independent directories and fsyncs; map preserves the request order.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(confirm, ids))
 
 
 def cleanup(root, request):
@@ -541,6 +567,8 @@ def main():
         result = cancel(root, request)
     elif args.action == 'ack':
         result = acknowledge(root, request)
+    elif args.action == 'ack_batch':
+        result = acknowledge_batch(root, request)
     elif args.action == 'cleanup':
         result = cleanup(root, request)
     elif args.action == 'maintenance':

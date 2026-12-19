@@ -1,7 +1,7 @@
 /**
  * Hourly online maintenance for one workspace (issue #16, spec 7.2 / ADR 0010).
  *
- * Every MCP tool call and job CLI run triggers maybeMaintain(); persisted
+ * Most online MCP tools and job CLI runs trigger maybeMaintain(); persisted
  * timestamps throttle each end to policy.maintenance.intervalMs (default
  * one hour). Because the timestamp survives process exits, an offline gap
  * (MCP closed, SSH down) is simply caught up by the first trigger after

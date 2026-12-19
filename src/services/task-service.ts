@@ -6,7 +6,21 @@ import { identityStateDirectory } from "../config/workspace.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 
 interface RemoteCaller {
-  call<T = Record<string, unknown>>(action: string, request: Record<string, unknown>): Promise<T>;
+  call<T = Record<string, unknown>>(action: string, request: Record<string, unknown>,
+    options?: { beforeSend?: () => void }): Promise<T>;
+}
+
+interface AckFailure {
+  jobId: string;
+  code: string;
+  message: string;
+  retriable: boolean;
+}
+
+interface AckRow {
+  jobId: string;
+  task?: RemoteTask;
+  error?: { code: string; message: string };
 }
 
 export interface RemoteTask {
@@ -228,6 +242,10 @@ export class TaskService {
   async status(jobId: string): Promise<RemoteTask> {
     await this.record(jobId);
     const task = await this.rejection(jobId) ?? await this.remote.call<RemoteTask>("status", { jobId });
+    return this.saveCompletion(jobId, task);
+  }
+
+  private async saveCompletion(jobId: string, task: RemoteTask): Promise<RemoteTask> {
     if (task.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote task identity mismatch");
     if (TERMINAL.has(task.state)) {
       task.eventId = createHash("sha256").update(JSON.stringify([this.workspaceId, jobId, task.state, task.completedAt])).digest("hex");
@@ -291,7 +309,100 @@ export class TaskService {
     signal?.throwIfAborted();
     if (!rejected) await this.remote.call("ack", { jobId });
     // Once the remote ack is sent, persist its receipt even if the caller stops waiting.
+    await this.writeReceipt(jobId, task);
+  }
+
+  private async writeReceipt(jobId: string, task: RemoteTask): Promise<void> {
     await atomicJson(join(this.taskPath(jobId), "ack.json"), { jobId, eventId: task.eventId, completedAt: task.completedAt, acknowledgedAt: new Date().toISOString() });
+  }
+
+  /** One SSH dispatch. Only validated, owned registrations may leave the client. */
+  async acknowledgeBatch(jobIds: string[], sessionId: string, signal: AbortSignal,
+    eligible?: (record: TaskRecord) => boolean, origin?: TaskOrigin) {
+    const ids = [...new Set(jobIds)];
+    // Absent = not yet dispatched. Unknown = sent but no durable local receipt.
+    const outcomes = new Map<string, true | AckFailure>();
+    const markSent = (jobId: string) => outcomes.set(jobId, {
+      jobId, code: "ACK_OUTCOME_UNKNOWN", retriable: true,
+      message: "Confirmation not verified; check remote_pending before retrying.",
+    });
+    const fail = (jobId: string, error: unknown) => {
+      const fault = error as { code?: string; message?: string; retriable?: boolean };
+      outcomes.set(jobId, { jobId, code: fault?.code ?? "WORKSPACE_ERROR",
+        message: fault?.message ?? "Operation failed", retriable: fault?.retriable ?? false });
+    };
+    const persist = async (jobId: string, task: RemoteTask) => {
+      try {
+        if (task.jobId !== jobId || !TERMINAL.has(task.state)) {
+          throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Expected matching terminal task");
+        }
+        await this.saveCompletion(jobId, task);
+        await this.writeReceipt(jobId, task);
+        outcomes.set(jobId, true);
+      } catch (error) { fail(jobId, error); }
+    };
+
+    const run = async () => {
+      const candidates = await Promise.all(ids.map(async jobId => {
+        try {
+          const record = await this.record(jobId);
+          if (record.sessionId !== sessionId || !sameOrigin(record.origin, origin) || (eligible && !eligible(record))) {
+            throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another conversation or host");
+          }
+          const rejected = await this.rejection(jobId);
+          if (!rejected) return jobId;
+          // Definitive launch rejections exist only locally.
+          if (!signal.aborted) {
+            markSent(jobId);
+            await persist(jobId, rejected);
+          }
+        } catch (error) { fail(jobId, error); }
+      }));
+      const remoteIds = candidates.filter((id): id is string => id !== undefined);
+      if (signal.aborted || !remoteIds.length) return;
+
+      let rows: AckRow[];
+      try {
+        rows = await this.remote.call<AckRow[]>("ack_batch", { jobIds: remoteIds }, {
+          beforeSend: () => {
+            signal.throwIfAborted();
+            remoteIds.forEach(markSent);
+          },
+        });
+      } catch (error) {
+        // A lost response after stdin was sent cannot prove failure.
+        for (const id of remoteIds) if (!outcomes.has(id) && !signal.aborted) fail(id, error);
+        return;
+      }
+      // Finish recording late receipts even if the caller has stopped waiting.
+      await Promise.all(remoteIds.map(async (id, i) => {
+        const row = Array.isArray(rows) && rows[i];
+        if (!row || row.jobId !== id || !!row.error === !!row.task) {
+          fail(id, new RemoteAgentError("INVALID_HELPER_RESPONSE", "Missing or mismatched acknowledgement"));
+        } else if (row.error) {
+          fail(id, row.error);
+        } else if (row.task) {
+          await persist(id, row.task);
+        }
+      }));
+    };
+
+    if (!signal.aborted) {
+      let stop!: () => void;
+      const stopped = new Promise<void>(resolve => { stop = resolve; });
+      signal.addEventListener("abort", stop, { once: true });
+      try { await Promise.race([run(), stopped]); }
+      finally { signal.removeEventListener("abort", stop); }
+    }
+
+    const acknowledged: string[] = [], failed: AckFailure[] = [], unattempted: string[] = [];
+    for (const id of ids) {
+      const outcome = outcomes.get(id);
+      if (outcome === true) acknowledged.push(id);
+      else if (outcome) failed.push(outcome);
+      else unattempted.push(id);
+    }
+    return { acknowledged, failed, unattempted };
   }
 
   async cancel(jobId: string): Promise<RemoteTask> {

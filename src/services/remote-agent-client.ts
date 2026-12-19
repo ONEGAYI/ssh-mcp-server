@@ -3,7 +3,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { posix } from "node:path";
 
 export interface HelperTransport {
-  executeInputCommand(command: string, input: Buffer, name?: string, options?: { timeout?: number }):
+  executeInputCommand(command: string, input: Buffer, name?: string, options?: { timeout?: number; beforeSend?: () => void }):
     Promise<{ stdout: string; stderr: string; exitCode: number; signal?: string }>;
   /** Optional binary twin whose stdout stays a Buffer (issue #14): download
    * fetches return raw block bytes that a UTF-8 decode would corrupt. */
@@ -102,12 +102,14 @@ export class RemoteAgentClient {
    * transfer blocks are a JSON control line plus raw binary, and the options
    * can extend the per-exchange timeout beyond the 30 s command default. */
   async exchange<T = Record<string, unknown>>(action: string, input: Buffer,
-    options: { timeoutMs?: number } = {}): Promise<T> {
+    options: { timeoutMs?: number; beforeSend?: () => void } = {}): Promise<T> {
     if (!/^[a-z][a-z0-9_-]*$/.test(action)) throw new RemoteAgentError("INVALID_ACTION", "Invalid helper action");
     const target = await this.ensureInstalled();
     const command = `${quoteShell(this.python)} ${quoteShell(target)} --root ${quoteShell(this.options.remoteStateDir)} ${quoteShell(action)}`;
-    const response = await this.transport.executeInputCommand(command, input, this.options.connectionName,
-      options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs });
+    const response = await this.transport.executeInputCommand(command, input, this.options.connectionName, {
+      ...(options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs }),
+      ...(options.beforeSend && { beforeSend: options.beforeSend }),
+    });
     if (response.exitCode !== 0) throw new RemoteAgentError("HELPER_EXECUTION_FAILED", "Remote helper did not complete its exchange");
     const lines = response.stdout.split(/\r?\n/).filter(line => line.startsWith("SSH_MCP_V1 "));
     if (lines.length !== 1 || !/^SSH_MCP_V1 [A-Za-z0-9+/]+={0,2}$/.test(lines[0])) {
@@ -184,7 +186,7 @@ export class RemoteAgentClient {
   }
 
   async call<T = Record<string, unknown>>(action: string, request: Record<string, unknown>,
-    options: { timeoutMs?: number } = {}): Promise<T> {
+    options: { timeoutMs?: number; beforeSend?: () => void } = {}): Promise<T> {
     return this.exchange(action, Buffer.from(JSON.stringify(request), "utf8"), options);
   }
 }

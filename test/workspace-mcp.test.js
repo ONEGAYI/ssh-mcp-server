@@ -1,6 +1,6 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdtemp, readdir, writeFile, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, readdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -169,8 +169,12 @@ async function ackFixture(t, jobs, { foreign = [], preloadSetup = '', beforeExch
   await writeFile(preload, `import { RemoteAgentClient } from ${JSON.stringify(remoteUrl)};
 const directory = ${JSON.stringify(directory)};
 ${preloadSetup}
-RemoteAgentClient.prototype.call = async function (action, { jobId }) {
+RemoteAgentClient.prototype.call = async function (action, { jobId, jobIds }, options) {
+  options?.beforeSend?.();
   ${beforeExchange}
+  if (action === 'ack_batch') return jobIds.map(id => id === 'running'
+    ? { jobId: id, error: { code: 'TASK_NOT_FINISHED', message: 'Not terminal' } }
+    : { jobId: id, task: { jobId: id, state: 'exited', completedAt: 123 } });
   if (action === 'maintenance') return {};
   if (action === 'status') return { jobId, state: jobId === 'running' ? 'running' : 'exited', completedAt: Date.now() / 1000 };
   if (action === 'ack') return { jobId, acknowledged: true };
@@ -208,42 +212,82 @@ it('remote_ack confirms a batch independently without changing the single-task c
   assert.deepEqual(await pending(), ['running']);
 });
 
-// Trigger the production deadline signal at a known exchange, without waiting 45 seconds.
+it('remote_ack sends one exchange each for 10 and 50 tasks despite 79 pending, without maintenance', async t => {
+  const ids = Array.from({ length: 79 }, (_, i) => 'job-' + i);
+  const { directory, call, read, pending } = await ackFixture(t, ids, {
+    preloadSetup: `
+import { appendFile } from 'node:fs/promises';
+import { join } from 'node:path';
+`,
+    beforeExchange: `
+await appendFile(join(directory, 'actions'), JSON.stringify({ action, jobIds }) + '\\n');
+`,
+  });
+  const batches = [ids.slice(0, 10), ids.slice(10, 60)];
+  for (const jobIds of batches) {
+    const response = await call('remote_ack', { jobIds: jobIds.length === 10 ? [...jobIds, jobIds[0]] : jobIds });
+    assert.deepEqual(read(response), { acknowledged: jobIds, failed: [], unattempted: [] });
+  }
+  assert.deepEqual((await readFile(join(directory, 'actions'), 'utf8')).trim().split('\n').map(JSON.parse),
+    batches.map(jobIds => ({ action: 'ack_batch', jobIds })));
+  assert.deepEqual(await pending(), ids.slice(60));
+});
+
+it('remote_ack does not confirm mismatched receipts or non-terminal states', async t => {
+  const { call, read, pending } = await ackFixture(t, ['bad', 'busy', 'done'], {
+    beforeExchange: `
+if (action === 'ack_batch') return [
+  { jobId: 'bad', task: {jobId: 'other', state: 'exited', completedAt: 123} },
+  { jobId: 'busy', task: {jobId: 'busy', state: 'running'} },
+  { jobId: 'done', task: {jobId: 'done', state: 'exited', completedAt: 123} },
+];
+`,
+  });
+  const result = read(await call('remote_ack', { jobIds: ['bad', 'busy', 'done'] }));
+  assert.deepEqual(result.acknowledged, ['done']);
+  assert.deepEqual(result.failed.map(f => f.jobId), ['bad', 'busy']);
+  assert.deepEqual(await pending(), ['bad', 'busy']);
+});
+
+// Trigger the production 25-second deadline deterministically.
 const ackDeadlineSetup = `
 const deadline = new AbortController();
 const realTimeout = AbortSignal.timeout;
-AbortSignal.timeout = ms => ms === 45_000 ? deadline.signal : realTimeout(ms);
+AbortSignal.timeout = ms => ms === 25_000 ? deadline.signal : realTimeout(ms);
 `;
 
-it('remote_ack batch deadline returns known results and separates the in-flight job from unattempted jobs', async t => {
-  const { call, read, pending } = await ackFixture(t, ['done', 'running', 'slow', 'later'], {
-    preloadSetup: ackDeadlineSetup,
+it('remote_ack deadline keeps scope failures and marks only the dispatched batch unknown', async t => {
+  const { call, read, pending } = await ackFixture(t, ['one', 'two'], {
+    foreign: ['foreign'], preloadSetup: ackDeadlineSetup,
     beforeExchange: `
-if (action === 'ack' && jobId === 'slow') {
-  deadline.abort(new DOMException('Batch deadline reached', 'TimeoutError'));
+if (action === 'ack_batch' && jobIds.join(',') === 'one,two') {
+  deadline.abort();
   await new Promise(() => {});
 }
 `,
   });
-  const response = await call('remote_ack', { jobIds: ['done', 'running', 'slow', 'later'] }, 'owner', { timeout: 2000 });
+  const response = await call('remote_ack', { jobIds: ['one', 'foreign', 'two'] }, 'owner', { timeout: 2000 });
   assert.equal(response.isError, undefined, response.content[0].text);
   const { acknowledged, failed, unattempted } = read(response);
-  assert.deepEqual(acknowledged, ['done']);
+  assert.deepEqual(acknowledged, []);
   assert.deepEqual(failed.map(({ jobId, code }) => [jobId, code]), [
-    ['running', 'TASK_NOT_FINISHED'], ['slow', 'ACK_OUTCOME_UNKNOWN'],
+    ['one', 'ACK_OUTCOME_UNKNOWN'], ['foreign', 'TASK_SCOPE_MISMATCH'], ['two', 'ACK_OUTCOME_UNKNOWN'],
   ]);
-  assert.deepEqual(unattempted, ['later']);
-  assert.deepEqual(await pending(), ['later', 'running', 'slow']);
+  assert.deepEqual(unattempted, []);
+  assert.deepEqual(await pending(), ['one', 'two']);
 });
 
-it('remote_ack batch deadline also covers maintenance before the first job', async t => {
+it('remote_ack stops before dispatch if the budget expires during local ownership checks', async t => {
+  const taskUrl = new URL('../build/services/task-service.js', import.meta.url).href;
   const { call, read, pending } = await ackFixture(t, ['later'], {
-    preloadSetup: ackDeadlineSetup,
-    beforeExchange: `
-if (action === 'maintenance') {
-  deadline.abort(new DOMException('Batch deadline reached', 'TimeoutError'));
-  await new Promise(() => {});
-}
+    preloadSetup: ackDeadlineSetup + `
+import { TaskService } from ${JSON.stringify(taskUrl)};
+const record = TaskService.prototype.record;
+TaskService.prototype.record = async function (id) {
+  const result = await record.call(this, id);
+  deadline.abort();
+  return result;
+};
 `,
   });
   const response = await call('remote_ack', { jobIds: ['later'] }, 'owner', { timeout: 2000 });
@@ -260,7 +304,7 @@ async function waitForAckTest(check) {
   assert.fail('Timed out waiting for the acknowledgement fixture');
 }
 
-it('remote_ack batch stops before the next task when the MCP request is cancelled', async t => {
+it('remote_ack cancellation returns promptly and persists late receipts for the dispatched batch', async t => {
   const mcpUrl = import.meta.resolve('@modelcontextprotocol/sdk/server/mcp.js');
   const { directory, client, call, pending } = await ackFixture(t, ['slow', 'later'], {
     preloadSetup: `
@@ -277,11 +321,10 @@ McpServer.prototype.registerTool = function (name, config, handler) {
 };
 `,
     beforeExchange: `
-if (action === 'ack' && jobId === 'slow') {
+if (action === 'ack_batch') {
   await writeFile(join(directory, 'ack-started'), '');
   while (!await access(join(directory, 'release')).then(() => true, () => false)) await delay(5);
 }
-if (action === 'status' && jobId === 'later') await writeFile(join(directory, 'next-started'), '');
 `,
   });
   const exists = name => access(join(directory, name)).then(() => true, () => false);
@@ -292,11 +335,9 @@ if (action === 'status' && jobId === 'later') await writeFile(join(directory, 'n
   controller.abort(new Error('cancel batch on purpose'));
   await cancelled;
   await client.ping(); // The server has received the preceding cancellation notification.
-  await writeFile(join(directory, 'release'), '');
   await waitForAckTest(() => exists('handler-finished'));
-  await waitForAckTest(async () => !(await pending()).includes('slow'));
-  assert.equal(await exists('next-started'), false);
-  assert.deepEqual(await pending(), ['later']);
+  await writeFile(join(directory, 'release'), '');
+  await waitForAckTest(async () => (await pending()).length === 0);
 });
 
 it('workspace MCP storage report keeps the local end and marks an unreachable remote unknown (issue #19)', async () => {
