@@ -12,7 +12,7 @@
 
 ```powershell
 $node = 'D:/Tools/ssh-mcp/runtime/node.exe'
-$skill = 'D:/Tools/ssh-mcp/plugins/ssh-mcp-server/plugin-skills/setup'
+$skill = '<本技能 SKILL.md 所在的绝对目录>'
 $manager = Join-Path $skill 'scripts/manage-connections.mjs'
 $library = 'D:/Private/ssh-config.json'
 $change = @('add', $library, '--name', 'lab', '--host', 'lab.example', '--username', 'dev', '--agent', 'pageant', '--description', '仿真机')
@@ -51,4 +51,4 @@ $defaults = Join-Path $skill 'scripts/set-default-config.mjs'
 & $node $defaults $library
 ```
 
-第一条脚本调用查询；第二条只在用户想保存或切换默认库时执行。写入 `~/.ssh-mcp-setup-defaults.json` 的只有路径。`SSH_MCP_SETUP_DEFAULTS` 可指定默认记录文件，不能指向连接库本身。脚本和 ZCode 应使用相同的用户目录和变量；若默认值未生效，先显式传 `sshConfigFile`，再核对两侧路径。`list_connections` 和 `configure` 使用显式库路径 > 本机默认 > 服务启动参数 `--config-file`；直接传主机与认证时不混用库。默认值变化不改既有绑定。
+第一条脚本调用查询；第二条只在用户想保存或切换默认库时执行。写入 `~/.ssh-mcp-setup-defaults.json` 的只有路径。`SSH_MCP_SETUP_DEFAULTS` 可指定默认记录文件，不能指向连接库本身。脚本和宿主 MCP 应使用相同的用户目录和变量；若默认值未生效，先显式传 `sshConfigFile`，再核对两侧路径。`list_connections` 和 `configure` 使用显式库路径 > 本机默认 > 服务启动参数 `--config-file`；直接传主机与认证时不混用库。默认值变化不改既有绑定。
