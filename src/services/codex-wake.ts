@@ -8,7 +8,8 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { loadWorkspaceConfig, profileSchema, type WorkspaceConfig } from "../config/workspace.js";
 import { trustedCodexHome } from "./codex-identity.js";
-import { sameOrigin, taskOriginFor, type TaskOrigin } from "./task-origin.js";
+import { codexEnvironmentId, sameOrigin, taskOriginFor, type TaskOrigin } from "./task-origin.js";
+import { getWaitServiceStatus } from "./wait-service-admin.js";
 
 const instructions = "仅限本机用户在离线包根目录手动运行 node build/cli/codex-wake.js status|enable|disable --profile <绑定文件绝对路径>，开启还需 --cli <可信 Codex 绝对路径>。绑定文件、连接库或 CLI 更新后需重新授权。已入队消息不能保证撤回。未收到通知时回原线程用 remote_pending、remote_status 和 remote_output 恢复。";
 const run = promisify(execFile);
@@ -117,7 +118,20 @@ async function currentGrant(s: Scope, origin?: TaskOrigin) {
 export async function codexWakeStatus(profilePath: string, sessionId?: string) {
   try {
     if (sessionId !== undefined && !uuid.safeParse(sessionId).success) return wakeOff("THREAD_UNAVAILABLE");
-    await currentGrant(await scope(profilePath));
+    const local = await scope(profilePath);
+    await currentGrant(local);
+    const status = await getWaitServiceStatus({
+      clientType: "mcp", codexEnvironmentId: await codexEnvironmentId(local.codexHome),
+      connectTimeoutMs: 400, requestTimeoutMs: 1000,
+    }).catch(() => undefined);
+    if (!status || status.staleRegistry || (status.running && !status.service?.codexHomeMatches)) {
+      const mismatch = status?.service?.codexHomeMatches === false;
+      return {
+        enabled: false, reason: mismatch ? "SERVICE_CODEX_HOME_MISMATCH" : "SERVICE_HOME_UNVERIFIED",
+        instructions: "本机授权已保存，" + (mismatch ? "共享等待服务使用其他 CODEX_HOME" : "无法核实共享等待服务的 CODEX_HOME")
+          + "。当前仅支持被动恢复，请用 remote_pending 查看。等现有任务结束并在服务退出后，从当前 Codex 再启动任务。",
+      };
+    }
     return { enabled: true, instructions };
   } catch {
     return wakeOff("NO_VALID_LOCAL_GRANT");

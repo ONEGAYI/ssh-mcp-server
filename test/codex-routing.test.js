@@ -67,6 +67,95 @@ async function fixture(t) {
   return { a, b, home, plugin, env, register, connect };
 }
 
+test('bundled Codex PreToolUse ensures a cold service only for eligible work under the pinned project', async t => {
+  const { a, b, env, register, connect } = await fixture(t);
+  const { getWaitServiceStatus, stopWaitService } = await import('../build/services/wait-service-admin.js');
+  const stateDir = env.SSH_MCP_SERVICE_STATE_DIR = join(env.HOME, 'service');
+  const status = () => getWaitServiceStatus({ stateDir });
+  let n = 0;
+  const submit = (dir, name, input, thread = 'first') =>
+    register({ ...hook(dir, thread, 'cold-' + n++, name), tool_input: input });
+  const bash = { command: 'true', intent: 'cold' };
+  try {
+    submit(a, 'remote_bash', bash);
+    await profile(a, 'legacy', { codexIntegration: 'project' });
+    submit(a, 'remote_bash', bash);
+    await profile(a, 'wrong', { localRoot: b });
+    submit(a, 'remote_bash', bash);
+    await unlink(join(a, '.ssh-mcp-workspace.wrong.json'));
+    await profile(a);
+    await profile(b);
+    const pin = hook(a, 'first', 'pin');
+    register(pin);
+    const call = await connect();
+    assert.equal((await call(pin)).bindings.length, 1);
+    submit(b, 'remote_bash', bash);
+    submit(a, 'remote_bash', { ...bash, binding: 'missing' });
+    submit(a, 'remote_upload', { action: 'ack', transferId: 'done' });
+    submit(a, 'remote_read', { path: 'x' });
+    assert.equal((await status()).running, false);
+    for (const [tool, args] of [
+      ['remote_bash', bash],
+      ['remote_upload', { localPath: 'upload.bin', path: 'target' }],
+      ['remote_download', { action: 'resume', transferId: 'resume' }],
+    ]) {
+      submit(a, tool, args);
+      const active = await status();
+      assert.equal(active.running, true, tool);
+      assert.equal(active.service.observedTasks, 0);
+      submit(a, tool, args);
+      assert.equal((await status()).service.serviceId, active.service.serviceId);
+      await stopWaitService({ stateDir, force: true });
+      assert.equal((await status()).running, false);
+    }
+  } finally {
+    await stopWaitService({ stateDir, force: true });
+  }
+});
+
+test('first Codex upload completes after the MCP exits without another turn or a prestarted service', async () => {
+  const { fileURLToPath, pathToFileURL } = await import('node:url');
+  const { getWaitServiceStatus, stopWaitService } = await import('../build/services/wait-service-admin.js');
+  const { waitUntil } = await import('./fixtures/wait-service-observation.mjs');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'codex-upload-')));
+  const home = join(root, 'home'), stateDir = join(root, 'service'), cwd = join(root, 'project');
+  const env = { CODEX_HOME: home, HOME: root, USERPROFILE: root, SSH_MCP_SERVICE_STATE_DIR: stateDir };
+  const client = new Client({ name: 'cold-upload', version: '1' });
+  try {
+    await mkdir(home);
+    await mkdir(cwd);
+    await profile(cwd);
+    const data = Buffer.alloc(1024 * 1024 + 17, 19);
+    await writeFile(join(cwd, 'source.bin'), data);
+    const mock = join(root, 'mock.mjs');
+    const fixture = new URL('./fixtures/fake-transfer-remote.mjs', import.meta.url).href;
+    await writeFile(mock, `import { installTransferFixturePreload } from ${JSON.stringify(fixture)};
+      await installTransferFixturePreload(${JSON.stringify(root)});`);
+    const args = ['--import', pathToFileURL(mock).href];
+    const entry = path => fileURLToPath(new URL('../build/' + path, import.meta.url));
+    await client.connect(new StdioClientTransport({ command: process.execPath, cwd, env,
+      args: [...args, entry('core/codex-server.js')] }));
+    const event = { ...hook(cwd, 'cold', 'turn', 'remote_upload'), tool_input: { localPath: 'source.bin', path: 'target.bin' } };
+    assert.equal((await getWaitServiceStatus({ stateDir })).running, false);
+    const result = spawnSync(process.execPath, [...args, entry('cli/codex-pretool.js')], {
+      cwd, env: { ...process.env, ...env }, input: JSON.stringify(event), encoding: 'utf8', windowsHide: true, timeout: 8000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal((await getWaitServiceStatus({ stateDir })).running, true);
+    const reply = await client.callTool({ name: 'remote_upload', arguments: event.tool_input, _meta: metadata(event) });
+    assert.ok(!reply.isError, reply.content[0]?.text);
+    assert.equal(JSON.parse(reply.content[0].text).state, 'preparing');
+    await client.close();
+    const target = join(root, 'remote-target.bin');
+    await waitUntil(async () => (await readdir(root)).includes('remote-target.bin'), 8000);
+    assert.deepEqual(await readFile(target), data);
+  } finally {
+    await client.close();
+    await stopWaitService({ stateDir, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test('bundled Codex setup skill, local scripts and one stdio connection share the same defaults', async t => {
   const { a, home, plugin, env, register, connect } = await fixture(t);
   const manifest = JSON.parse(await readFile(join(plugin, '.codex-plugin/plugin.json')));
@@ -125,7 +214,7 @@ test('installed Codex PreToolUse locates only the current project and plugin-ena
   const lists = await Promise.all(events.map(event => call(event)));
   for (const [i, event] of events.entries()) {
     const list = lists[i];
-    assert.equal(list.workspaceRoot, event.cwd);
+    assert.equal(list.workspaceRoot, event.cwd, list.code);
     assert.equal(list.defaultBinding, 'same');
     assert.deepEqual(list.bindings.map(b => b.remoteRoot), ['/remote/' + event.cwd.at(-1)]);
   }

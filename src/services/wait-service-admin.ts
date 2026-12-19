@@ -167,7 +167,7 @@ async function readOfflineLedgerSummary(options: WaitServiceAdminOptions): Promi
   };
 }
 
-export async function getWaitServiceStatus(options: WaitServiceAdminOptions = {}): Promise<WaitServiceStatusResult> {
+export async function getWaitServiceStatus(options: WaitServiceAdminOptions & { codexEnvironmentId?: string } = {}): Promise<WaitServiceStatusResult> {
   const paths = adminPaths(options);
   const registryRead = await readWaitServiceRegistry(paths.registryPath);
   let incompatible = false;
@@ -182,7 +182,7 @@ export async function getWaitServiceStatus(options: WaitServiceAdminOptions = {}
         buildVersion: registryRead.registry.buildVersion,
       });
       try {
-        return { running: true, service: await client.status() };
+        return { running: true, service: await client.status(options.codexEnvironmentId) };
       } finally {
         client.close();
       }
@@ -194,7 +194,8 @@ export async function getWaitServiceStatus(options: WaitServiceAdminOptions = {}
       }
     }
   }
-  const ledger = await readOfflineLedgerSummary(options);
+  // A notification grant check only needs the live service, never offline task data.
+  const ledger = options.codexEnvironmentId ? undefined : await readOfflineLedgerSummary(options);
   if (registryRead.status === "valid") {
     return {
       running: false,

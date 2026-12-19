@@ -366,8 +366,8 @@ export class WaitServiceClient {
     });
   }
 
-  status(): Promise<WaitServiceStatus> {
-    return this.request<WaitServiceStatus>("status", {});
+  status(codexEnvironmentId?: string): Promise<WaitServiceStatus> {
+    return this.request<WaitServiceStatus>("status", codexEnvironmentId ? { codexEnvironmentId } : {});
   }
 
   list(scope: WaitServiceScope = {}): Promise<WaitServiceListResult> {

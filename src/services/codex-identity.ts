@@ -179,7 +179,7 @@ export async function codexHookIdentity(input: unknown, env?: NodeJS.ProcessEnv)
   return { cwd: current.root, home };
 }
 
-export async function registerCodexCall(input: unknown): Promise<void> {
+export async function registerCodexCall(input: unknown) {
   const parsed = hook.safeParse(input);
   if (!parsed.success) return;
   const event = parsed.data;
@@ -189,7 +189,7 @@ export async function registerCodexCall(input: unknown): Promise<void> {
     if (!args || typeof args !== "object" || !Object.keys(args).length) return;
   }
   const { root, id: directoryId } = await directory(event.cwd);
-  await transact(event, async ({ records, id, seen, remember, save }) => {
+  return transact(event, async ({ records, id, seen, remember, save }) => {
     if (seen) {
       const index = records.findIndex(r => callKey(r) === id);
       if (index >= 0) {
@@ -202,6 +202,7 @@ export async function registerCodexCall(input: unknown): Promise<void> {
     await remember();
     records.push({ ...event, root, directory: directoryId, issued: Date.now() });
     await save();
+    return event;
   });
 }
 

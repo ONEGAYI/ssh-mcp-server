@@ -133,6 +133,7 @@ export interface WaitServiceRegisterTaskResult {
 }
 
 export interface WaitServiceStatus {
+  codexHomeMatches?: boolean;
   serviceId: string;
   pid: number;
   processStartTime: string;
@@ -340,6 +341,7 @@ export type ParamsValidation =
   | {
     ok: true;
     scope?: WaitServiceScope;
+    codexEnvironmentId?: string;
     stop?: WaitServiceStopParams;
     promptCovered?: { sessionId: string; eventIds: string[]; origin?: TaskOrigin };
     wakeProgress?: WakeProgress;
@@ -621,6 +623,11 @@ function validateTransferRef(
 export function validateWaitServiceParams(method: WaitServiceMethod, params: Record<string, unknown>): ParamsValidation {
   if (method === "status") {
     const keys = Object.keys(params);
+    if (keys.length === 1 && keys[0] === "codexEnvironmentId") {
+      const id = params.codexEnvironmentId;
+      return typeof id === "string" && /^[0-9a-f]{64}$/.test(id)
+        ? { ok: true, codexEnvironmentId: id } : invalidParams("Invalid Codex environment identifier");
+    }
     if (keys.length > 0) return invalidParams(`Unknown status parameter: ${keys[0]}`);
     return { ok: true };
   }
