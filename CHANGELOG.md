@@ -4,7 +4,7 @@
 
 ## [5.0.0] - 2026-12-19
 
-ZCode 和 Codex 现在各用一个插件完成配置、文件操作和任务恢复。新项目不再逐个安装 MCP 和钩子。两个插件可以使用同一份绑定，任务和传输只交还原宿主、原会话。[PR #100](https://github.com/ONEGAYI/ssh-mcp-server/pull/100)
+ZCode 和 Codex 现在各用一个插件完成配置、文件操作和任务恢复。新项目不再逐个安装 MCP 和钩子。两个插件可以使用同一份绑定，任务和传输只交还原宿主、原会话。[PR #100](https://github.com/ONEGAYI/ssh-mcp-server/pull/100) · [下载 v5.0.0 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.0.0)
 
 ### 新功能
 
