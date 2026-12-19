@@ -1,4 +1,5 @@
-import { originMatchesBinding, sameOrigin, type TaskOrigin } from "./task-origin.js";
+import { codexEnvironmentId, originMatchesBinding, sameOrigin, type TaskOrigin } from "./task-origin.js";
+import { trustedCodexHome } from "./codex-identity.js";
 import { chmod, stat } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { randomUUID } from "node:crypto";
@@ -907,7 +908,13 @@ export class WaitService {
     try {
       let result: unknown;
       if (envelope.request.method === "status") {
-        result = this.getStatus(session.hello!.clientType);
+        const status = this.getStatus(session.hello!.clientType);
+        if (params.codexEnvironmentId) {
+          // Compare only against our own home, never open a caller-supplied path.
+          const local = await trustedCodexHome().then(codexEnvironmentId).catch(() => undefined);
+          status.codexHomeMatches = local === params.codexEnvironmentId;
+        }
+        result = status;
       } else if (envelope.request.method === "registerTask") {
         if (this.versionDrainRequested || this.draining) {
           throw this.versionBusyError(

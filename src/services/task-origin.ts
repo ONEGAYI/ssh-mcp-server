@@ -21,6 +21,10 @@ async function directoryKey(path: string, binding = ""): Promise<string> {
   ])).digest("hex");
 }
 
+export function codexEnvironmentId(home: string): Promise<string> {
+  return directoryKey(home);
+}
+
 /** ZCode has one extension namespace per user/state root. Codex additionally
  * partitions by the trusted host home, never the MCP process cwd or PID. */
 export async function taskOriginFor(
@@ -29,7 +33,7 @@ export async function taskOriginFor(
   if (!config.clients.includes(host)) throw new Error("Host is not enabled on this binding");
   return {
     host,
-    environmentId: host === "zcode" ? "zcode-user" : await directoryKey(codexHome ?? ""),
+    environmentId: host === "zcode" ? "zcode-user" : await codexEnvironmentId(codexHome ?? ""),
     bindingKey: await directoryKey(dirname(config.profilePath), config.identity),
   };
 }

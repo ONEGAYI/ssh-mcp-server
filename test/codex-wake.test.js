@@ -89,6 +89,37 @@ test('CLI refuses piped confirmation, missing CLI and legacy bindings, with a re
   assert.deepEqual(await readdir(codexHome), []);
 });
 
+test('granted Codex binding reports passive recovery when the active service belongs to a different home',
+  { skip: !executable && 'requires trusted local Codex CLI' }, async t => {
+    const { home, codexHome, created: { profilePath }, setup } = await fixture(t);
+    const { enableCodexWake } = await import('../build/services/codex-wake.js');
+    const { ensureWaitService, stopWaitService } = await import('../build/services/wait-service-admin.js');
+    const foreign = join(home, 'other-home');
+    await mkdir(foreign);
+    const stateDir = join(home, 'isolated-service');
+    const previous = process.env.SSH_MCP_SERVICE_STATE_DIR;
+    process.env.SSH_MCP_SERVICE_STATE_DIR = stateDir;
+    try {
+      await ensureWaitService({ stateDir, env: { CODEX_HOME: foreign } });
+      const grant = await enableCodexWake(profilePath, executable, async (_, challenge) => challenge);
+      const { codexWake } = await setup({ action: 'inspect' });
+      for (const state of [grant, codexWake, run('status', '--profile', profilePath)]) {
+        assert.equal(state.enabled, false);
+        assert.equal(state.reason, 'SERVICE_CODEX_HOME_MISMATCH');
+        assert.match(state.instructions, /被动.*remote_pending/);
+        assert.doesNotMatch(JSON.stringify(state), /other-home|private-home|targetId|environmentId/);
+      }
+      assert.deepEqual(await readdir(foreign), []);
+      await stopWaitService({ stateDir, force: true });
+      await ensureWaitService({ stateDir, env: { CODEX_HOME: codexHome } });
+      assert.equal((await setup({ action: 'inspect' })).codexWake.enabled, true);
+    } finally {
+      await stopWaitService({ stateDir, force: true });
+      if (previous === undefined) delete process.env.SSH_MCP_SERVICE_STATE_DIR;
+      else process.env.SSH_MCP_SERVICE_STATE_DIR = previous;
+    }
+  });
+
 // Hardware-independent except for the explicitly supplied real Codex installation.
 // Substitute the human response, not the capability probe or the grant file.
 test('explicit grant survives restart, fences grants by target and environment, and rechecks revocation',
