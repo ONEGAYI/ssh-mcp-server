@@ -291,44 +291,11 @@ export function registerWorkspaceToolset(server: McpServer, options: WorkspaceTo
         await context.runtime.tasks.acknowledge(input.jobId, owner);
         return { acknowledged: true, jobId: input.jobId };
       }
-      const ids = [...new Set<string>(input.jobIds)];
-      const acknowledged: string[] = [];
-      const failed: Array<{ jobId: string; code: string; message: string; retriable: boolean }> = [];
-      if (requestSignal.aborted) return { acknowledged, failed, unattempted: ids };
-
-      const controller = new AbortController();
-      const { signal } = controller;
-      const abort = () => controller.abort();
-      const stopped = new Promise<false>(resolve => signal.addEventListener("abort", () => resolve(false), { once: true }));
-      requestSignal.addEventListener("abort", abort, { signal });
-      // Include maintenance in the budget and leave room for the reply before
-      // the MCP SDK's default 60-second request timeout.
-      AbortSignal.timeout(45_000).addEventListener("abort", abort, { signal });
-      let attempted = 0;
-      try {
-        await Promise.race([context.maintain(), stopped]);
-        while (attempted < ids.length && !signal.aborted) {
-          const id = ids[attempted++];
-          try {
-            if (options.bindingSchema) await own(context, owner, id);
-            if (signal.aborted) { attempted--; break; }
-            const confirmed = await Promise.race([
-              context.runtime.tasks.acknowledge(id, owner, signal).then(() => true), stopped,
-            ]);
-            if (!confirmed) {
-              failed.push({ jobId: id, code: "ACK_OUTCOME_UNKNOWN", message: "Confirmation was interrupted; check remote_pending before retrying.", retriable: true });
-              break;
-            }
-            acknowledged.push(id);
-          } catch (error) {
-            const fault = error as { code?: string; message?: string; retriable?: boolean };
-            failed.push({ jobId: id, code: fault.code ?? "WORKSPACE_ERROR", message: fault.message ?? "Operation failed", retriable: fault.retriable ?? false });
-          }
-        }
-      } finally {
-        abort(); // Detach both listeners when a batch finishes before the deadline.
-      }
-      return { acknowledged, failed, unattempted: ids.slice(attempted) };
+      // Leave five seconds for the reply under a 30s host deadline. Batch
+      // confirmation never waits for routine maintenance or per-job status.
+      const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(25_000)]);
+      return context.runtime.tasks.acknowledgeBatch(input.jobIds, owner, signal,
+        options.bindingSchema ? record => canWakeZcode(context.runtime.config, record) : undefined);
     }, false);
 }
 

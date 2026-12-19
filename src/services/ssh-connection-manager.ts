@@ -471,7 +471,7 @@ export class SSHConnectionManager {
     command: string,
     input: Buffer,
     name?: string,
-    options: { timeout?: number } = {},
+    options: { timeout?: number; beforeSend?: () => void } = {},
   ): Promise<{ stdout: string; stderr: string; exitCode: number; signal?: string }> {
     const result = await this.runInputExchange(command, input, name, options);
     return { ...result, stdout: result.stdout.toString("utf8") };
@@ -495,7 +495,7 @@ export class SSHConnectionManager {
     command: string,
     input: Buffer,
     name?: string,
-    options: { timeout?: number } = {},
+    options: { timeout?: number; beforeSend?: () => void } = {},
   ): Promise<{ stdout: Buffer; stderr: string; exitCode: number; signal?: string }> {
     const config = this.getConfig(name);
     if (this.getTransportMode(config) !== "exec") {
@@ -562,7 +562,12 @@ export class SSHConnectionManager {
             resolve({ stdout: Buffer.concat(stdoutChunks), stderr: Buffer.concat(stderrChunks).toString("utf8"),
               exitCode: code, signal });
           });
-          try { stream.end(input); } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
+          try {
+            // Connection setup can outlive the caller. Check at the last point
+            // before sending input, but never discard a receipt after dispatch.
+            options.beforeSend?.();
+            stream.end(input);
+          } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
         });
       } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
     });

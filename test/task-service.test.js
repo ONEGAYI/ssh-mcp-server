@@ -215,6 +215,12 @@ it('one interrupted registration cannot hide valid tasks and definite startup re
     assert.equal(result.task.reason, 'START_REJECTED');
     await service.acknowledge(task.jobId, 'owner');
     assert.deepEqual(await service.pending('owner'), []);
+    await assert.rejects(service.start({ sessionId: 'owner', command: 'retry', cwd: '/missing' }), { code: 'START_REJECTED' });
+    const [second] = await service.pending('owner');
+    const resultBatch = await service.acknowledgeBatch([second.jobId], 'owner', new AbortController().signal);
+    assert.deepEqual(resultBatch, { acknowledged: [second.jobId], failed: [], unattempted: [] });
+    assert.deepEqual(await service.pending('owner'), []);
+    assert.ok(remote.calls.every(([action]) => !action.startsWith('ack')));
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
