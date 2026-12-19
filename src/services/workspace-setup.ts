@@ -21,7 +21,7 @@ export function revisionOf(content: string): string {
 }
 
 /** Check each existing component in order without following a junction to inspect its children. */
-async function checkIntegrationPath(localRoot: string, path: string, directory = false) {
+export async function checkIntegrationPath(localRoot: string, path: string, directory = false) {
   const root = resolve(localRoot);
   const sub = relative(root, path);
   if (!sub || isAbsolute(sub) || sub === ".." || sub.startsWith(".." + sep)) {
@@ -161,6 +161,8 @@ export interface IntegrationProfile {
   profilePath: string;
   clients?: WorkspaceClient[];
   previousClients?: WorkspaceClient[];
+  codexIntegration?: WorkspaceConfig["codexIntegration"];
+  preserveCodexProject?: boolean;
 }
 
 /** Reads and structurally validates the project ZCode config; setup merges into
@@ -233,15 +235,17 @@ async function workspaceProfileFiles(localRoot: string): Promise<string[]> {
     .map(entry => join(resolve(localRoot), entry.name));
 }
 
-async function profileBelongsToZcode(file: string): Promise<boolean> {
+// Plugin bindings have no project registration in either host's inventory.
+async function profileUsesPlugin(file: string): Promise<boolean> {
   try {
     const raw = JSON.parse(await readFile(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return true;
     const clients = (raw as Record<string, unknown>).clients;
     if (clients === undefined) return true;
-    return Array.isArray(clients) && clients.includes("zcode");
+    return Array.isArray(clients) && (clients.includes("zcode")
+      || (clients.includes("codex") && raw.codexIntegration === "plugin"));
   } catch {
-    // An unreadable profile cannot rule out a remaining ZCode binding.
+    // An unreadable profile cannot rule out a remaining plugin binding.
     return true;
   }
 }
@@ -251,7 +255,7 @@ async function hasOtherWorkspaceProfile(localRoot: string, excludeProfilePath?: 
   const excluded = excludeProfilePath ? foldPath(excludeProfilePath) : undefined;
   for (const file of files) {
     if (excluded !== undefined && foldPath(file) === excluded) continue;
-    if (await profileBelongsToZcode(file)) return true;
+    if (await profileUsesPlugin(file)) return true;
   }
   return false;
 }
@@ -611,12 +615,14 @@ async function lastProjectBinding(root: string, projected: Partial<Record<Worksp
   return free.every(Boolean);
 }
 
-export async function setupWorkspaceIntegration(profile: IntegrationProfile, apply: boolean, profileWrite?: IntegrationWrite) {
+export async function setupWorkspaceIntegration(profile: IntegrationProfile, apply: boolean, profileWrite?: IntegrationWrite,
+  connectionWrite?: IntegrationWrite) {
   const configPath = join(profile.localRoot, ".zcode", "config.json");
   const clients = profile.clients ?? ["zcode"];
   const selectZcode = clients.includes("zcode");
   const cleanupZcode = !selectZcode && Boolean(profile.previousClients?.includes("zcode"));
-  const codex = clients.includes("codex") || profile.previousClients?.includes("codex")
+  const pluginCodex = profile.codexIntegration === "plugin";
+  const codex = !pluginCodex && !profile.preserveCodexProject && (clients.includes("codex") || profile.previousClients?.includes("codex"))
     ? await planCodexIntegration(profile, clients.includes("codex")) : undefined;
   const installAgy = clients.includes("agy");
   const serverName = serverNameForWorkspaceId(profile.workspaceId);
@@ -678,19 +684,22 @@ export async function setupWorkspaceIntegration(profile: IntegrationProfile, app
       ...(zcodeConfigWrite ? [zcodeConfigWrite] : []),
       ...(codex?.writes ?? []),
       ...(agy?.writes ?? []),
+      ...(connectionWrite ? [connectionWrite] : []),
       ...(profileWrite ? [profileWrite] : []),
     ];
     await applyIntegrationWrites(profile.localRoot, writes);
     await cleanupEmptyDirectories(profile.localRoot, agy?.cleanupDirs ?? []);
-    if (!profileWrite) legacyDocs = await cleanupLegacyGeneratedDocs(profile.localRoot);
+    if (!profile.previousClients) legacyDocs = await cleanupLegacyGeneratedDocs(profile.localRoot);
   }
 
   const legacyHint = zcodeLegacyDetected
     ? " Legacy project ZCode hook/MCP entries were detected in .zcode/config.json; call remote_setup with action='migrate_zcode' and localRoot to preview their safe removal, then retry with the preview revision."
     : "";
-  const otherHosts = Boolean(codex || agy);
-  const note = "Project binding integration is prepared. ZCode tooling and session recovery are provided by the ssh-mcp-server plugin's global MCP and hooks; setup wrote no project .zcode/config.json hook or MCP entries and ZCode needs no project hook trust." +
-    (otherHosts ? " Reopen or reload the project for selected Codex/AGY integrations and review/trust their project hooks (Codex: /hooks and project trust)." : "") +
+  const note = "Project binding integration is prepared." +
+    (selectZcode ? " ZCode tooling and session recovery are provided by the ssh-mcp-server plugin's global MCP and hooks; setup wrote no project .zcode/config.json hook or MCP entries and ZCode needs no project hook trust." : "") +
+    (pluginCodex ? " Codex uses the plugin MCP and hooks. Review the plugin hooks in Codex; setup does not write project .codex files or grant trust." : "") +
+    (codex ? " Reopen the project and review the Codex project hooks (/hooks and project trust)." : "") +
+    (agy ? " Reopen the project and review the AGY project hooks." : "") +
     legacyHint +
     (clients.includes("agy") ? ` AGY workspace MCP: ${agyPluginNameForWorkspaceId(profile.workspaceId)}_workspace.` : "") +
     " No global config was changed. Suggest adding .ssh-mcp-*.json and .agents/plugins/ssh-workspace-*/ to .gitignore; setup does not edit .gitignore.";
@@ -702,7 +711,7 @@ export async function setupWorkspaceIntegration(profile: IntegrationProfile, app
     serverName,
     clients,
     hooksInstalled: false,
-    pluginManaged: selectZcode,
+    pluginManaged: selectZcode || pluginCodex,
     zcode: {
       pluginManaged: selectZcode,
       configPath,
@@ -800,14 +809,6 @@ export async function cleanupLegacyGeneratedDocs(localRoot: string): Promise<Leg
 // Issue #28: remove — the local-only decommission of one binding, shared by
 // the remote_setup MCP tool and the manual CLI. Zero SSH connections: remote
 // state is only reported, never touched.
-
-/** True when both strings name the same file on disk: the exact text configure
- * wrote, or any spelling that still resolves to it (case on Windows, a link). */
-async function samePath(candidate: string, target: string): Promise<boolean> {
-  if (candidate === target) return true;
-  try { return await realpath(candidate) === await realpath(target); }
-  catch { return false; }
-}
 
 export interface RemovalPending {
   tasks: string[];
@@ -950,10 +951,14 @@ export async function removeWorkspaceBinding(profilePath: string, revision?: str
   const pending = await removalPending(config);
   const generatedConnection = join(config.localRoot, config.bindingName
     ? `.ssh-mcp-connection.${config.bindingName}.json` : ".ssh-mcp-connection.json");
-  const generated = await samePath(config.sshConfigFile, generatedConnection);
+  // Only the reserved local pathname can be ours. A link pointing from it to
+  // an external library does not transfer ownership of that library to setup.
+  const generated = foldPath(config.sshConfigFile) === foldPath(generatedConnection);
+  if (generated) await checkIntegrationPath(config.localRoot, generatedConnection);
   const statePath = identityStateDirectory(config.localStateDir, config.identity);
   const configPath = join(config.localRoot, ".zcode", "config.json");
-  const codex = config.clients.includes("codex") ? await planCodexIntegration(config, false) : undefined;
+  const codex = config.clients.includes("codex") && config.codexIntegration !== "plugin"
+    ? await planCodexIntegration(config, false) : undefined;
   const codexReport = codex ? { mcpServerEntry: codex.mcpServerEntry, recoveryHooks: codex.recoveryHooks,
     sessionStartHooks: codex.sessionStartHooks } : undefined;
   const agy = config.clients.includes("agy") ? await planAgyIntegration(config, false) : undefined;
@@ -1026,7 +1031,7 @@ export async function removeWorkspaceBinding(profilePath: string, revision?: str
     connectionFile = { path: config.sshConfigFile, removed: false,
       reason: "external SSH config file is never deleted; remove it yourself if nothing else uses it" };
   } else {
-    try { await unlink(config.sshConfigFile); connectionFile = { path: config.sshConfigFile, removed: true }; }
+    try { await unlink(generatedConnection); connectionFile = { path: config.sshConfigFile, removed: true }; }
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       connectionFile = code === "ENOENT" ? { path: config.sshConfigFile, removed: true }

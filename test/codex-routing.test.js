@@ -64,8 +64,48 @@ async function fixture(t) {
       catch { assert.equal(result.isError, true); return { invalid: true }; }
     };
   };
-  return { a, b, home, register, connect };
+  return { a, b, home, plugin, env, register, connect };
 }
+
+test('bundled Codex setup skill, local scripts and one stdio connection share the same defaults', async t => {
+  const { a, home, plugin, env, register, connect } = await fixture(t);
+  const manifest = JSON.parse(await readFile(join(plugin, '.codex-plugin/plugin.json')));
+  assert.equal(manifest.skills, './skills/');
+  const skill = join(plugin, manifest.skills, 'setup');
+  const guide = await readFile(join(skill, 'SKILL.md'), 'utf8');
+  assert.match(guide, /PreToolUse/);
+  assert.match(guide, /list_connections/);
+  for (const [, path] of guide.matchAll(/\]\((references\/[^)]+\.md)\)/g)) await readFile(join(skill, path));
+  const file = join(home, '连接库.json');
+  const run = (script, ...args) => {
+    const result = spawnSync(process.execPath, [join(skill, 'scripts', script + '.mjs'), ...args], {
+      cwd: a, env: { ...env, SSH_MCP_SETUP_DEFAULTS: join(env.HOME, '.ssh-mcp-setup-defaults.json') },
+      encoding: 'utf8', timeout: 8000,
+    });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    return JSON.parse(result.stdout);
+  };
+  const args = ['add', file, '--name', 'lab', '--host', '127.0.0.1', '--username', 'test', '--agent', 'pageant'];
+  const plan = run('manage-connections', ...args);
+  assert.equal(run('manage-connections', ...args, '--apply', plan.revision).status, 'saved');
+  assert.equal(run('set-default-config', file).ok, true);
+  const call = await connect();
+  let seq = 0;
+  const invoke = (args, name = 'remote_setup') => {
+    const event = hook(a, 'setup', 'turn-' + ++seq, name);
+    register(event);
+    return call(event, name, args);
+  };
+  assert.deepEqual((await invoke({ action: 'list_connections' })).connections, ['lab']);
+  assert.equal((await invoke({ remoteRoot: '/work', remoteStateDir: '/state' })).status, 'configured');
+  assert.equal((await invoke({}, 'remote_bindings')).bindings.length, 1);
+  const { config, revision } = await invoke({ action: 'inspect' });
+  assert.equal(config.codexIntegration, 'plugin');
+  const updated = await invoke({ action: 'update', revision, clients: ['codex', 'zcode'] });
+  assert.equal(updated.status, 'updated');
+  assert.equal((await invoke({ action: 'remove', revision: updated.revision })).status, 'removed');
+  assert.deepEqual(await readdir(a), []);
+});
 
 test('installed Codex PreToolUse locates only the current project and plugin-enabled bindings', async t => {
   const { a, b, register, connect } = await fixture(t);

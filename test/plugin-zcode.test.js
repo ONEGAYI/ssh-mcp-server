@@ -58,6 +58,23 @@ async function fixture(t) {
   return { client, call, log, a, b, bind, transport };
 }
 
+it('one ZCode stdio configures shared plugin bindings with its saved library and removes them offline', async t => {
+  const { call, log, b } = await fixture(t);
+  const ctx = meta(b, 'user');
+  const setup = async args => body(await call('remote_setup', ctx, args));
+  const bindings = async () => body(await call('remote_bindings', ctx)).bindings;
+  assert.deepEqual((await setup({ action: 'list_connections' })).connections, ['hiddenLibraryName']);
+  const result = await setup({ remoteRoot: '/work', remoteStateDir: '/state', clients: ['zcode', 'codex'] });
+  assert.equal(result.status, 'configured');
+  assert.equal((await bindings()).length, 1);
+  const { config, revision } = await setup({ action: 'inspect' });
+  assert.equal(config.codexIntegration, 'plugin');
+  const updated = await setup({ action: 'update', revision, pythonPath: '/bin/python3' });
+  assert.equal((await setup({ action: 'remove', revision: updated.revision })).status, 'removed');
+  assert.deepEqual(await bindings(), []);
+  assert.equal(await readFile(log, 'utf8'), '');
+});
+
 it('one ZCode stdio serves static setup, project-specific discovery and work without borrowing the parent session', async t => {
   const { client, call, log, a, b, bind, transport } = await fixture(t);
   assert.equal(client.getServerVersion().name, 'ssh-mcp-workspace');

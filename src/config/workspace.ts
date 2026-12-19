@@ -40,7 +40,9 @@ export const profileSchema = z.object({
   clients: clientsSchema.optional(),
   codexIntegration: z.enum(["plugin", "project"]).optional(),
   sessionStart: sessionStartSchema.optional(),
-}).strict();
+}).strict().refine(profile => !profile.codexIntegration || profile.clients?.includes("codex"), {
+  path: ["codexIntegration"], message: "codexIntegration requires the codex client",
+});
 
 /** The MCP server name shown to ZCode; setup integration and recovery must derive it identically. */
 export function serverNameForWorkspaceId(workspaceId: string): string {

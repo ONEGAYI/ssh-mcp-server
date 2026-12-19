@@ -39,7 +39,7 @@ function compactSchema(schema: z.ZodRawShape | z.ZodObject<any>) {
 }
 
 const descriptions: Record<string, string> = {
-  remote_setup: "Manage SSH bindings in the current project only (omit localRoot); no SSH. Ask for remote directories and connection choices, never passwords or key contents. Inspect before update/remove; remove and migrate_zcode need explicit approval. A new target needs a new bindingName.",
+  remote_setup: "Manage SSH bindings in the current project only (omit localRoot); no SSH. Creation defaults to this host; clients is a full list. New Codex access uses plugin hooks, not project files. Ask for remote directories and connection choices, never passwords or key contents. Inspect before update/remove; remove and migrate_zcode need explicit approval. A new target needs a new bindingName.",
   remote_bash: "Start a persistent remote command. cwd is remote. Returns jobId, not completion; inspect output/status before remote_ack. Never retry an unknown outcome blindly.",
   remote_wait: "Short observation only (<=10s); check remote_pending for results.",
 };
