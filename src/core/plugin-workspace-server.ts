@@ -115,7 +115,7 @@ class PluginRuntimePool {
     }
     if (!entry) {
       const runtime = createConfiguredWorkspaceRuntime(config, { isolated: true });
-      const context: WorkspaceToolContext = { ...createWorkspaceContext(runtime), origin };
+      const context = createWorkspaceContext(runtime, origin);
       entry = { key, profileId, context, active: 0 };
       this.current.set(key, entry);
     }

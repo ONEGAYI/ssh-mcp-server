@@ -214,7 +214,7 @@ async function collectBindingWork(
     const transfers = new TransferService(OFFLINE_REMOTE, config, OFFLINE_REMOTE);
     let pendingTransfers: PendingTransfer[] = [];
     try {
-      pendingTransfers = await transfers.pending(sessionId);
+      pendingTransfers = await transfers.pendingForZcode(sessionId, origin);
     } catch {
       pendingTransfers = [];
     }
@@ -269,6 +269,7 @@ async function registerPendingTransfers(
           workspaceId: entry.config.workspaceId,
           ...(entry.config.bindingName ? { bindingName: entry.config.bindingName } : {}),
           sessionId,
+          origin: transfer.origin,
           direction: transfer.direction,
           createdAt: transfer.createdAt,
           updatedAt: new Date().toISOString(),
@@ -480,7 +481,9 @@ function buildUserPromptContext(
   if (issues) lines.push(`有 ${issues} 条登记或账本记录无法读取或解析，不可据此认定没有未完成任务。请用 remote_service action=list 核对。`);
   else if (!scan.workFound) lines.push("当前没有未确认任务、未完成观察登记或待恢复完成事件。");
   if (transfers.length) {
-    lines.push("传输恢复：ssh-mcp-job transfer wait --transfer-id <编号> 或 remote_upload/remote_download action=resume 接续原编号，处理终态后 action=ack；不要重复 start。");
+    const legacy = transfers.some(({ transfer }) => !transfer.origin)
+      ? "旧编号可用 ssh-mcp-job transfer wait --transfer-id <编号>；" : "";
+    lines.push(`传输恢复：${legacy}remote_upload/remote_download action=resume 接续原编号，处理终态后 action=ack；不要重复 start。`);
   }
 
   const left = () => MAX_USER_PROMPT_CONTEXT_BYTES - Buffer.byteLength(lines.join("\n"), "utf8");

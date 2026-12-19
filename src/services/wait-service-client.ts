@@ -482,6 +482,7 @@ export class WaitServiceClient {
     return {
       profilePath: input.profilePath,
       sessionId: input.sessionId,
+      ...(input.origin && { origin: input.origin }),
       transferId: input.transferId,
     };
   }
@@ -491,6 +492,7 @@ export class WaitServiceClient {
     const params: Record<string, unknown> = {
       profilePath: input.profilePath,
       sessionId: input.sessionId,
+      origin: input.origin,
       direction: input.direction,
       localPath: input.localPath,
       path: input.path,
