@@ -10,7 +10,7 @@ import { RemoteAgentError } from "../services/remote-agent-client.js";
 import { codexWakeStatus } from "../services/codex-wake.js";
 import { checkIntegrationPath, migrateZcodeProject, setupWorkspaceIntegration, removeWorkspaceBinding, revisionOf, writeAtomic } from "../services/workspace-setup.js";
 import { checkProjectRoot, readProjectFile, bindingNamePattern, profileSchema, clientsSchema, sessionStartSchema, sessionStartDefaults } from "../config/workspace.js";
-import { policyPatchSchema, policySectionSchema, resolvePolicy, StoredPolicy } from "../config/policy.js";
+import { pluginPolicySectionSchema, policyPatchSchema, policySectionSchema, resolvePolicy, StoredPolicy } from "../config/policy.js";
 import { SERVER_CONFIG } from "../config/server.js";
 import { migrateCodexProject } from "../services/codex-migration.js";
 import type { ToolRegistrar } from "./workspace-tools.js";
@@ -40,6 +40,7 @@ const inputSchema = {
 };
 // The independent v4 --setup entry keeps its published schema.
 const pluginInputSchema = { ...inputSchema,
+  policy: pluginPolicySectionSchema.optional(),
   action: z.enum([...inputSchema.action.unwrap().options, "migrate_codex"]).optional(),
   migration: z.enum(["apply", "rollback"]).optional(),
 };
@@ -140,7 +141,7 @@ async function inspectFromTool(input: SetupInput, host?: PluginHost) {
       pythonPath: profile.pythonPath,
       ...(profile.localRoot ? { localRoot: profile.localRoot } : {}),
       ...(profile.localStateDir ? { localStateDir: profile.localStateDir } : {}),
-      policy: resolvePolicy(profile.policy),
+      policy: resolvePolicy(profile.policy, host ? "plugin" : undefined),
       clients: profile.clients ?? ["zcode"],
       ...(profile.clients?.includes("codex") ? { codexIntegration: profile.codexIntegration ?? "project" } : {}),
       sessionStart: { ...sessionStartDefaults, ...profile.sessionStart },
@@ -268,7 +269,7 @@ async function updateFromTool(input: SetupInput, host?: PluginHost) {
   return {
     status: "updated", profilePath, revision: revisionOf(next), changed, ...(note ? { note } : {}),
     ...(integrationReport ? { zcode: integrationReport.zcode } : {}),
-    policy: resolvePolicy(updated.policy),
+    policy: resolvePolicy(updated.policy, host ? "plugin" : undefined),
     effective: "Policy changes apply from the next operation or maintenance cycle; operations already running keep the snapshot they started with. Retention-period changes affect only records created afterwards — existing expiresAt values are never recalculated. directoryScope and pythonPath changes apply the next time this binding's workspace MCP server starts.",
     instructions: "Only the listed fields changed; authentication was neither read nor rewritten. Verify with action='inspect'. Identity and authentication fields stay locked — configure a new binding for a new server or directory target." + zcodeIntegrationText +
       (finalCheck.data.codexIntegration === "plugin" ? " Codex uses plugin hooks; review them in Codex." : ""),

@@ -1,5 +1,7 @@
 import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { taskView } from "./task-view.js";
+import { payloadView } from "./payload-view.js";
 import { join, relative } from "node:path";
 import { canWakeZcode, identityStateDirectory } from "../config/workspace.js";
 import { FileService } from "../services/file-service.js";
@@ -57,6 +59,8 @@ export interface WorkspaceToolActionArgs {
 }
 
 export interface WorkspaceToolsetOptions {
+  /** Only the v5 plugins opt into the host-scoped wire format. */
+  hostSession?: boolean;
   guide: string;
   /** Omitted for host-only identity; legacy callers keep their existing schema. */
   sessionIdSchema?: z.ZodTypeAny;
@@ -103,6 +107,7 @@ export function toolFailure(error: unknown, input: Record<string, any> = {}) {
 
 /** Shared workspace tool wiring for the legacy single-profile server and the plugin-global server. */
 export function registerWorkspaceToolset(server: ToolRegistrar, options: WorkspaceToolsetOptions): void {
+  const plugin = options.hostSession === true;
   if (options.registerHelp !== false) {
     server.registerTool("remote_help", {
       description: options.helpDescription ?? "Binding usage guide: files, command tasks, transfers and recovery. Read when workflow rules are unclear. Local-only, including while SSH is down.",
@@ -147,7 +152,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
               ...(rawInput.binding !== undefined ? { binding: rawInput.binding } : {}),
             } } : undefined };
         }
-        return toolSuccess(result);
+        return toolSuccess(plugin ? payloadView(name, taskView(name, result), rawInput) : result);
       }
       catch (error) {
         failure = error;
@@ -161,8 +166,10 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     });
   };
 
-  register("remote_workspace", "Inspect remote runtime, file boundaries and rule locations; read applicable rules before development. includeStorage returns a bounded two-end space summary instead; unreachable remote usage is unknown.",
-    scope({ includeStorage: z.boolean().optional().describe("Opt in to the bounded two-end storage summary; defaults to false with zero extra work") }),
+  register("remote_workspace", plugin
+    ? "Inspect remote root, scope and rules before editing. verbose=true adds capabilities; includeStorage returns space usage instead."
+    : "Inspect remote runtime, file boundaries and rule locations; read applicable rules before development. includeStorage returns a bounded two-end space summary instead; unreachable remote usage is unknown.",
+    scope({ ...(plugin && { verbose: z.boolean().optional() }), includeStorage: z.boolean().optional().describe("Opt in to the bounded two-end storage summary; defaults to false with zero extra work") }),
     async ({ input, sessionId: owner, context }) => {
       if (input.includeStorage) return buildStorageReport(context.runtime.config, context.files, owner);
       return context.files.call("file_workspace", owner);
@@ -170,10 +177,11 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
   register("remote_read", "Read paged UTF-8 lines/bytes or base64. Only delivered ranges authorize edits. metadataOnly returns version/existence without edit coverage. Follow continuation fields; pass expectedVersion to reject changed files. Details: remote_help.",
     scope({ path, fromLine: z.number().int().positive().optional(), toLine: z.number().int().positive().optional(), offset: z.number().int().nonnegative().optional(), maxBytes: z.number().int().min(1).max(1048576).optional(), encoding: z.enum(["utf8", "base64"]).optional(), metadataOnly: z.boolean().optional(), expectedVersion: z.string().optional().describe("Version the cursor was issued under; refuse with FILE_CONFLICT if the file changed since") }),
     async ({ input, sessionId: owner, context }) => context.files.call("file_read", owner, input));
+  const searchScope = "Honors .gitignore by default (binding may override); respectGitignore=false scans all except .git. Hidden included. Continue with nextCursor; no edit coverage.";
   for (const [name, action, description] of [
     ["remote_list", "file_list", "List immediate entries with stable query-scoped pagination."],
-    ["remote_find", "file_find", "Recursive path glob against basename or relative path. Defaults: hidden included, gitignore ignored, .git excluded. Budget-stopped pages give a reason and nextCursor; no edit coverage. Details: remote_help."],
-    ["remote_search", "file_search", "Literal case-sensitive UTF-8 content search. Defaults: hidden included, gitignore ignored, .git excluded. Partial pages give a reason and nextCursor; binary/undecodable files count as skippedFiles. No edit coverage. Details: remote_help."],
+    ["remote_find", "file_find", plugin ? `Recursive basename or relative path glob. ${searchScope}` : "Recursive path glob against basename or relative path. Defaults: hidden included, gitignore ignored, .git excluded. Budget-stopped pages give a reason and nextCursor; no edit coverage. Details: remote_help."],
+    ["remote_search", "file_search", plugin ? `Literal case-sensitive UTF-8; binary/undecodable files count as skippedFiles. ${searchScope}` : "Literal case-sensitive UTF-8 content search. Defaults: hidden included, gitignore ignored, .git excluded. Partial pages give a reason and nextCursor; binary/undecodable files count as skippedFiles. No edit coverage. Details: remote_help."],
   ]) register(name, description, scope({ path: path.optional(), pattern: z.string().optional(),
     ...(name === "remote_search" ? { filePattern: z.string().optional() } : {}), limit: count, cursor: z.string().optional(),
     ...(name !== "remote_list" ? { includeHidden: z.boolean().optional(), respectGitignore: z.boolean().optional() } : {}) }),
@@ -315,11 +323,13 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     await own(context, owner, input.jobId);
     return context.runtime.tasks.status(input.jobId);
   }, false);
-  register("remote_output", "Read task stdout/stderr as separate base64 chunks with byte cursors, or tail=true for the end of each log.",
-    { ...job(), stdoutOffset: z.number().int().nonnegative().optional(), stderrOffset: z.number().int().nonnegative().optional(), tail: z.boolean().optional(), maxBytes: z.number().int().min(1).max(16000).default(16000) },
+  register("remote_output", plugin
+    ? "Read stdout/stderr by byte offset or tail=true. UTF-8 text or base64 data; format=base64 forces raw chunks. Empty streams may be omitted."
+    : "Read task stdout/stderr as separate base64 chunks with byte cursors, or tail=true for the end of each log.",
+    { ...job(), ...(plugin && { format: z.enum(["auto", "base64"]).optional() }), stdoutOffset: z.number().int().nonnegative().optional(), stderrOffset: z.number().int().nonnegative().optional(), tail: z.boolean().optional(), maxBytes: z.number().int().min(1).max(16000).default(16000) },
     async ({ input, sessionId: owner, context }) => {
       await own(context, owner, input.jobId);
-      const { sessionId: _owner, ...request } = input;
+      const { sessionId: _owner, format: _format, ...request } = input;
       const result = await context.runtime.remote.call("output", request);
       if (result?.jobId !== input.jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
       return result;

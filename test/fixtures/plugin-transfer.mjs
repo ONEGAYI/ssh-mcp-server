@@ -10,6 +10,6 @@ await runPluginWorkspaceServer(server => registerPluginWorkspaceTools(server, {
   hostSession: true,
   resolveSessionId: () => sessionId,
   discoverBindings: () => discoverWorkspaceBindings(root, host),
-  loadBindingConfig: binding => loadWorkspaceConfig(binding.profilePath, host, host === 'codex' ? 'plugin' : undefined),
+  loadBindingConfig: binding => loadWorkspaceConfig(binding.profilePath, host, 'plugin'),
   resolveOrigin: config => taskOriginFor(config, host, home),
-}));
+}), 'v5');

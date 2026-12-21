@@ -8,11 +8,10 @@ receives line-aligned chunks through a controlled stdin stream, so the engine
 choice cannot change results. Paths never enter shell text; the backend argv
 list passes the pattern as one argument and reads data from stdin.
 
-Filename find (issue #12) enumerates through `rg --files` (implicit filtering
-disabled) plus a Python skeleton walk for directories and other entry kinds,
-or a plain Python walk when rg is absent or fails; grep is never used for
-filename enumeration. Both routes share the candidate filter and produce one
-globally sorted stream, so results do not depend on installed backends.
+Filename find (issue #12) uses a Python walk for .gitignore pruning. Without
+pruning it can merge `rg --files` (implicit filtering disabled) with a Python
+skeleton walk for directories and other entry kinds, or fall back to the
+plain walk. Both routes produce one globally sorted stream.
 """
 import base64
 import bisect
@@ -72,14 +71,19 @@ def search_capabilities():
 # basename patterns, nesting (deeper files win) and the git rule that a file
 # under an ignored directory cannot be re-included.
 
-def parse_gitignore(text):
+def parse_gitignore(lines, budget):
     rules = []
-    for raw in text.split('\n'):
-        line = raw.rstrip('\r')
+    for raw in lines:
+        budget.check_time()
+        line = raw.rstrip('\r\n')
         if not line.strip() or line.startswith('#'):
             continue
-        while line.endswith(' ') and not line.endswith('\\ '):
-            line = line[:-1]
+        # Keep the first escaped trailing space. Avoid quadratic slicing on
+        # a long run of spaces after a pattern.
+        trimmed = line.rstrip(' ')
+        if len(trimmed) != len(line):
+            escapes = len(trimmed) - len(trimmed.rstrip('\\'))
+            line = trimmed + (' ' if escapes % 2 else '')
         if not line:
             continue
         negated = line.startswith('!')
@@ -93,20 +97,34 @@ def parse_gitignore(text):
         body = body.lstrip('/')
         if not body:
             continue
-        body = re.sub(r'\\(.)', r'\1', body)
+        # fnmatch does not understand backslash escapes. Quote literal
+        # metacharacters before doing segment or ** matching.
+        body = re.sub(r'\\(.)', lambda m: ('[' + m[1] + ']' if m[1] in '*?[' else m[1]), body)
         rules.append({'negated': negated, 'directory': directory_only,
                       'anchored': anchored, 'segments': body.split('/')})
     return rules
 
 
 def segments_match(pattern, target):
-    if not pattern:
-        return not target
-    if pattern[0] == '**':
-        return any(segments_match(pattern[1:], target[skip:]) for skip in range(len(target) + 1))
-    if not target:
-        return False
-    return fnmatch.fnmatchcase(target[0], pattern[0]) and segments_match(pattern[1:], target[1:])
+    """Match path segments without recursively expanding every ** split."""
+    rule = part = 0
+    star = None
+    while part < len(target):
+        if rule < len(pattern) and pattern[rule] == '**':
+            if rule == len(pattern) - 1:
+                return True  # dir/** matches descendants, not dir itself
+            star, consumed = rule, part
+            rule += 1
+        elif rule < len(pattern) and fnmatch.fnmatchcase(target[part], pattern[rule]):
+            rule += 1
+            part += 1
+        elif star is not None:
+            # Give the latest ** one more segment and retry its suffix.
+            consumed += 1
+            rule, part = star + 1, consumed
+        else:
+            return False
+    return rule == len(pattern)
 
 
 def rule_decides(rule, base, relative, is_dir):
@@ -127,13 +145,34 @@ class IgnoreLayers:
     def __init__(self):
         self.layers = []
 
-    def enter(self, directory, relative):
-        self.layers = self.layers[:len(relative)]
+    def ancestors(self, service, root, budget):
+        """Seed the stack up to (not including) root. None means pruned."""
+        base = service.workspace
+        if base not in root.parents:
+            return []  # workspace itself or an unrestricted external search
+        if service.allowed_roots and not any(p == base or p in base.parents for p in service.allowed_roots):
+            # The search path was authorized, not necessarily its parents.
+            # Only inherit layers down from an authorized workspace subtree.
+            base = min((p for p in service.allowed_roots if p == root or p in root.parents),
+                       key=lambda p: len(p.parts))
+        relative = []
+        directory = base
+        for part in root.relative_to(base).parts:
+            budget.check_time()
+            self.enter(directory, relative, budget)
+            relative = relative + [part]
+            directory = directory / part
+            if self.ignored(relative, directory != root or root.is_dir()):
+                return None
+        return relative
+
+    def enter(self, directory, relative, budget):
         rules = []
         ignore_file = directory / '.gitignore'
         try:
-            if ignore_file.is_file():
-                rules = parse_gitignore(ignore_file.read_text('utf8', errors='ignore'))
+            if stat.S_ISREG(ignore_file.lstat().st_mode):
+                with ignore_file.open(encoding='utf-8-sig', errors='ignore') as lines:
+                    rules = parse_gitignore(lines, budget)
         except OSError:
             rules = []
         self.layers.append((relative, rules))
@@ -170,69 +209,39 @@ def directory_entries(directory, budget):
     return entries
 
 
-def iter_paths(root, recursive, include_hidden=True, respect_gitignore=False, budget=None):
-    """Shared candidate filter for search and find: one sorted entry list.
-
-    Always prunes .git, drops dot-prefixed entries when include_hidden is off,
-    and applies the layered .gitignore subset when explicitly requested.
-    """
-    if not root.is_dir():
-        return [root]
-    results = []
-    ignore = IgnoreLayers() if respect_gitignore else None
-
-    def recurse(directory, relative):
-        if ignore is not None:
-            ignore.enter(directory, relative)
-        try:
-            entries = directory_entries(directory, budget)
-        except OSError:
-            return
-        for entry in entries:
-            if budget is not None:
-                budget.check_time()
-            name = entry.name
-            if name == '.git' or (name.startswith('.') and not include_hidden):
-                continue
-            child = relative + [name]
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-            except OSError:
-                continue
-            if ignore is not None and ignore.ignored(child, is_dir):
-                continue
-            results.append(Path(entry.path))
-            if len(results) > MAX_CANDIDATES:
-                raise AgentError('SCAN_LIMIT', 'More than {} entries; narrow the search directory'.format(MAX_CANDIDATES))
-            if recursive and is_dir:
-                recurse(Path(entry.path), child)
-
-    recurse(root, [])
-    return sorted(results, key=str)
+def capped_paths(stream):
+    for count, path in enumerate(stream, 1):
+        if count > MAX_CANDIDATES:
+            raise AgentError('SCAN_LIMIT', 'More than {} entries; narrow the search directory'.format(MAX_CANDIDATES))
+        yield path
 
 
-def candidates(service, root, recursive):
-    """Legacy enumeration for file_list/file_find (behavior unchanged)."""
-    return iter_paths(root, recursive)
+def hidden_search_root(service, root):
+    # Ignore dots in the workspace's own path, but not in a requested subtree.
+    if root == service.workspace:
+        return False
+    parts = root.relative_to(service.workspace).parts if service.workspace in root.parents else (root.name,)
+    return any(part.startswith('.') for part in parts)
 
 
-def stream_paths(root, include_hidden=True, respect_gitignore=False,
-                 skip_files=False, budget=None):
+def stream_paths(service, root, include_hidden=True, respect_gitignore=False,
+                 skip_files=False, budget=None, recursive=True):
     """Lazily yield filtered candidates in globally sorted order (issue #12).
 
-    A k-way merge over per-directory sorted listings: the output equals
-    sorted(iter_paths(...), key=str) item for item without materializing the
-    tree, so a budget stop always leaves a true sorted prefix behind and the
-    cursor can resume by position without rescanning results. The exclusion
-    rules match iter_paths exactly (.git prune, hidden toggle, layered
-    .gitignore applied when entering each directory). skip_files drops
-    regular files: used when rg already enumerated the files, so only
-    directories and other entry kinds come from the walk.
+    A k-way merge over per-directory sorted listings leaves a true sorted
+    prefix at a budget stop. Each directory has its own layer snapshot so a
+    nested .gitignore cannot affect siblings. skip_files drops regular files
+    when rg already enumerated them.
     """
+    if not include_hidden and hidden_search_root(service, root):
+        return
+    ignore = IgnoreLayers() if respect_gitignore else None
+    prefix = ignore.ancestors(service, root, budget) if ignore else []
+    if prefix is None:
+        return
     if not root.is_dir():
         yield root
         return
-    ignore = IgnoreLayers() if respect_gitignore else None
     heap = []  # (path string, path, is_dir, layer snapshot, relative chain)
 
     def push_children(directory, relative, layers):
@@ -259,8 +268,8 @@ def stream_paths(root, include_hidden=True, respect_gitignore=False,
             heapq.heappush(heap, (str(path), path, is_dir, layers, child))
 
     if ignore is not None:
-        ignore.enter(root, [])
-        push_children(root, [], list(ignore.layers))
+        ignore.enter(root, prefix, budget)
+        push_children(root, prefix, list(ignore.layers))
     else:
         push_children(root, [], None)
     while heap:
@@ -268,10 +277,10 @@ def stream_paths(root, include_hidden=True, respect_gitignore=False,
             budget.check_time()
         _, path, is_dir, layers, relative = heapq.heappop(heap)
         yield path
-        if is_dir:
+        if recursive and is_dir:
             if ignore is not None:
                 ignore.layers = list(layers)
-                ignore.enter(path, relative)
+                ignore.enter(path, relative, budget)
                 push_children(path, relative, list(ignore.layers))
             else:
                 push_children(path, relative, None)
@@ -748,7 +757,8 @@ def file_search(service, root, request):
     restart = {'v': 1, 'restart': hashlib.sha256(json.dumps(binding).encode('utf8')).hexdigest()}
     try:
         files = []
-        for path in iter_paths(root, True, include_hidden, respect_gitignore, budget):
+        paths = stream_paths(service, root, include_hidden, respect_gitignore, budget=budget)
+        for path in capped_paths(paths):
             budget.check_time()
             if not fnmatch.fnmatch(path.name, file_pattern):
                 continue
@@ -940,13 +950,13 @@ def rg_list(binary, root, budget):
     hidden/gitignore defaults so the common filter stays the only authority.
     Output is drained incrementally with the scan budget as the deadline and
     the candidate cap as the memory bound. Returns the sorted list of absolute
-    Path objects. Raises BackendFailure on abnormal exits; BudgetStop and the
-    candidate-cap error propagate to the caller.
+    Path objects. Abnormal exits and raw candidate overflow fall back to
+    the filtered Python walk. BudgetStop propagates to the caller.
     """
     # bytes argv for the same C-locale reason as external_scan: the root may
     # carry non-ASCII text (Chinese workspace paths) or surrogate escapes.
     argv = [binary.encode('utf8', 'surrogateescape'), b'--files', b'--hidden', b'--no-ignore',
-            b'--no-messages', b'-0', b'--', str(root).encode('utf8', 'surrogateescape')]
+            b'--glob', b'!.git', b'--no-messages', b'-0', b'--', str(root).encode('utf8', 'surrogateescape')]
     process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, close_fds=True)
     chunks = []
@@ -988,28 +998,18 @@ def rg_list(binary, root, budget):
             pass
         returncode = process.wait()
     if exceeded:
-        raise AgentError('SCAN_LIMIT', 'More than {} entries; narrow the search directory'.format(MAX_CANDIDATES))
+        # Unfiltered rg output can include hidden entries. Only capped_paths
+        # on the visible stream can conclude that the real limit was hit.
+        raise BackendFailure('rg exceeded its raw enumeration budget')
     if returncode > 1 or returncode < 0:
         raise BackendFailure('rg --files exited with {}'.format(returncode))
     lines = [line for line in (b'\0'.join(chunks).split(b'\0') if chunks else []) if line]
     return sorted((Path(line.decode('utf8', 'surrogateescape')) for line in lines), key=str)
 
 
-def filter_rg_lines(root, lines, include_hidden, respect_gitignore, budget):
-    """Apply the shared candidate filter to sorted `rg --files` paths.
-
-    rg enumerated with its implicit filtering disabled, so hidden and ignored
-    entries arrive here; the same rules as iter_paths decide: any .git
-    segment drops the path, dot-prefixed segments drop it without hidden
-    files, and layered .gitignore state advances along the sorted directory
-    chains (a file under an ignored directory stays excluded, a deeper
-    .gitignore can negate a shallower rule).
-    """
+def filter_rg_lines(root, lines, include_hidden, budget):
+    """Apply mandatory .git and optional hidden filtering to the full scan."""
     kept = []
-    ignore = IgnoreLayers() if respect_gitignore else None
-    stack = []  # directory names whose ignore layers are currently loaded
-    if ignore is not None:
-        ignore.enter(root, [])
     for line in lines:
         budget.check_time()
         try:
@@ -1020,24 +1020,6 @@ def filter_rg_lines(root, lines, include_hidden, respect_gitignore, budget):
             continue
         if not include_hidden and any(part.startswith('.') for part in parts):
             continue
-        if ignore is not None:
-            directories = parts[:-1]
-            common = 0
-            while common < len(stack) and common < len(directories) \
-                    and stack[common] == directories[common]:
-                common += 1
-            del stack[common:]
-            ignore.layers = ignore.layers[:common + 1]
-            excluded = False
-            for depth in range(common, len(directories)):
-                chain = directories[:depth + 1]
-                if ignore.ignored(chain, True):
-                    excluded = True
-                    break
-                ignore.enter(root.joinpath(*chain), chain)
-                stack.append(directories[depth])
-            if excluded or ignore.ignored(parts, False):
-                continue
         kept.append(line)
     return kept
 
@@ -1058,7 +1040,7 @@ def file_find(service, root, request):
 
     Enumeration runs rg --files for the file entries plus a Python skeleton
     walk for directories and other entry kinds, or a plain Python walk when
-    rg is unavailable or fails; grep is never used for filename enumeration.
+    .gitignore is requested or rg is unavailable or fails; grep is never used.
     Both routes feed one globally sorted, filtered stream, so the glob
     contract (basename or relative-path matching, entry shape) never depends
     on which backends exist. Pages reuse the search budget machinery: limit
@@ -1096,13 +1078,15 @@ def file_find(service, root, request):
             raise AgentError('STALE_CURSOR', 'Query or directory changed; restart the search')
 
     budget = page_budget(request, budget_bytes, budget_seconds)
-    rg_binary = shutil.which('rg')
+    # rg --no-ignore would enumerate entire ignored trees (e.g. dependencies)
+    # against the candidate cap before the common filter could prune them.
+    prune_root = not include_hidden and hidden_search_root(service, root)
+    rg_binary = None if respect_gitignore or prune_root else shutil.which('rg')
     stream = None
     engine = 'python-walk'
     if rg_binary is not None:
         try:
-            files = filter_rg_lines(root, rg_list(rg_binary, root, budget),
-                                    include_hidden, respect_gitignore, budget)
+            files = filter_rg_lines(root, rg_list(rg_binary, root, budget), include_hidden, budget)
         except BudgetStop:
             if incoming:
                 raise AgentError('SCAN_TIME_LIMIT', 'Cannot finish enumeration; narrow the search directory')
@@ -1114,26 +1098,20 @@ def file_find(service, root, request):
             # fall back to the plain Python walk for this page.
             stream = None
         else:
-            skeleton = stream_paths(root, include_hidden, respect_gitignore,
-                                    skip_files=True, budget=budget)
+            skeleton = stream_paths(service, root, include_hidden, skip_files=True, budget=budget)
             stream = dedupe_merge(files, skeleton)
             engine = 'ripgrep-files'
     if stream is None:
-        stream = stream_paths(root, include_hidden, respect_gitignore, budget=budget)
+        stream = stream_paths(service, root, include_hidden, respect_gitignore, budget=budget)
 
     entries = []
     page_bytes = 0
-    yielded = 0
     matched_total = 0
     exhausted = False
     reason = None
     last = after
     try:
-        for path in stream:
-            yielded += 1
-            if yielded > MAX_CANDIDATES:
-                raise AgentError('SCAN_LIMIT',
-                                 'More than {} entries; narrow the search directory'.format(MAX_CANDIDATES))
+        for path in capped_paths(stream):
             current = str(path)
             relative = display(service, path)
             matched = fnmatch.fnmatch(path.name, pattern) or fnmatch.fnmatch(relative, pattern)
@@ -1211,7 +1189,7 @@ def discover(service, action, request):
     pattern = request.get('pattern', '*')
     if not isinstance(pattern, str) or not pattern or len(pattern) > 4096:
         raise AgentError('INVALID_PATTERN', 'Provide a nonempty pattern up to 4096 characters')
-    paths = candidates(service, root, False)
+    paths = capped_paths(stream_paths(service, root, recursive=False))
     entries = []
     for path in paths:
         relative = display(service, path)

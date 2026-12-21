@@ -41,7 +41,7 @@ export function runZcodePluginServer(): Promise<void> {
       await pinZcodeProject(top.session_id, project);
       return { workspaceRoot: project.root, sessionId: top.session_id };
     },
-  }));
+  }), "v5");
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

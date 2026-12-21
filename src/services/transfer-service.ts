@@ -123,6 +123,14 @@ export interface DownloadRequest {
   budgetMs?: number;
 }
 
+export function pluginTransferNotice(tool: string): string {
+  return `Durably registered locally; check ${tool} action=status in this session and resume this transferId if required`;
+}
+
+export function transferStateNotice(state: string): string {
+  return `The transfer stopped in state ${state}`;
+}
+
 export interface TransferOutcome {
   transferId: string;
   direction: "upload" | "download";
@@ -367,7 +375,7 @@ export class TransferService {
       totalBytes: record.totalBytes, totalBytesKnown: record.totalBytesKnown, confirmedOffset: 0,
       driverRunning, resumeRequired,
       message: this.options.origin
-        ? `Durably registered locally; check remote_${direction} action=status in this session and resume this transferId if required`
+        ? pluginTransferNotice(`remote_${direction}`)
         : "Durably registered locally; attach ssh-mcp-job transfer wait to this identifier for completion delivery" };
   }
 
@@ -1537,7 +1545,7 @@ export class TransferService {
     return { transferId: record.transferId, direction: record.direction, state: record.state ?? "failed",
       path: record.remotePath, localPath: record.localPath, totalBytes: record.totalBytes,
       confirmedOffset: record.confirmedOffset ?? 0, blocksFetched: 0,
-      message: record.error ? `${record.error.code}: ${record.error.message}` : `The transfer stopped in state ${record.state}` };
+      message: record.error ? `${record.error.code}: ${record.error.message}` : transferStateNotice(record.state ?? "failed") };
   }
 
   /** Consume a terminal result (issue #15). Kept separate from status, which

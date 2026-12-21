@@ -61,6 +61,15 @@ export const policySectionSchema = z.object({
   maintenance: z.object(storedLeaves.maintenance).partial().strict().optional(),
 }).strict();
 
+// The plugin advertises a different default but still stores only explicit
+// leaves. Keep the legacy --setup schema intact.
+export const pluginPolicySectionSchema = policySectionSchema.extend({
+  search: z.object({
+    ...storedLeaves.search,
+    respectGitignore: z.boolean().describe("Honor project .gitignore in search/find by default; false includes ignored paths"),
+  }).partial().strict().optional(),
+});
+
 /** Bounds shared by new setup writes and discovery execution. */
 export const searchScanBudgetSchema = z.object({
   scanBudgetBytes: positiveInt.min(64 * 1024).max(2 * 1024 ** 3),
@@ -103,14 +112,18 @@ export type WorkspacePolicy = z.infer<typeof resolvedPolicySchema>;
 export type StoredPolicy = z.infer<typeof policySectionSchema>;
 
 /** Fills every unspecified leaf with its spec default; input is expected to come from policySectionSchema. */
-export function resolvePolicy(stored: unknown): WorkspacePolicy {
+export function resolvePolicy(stored: unknown, mode?: "plugin"): WorkspacePolicy {
   const input = (stored === undefined || stored === null ? {} : stored) as Record<string, unknown>;
-  return resolvedPolicySchema.parse({
+  const policy = resolvedPolicySchema.parse({
     limits: input.limits ?? {},
     retention: input.retention ?? {},
     search: input.search ?? {},
     maintenance: input.maintenance ?? {},
   });
+  if (mode === "plugin" && (input.search as StoredPolicy["search"])?.respectGitignore === undefined) {
+    policy.search.respectGitignore = true;
+  }
+  return policy;
 }
 
 function firstIssue(error: z.ZodError): string {

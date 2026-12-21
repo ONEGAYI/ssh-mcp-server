@@ -85,30 +85,20 @@ it('returns {} for invalid input, missing bindings and invalid-only binding file
   });
 });
 
-it('injects session, binding and new plugin workflow guidance without starting the service when there is no work', async () => {
+it('shows only the binding when idle, without starting the service or teaching polling', async () => {
   await withRoot('idle', async ({ root, env, home, stateDir }) => {
     await writeSshConfig(root);
-    const profile = await writeProfile(root, '.ssh-mcp-workspace.json', { workspaceId: 'ws-idle' });
+    await writeProfile(root, '.ssh-mcp-workspace.json', { workspaceId: 'ws-idle' });
     const run = runHook('user-prompt-submit', { input: promptInput(root), env });
     const context = assertPromptOutput(run);
     assert.equal(run.stdout.trim().split('\n').length, 1, 'stdout is one-line JSON');
     assert.ok(run.elapsedMs < 4000, `offline prompt hook stays fast (${run.elapsedMs}ms)`);
-    assert.ok(context.includes('session-own'), 'real session id is present');
+    assert.ok(Buffer.byteLength(context) < 200);
+    assert.doesNotMatch(context, /session-own|remote_wait|remote_bash|remote_status|remote_pending|profilePath|共享等待服务/);
     assert.ok(context.includes('ws-idle'));
     assert.ok(context.includes('"connectionName":"conn"'));
     assert.ok(context.includes('"remoteRoot":"/work"'));
-    assert.ok(context.includes('"profilePath":'));
-    assert.ok(context.includes(JSON.stringify(profile).slice(1, -1)), 'binding summary contains the profile path');
-    for (const token of [
-      'remote_bash', 'remote_wait', '最多 10 秒', 'remote_output', 'remote_status',
-      'remote_ack', 'jobIds', 'remote_pending', 'remote_bindings', 'binding',
-      'remote_service', 'ssh-mcp-job service status/list',
-    ]) {
-      assert.ok(context.includes(token), `guidance must mention ${token}`);
-    }
     assert.doesNotMatch(context, /run_in_background|原生后台 Shell|ssh-mcp-job run/i);
-    assert.match(context, /共享等待服务：未运行/);
-    assert.match(context, /当前没有未确认任务、未完成观察登记或待恢复完成事件/);
     assert.equal(await exists(join(home, '.ssh-mcp-agent')), false, 'no work must not create service state');
     assert.equal(countServiceHosts(stateDir), 0);
     await assert.rejects(access(join(root, '.zcode')), { code: 'ENOENT' });
@@ -155,7 +145,7 @@ it('reads offline without SSH even when the binding points at a live but unrespo
   }
 });
 
-it('reports an already-running service read-only without ensuring when there is no work', async () => {
+it('reports a service version mismatch without exposing its ID or ensuring when there is no work', async () => {
   await withRoot('running-readonly', async ({ root, home, env }) => {
     const { runUserPromptSubmitInput } = await import('../build/cli/plugin-hook.js');
     await writeSshConfig(root);
@@ -184,8 +174,8 @@ it('reports an already-running service read-only without ensuring when there is 
     assert.equal(calls[0].clientType, 'hook');
     const context = output.hookSpecificOutput.additionalContext;
     assert.match(context, /共享等待服务：运行中/);
-    assert.ok(context.includes('svc-existing'));
-    assert.match(context, /当前没有未确认任务/);
+    assert.doesNotMatch(context, /svc-existing|4321/);
+    assert.match(context, /9\.9\.9.*版本/);
     assert.equal(await exists(join(home, '.ssh-mcp-agent')), false);
   });
 });
@@ -207,22 +197,25 @@ it('handles an unusable service state path safely without leaking credentials', 
 });
 
 it('accepts camelCase fields while preferring snake_case values', async () => {
-  await withRoot('camel', async ({ root, env }) => {
+  await withRoot('camel', async ({ root, env, stateDir }) => {
     await writeSshConfig(root);
-    await writeProfile(root);
+    const profile = await writeProfile(root);
+    await writeEvent(stateDir, profile, { sessionId: 'session-camel', jobId: 'camel-task' });
+    await writeEvent(stateDir, profile, { sessionId: 'session-snake', jobId: 'snake-task' });
     const camel = runHook('user-prompt-submit', {
       input: { hookEventName: 'UserPromptSubmit', sessionId: 'session-camel', cwd: root },
       env,
     });
     const camelContext = assertPromptOutput(camel, 'camelCase');
-    assert.ok(camelContext.includes('session-camel'));
+    assert.match(camelContext, /camel-task/);
+    assert.doesNotMatch(camelContext, /snake-task/);
     const both = runHook('user-prompt-submit', {
       input: promptInput(root, 'session-snake', { sessionId: 'session-camel', hookEventName: 'Stop' }),
       env,
     });
     const bothContext = assertPromptOutput(both, 'snake priority');
-    assert.ok(bothContext.includes('session-snake'));
-    assert.ok(!bothContext.includes('session-camel'));
+    assert.match(bothContext, /snake-task/);
+    assert.doesNotMatch(bothContext, /camel-task/);
   });
 });
 
@@ -305,16 +298,17 @@ it('collects multi-binding pending tasks, inbox registrations and completion eve
     const context = assertPromptOutput(run, 'multi-binding prompt');
     assert.ok(run.elapsedMs < 12000, `prompt hook reached ensure quickly (${run.elapsedMs}ms)`);
     assert.ok(Buffer.byteLength(context, 'utf8') <= MAX_CONTEXT_BYTES, 'context stays within 8 KiB');
-    assert.ok(context.includes('session-own'));
+    assert.doesNotMatch(context, /session-own|remote_wait|remote_bash|profilePath|eventId|delivery|serviceId/);
+    assert.match(context, /remote_output.*remote_ack/);
+    assert.match(context, /不.*轮询/);
+    assert.match(context, /ZCode.*授权.*空闲/);
 
     // Binding summary for both named and unnamed bindings.
     assert.ok(context.includes('"binding":"alpha"'));
     assert.ok(context.includes('"binding":"ws-main"'));
-    assert.ok(context.includes('"workspaceId":"ws-alpha"'));
-    assert.ok(context.includes('"workspaceId":"ws-main"'));
     assert.ok(context.includes('"connectionName":"conn"'));
     assert.ok(context.includes('"remoteRoot":"/work"'));
-    assert.ok(context.includes(JSON.stringify(alphaProfile).slice(1, -1)));
+    assert.ok(!context.includes(JSON.stringify(alphaProfile).slice(1, -1)));
 
     // Pending tasks: own session only, bounded command preview and cwd included.
     assert.ok(context.includes('job-main-own'));
@@ -332,17 +326,14 @@ it('collects multi-binding pending tasks, inbox registrations and completion eve
     assert.ok(!context.includes('hidden inbox intent'));
 
     // Completion events: unconfirmed statuses included, confirmed/other session hidden.
-    assert.ok(context.includes(pendingEvent.eventId));
+    assert.ok(!context.includes(pendingEvent.eventId));
     assert.ok(context.includes('job-alpha-event'));
     assert.ok(context.includes('alpha event intent'));
     assert.ok(context.includes('"state":"exited"'));
     assert.ok(context.includes('"exitCode":2'));
     assert.ok(context.includes('failed check'));
-    assert.ok(context.includes('"completedAt":'));
     assert.ok(context.includes('"durationMs":1000'));
-    assert.ok(context.includes('"status":"pending"'));
     assert.ok(context.includes('job-alpha-deferred'));
-    assert.ok(context.includes('"status":"deferred"'));
     assert.ok(context.includes('job-alpha-delivered'));
     assert.ok(context.includes('job-main-event'));
     assert.ok(context.includes('"state":"cancelled"'));
@@ -355,8 +346,6 @@ it('collects multi-binding pending tasks, inbox registrations and completion eve
     for (const secret of ['fixture-only', 'must-not-leak-env', 'SECRET_TOKEN']) {
       assert.ok(!context.includes(secret), `context must not leak ${secret}`);
     }
-    assert.equal(context.split(JSON.stringify(alphaProfile).slice(1, -1)).length - 1, 1,
-      'event summaries do not repeat profilePath');
 
     // Service was ensured and reported as running.
     assert.match(context, /共享等待服务：运行中/);
@@ -365,7 +354,7 @@ it('collects multi-binding pending tasks, inbox registrations and completion eve
     const status = await getWaitServiceStatus({ stateDir });
     assert.equal(status.running, true);
     assert.equal(status.service.serviceId, registry.serviceId);
-    assert.ok(context.includes(registry.serviceId), 'context reports the running service id');
+    assert.ok(!context.includes(registry.serviceId), 'service id is diagnostic only');
     assert.equal(countServiceHosts(stateDir), 1, 'one shared service instance handles all bindings');
     await assert.rejects(access(join(root, '.zcode')), { code: 'ENOENT' });
     await stopService(stateDir);
@@ -386,6 +375,9 @@ it('bounds many pending tasks and tells the model to query remote_pending', asyn
     const run = runHook('user-prompt-submit', { input: promptInput(root), env, timeoutMs: 20000 });
     const context = assertPromptOutput(run, 'many tasks');
     assert.ok(Buffer.byteLength(context, 'utf8') <= MAX_CONTEXT_BYTES);
+    assert.match(context, /remote_status.*终态.*退出码.*截断.*按需.*remote_output.*处理.*后.*remote_ack/);
+    assert.match(context, /不.*轮询/);
+    assert.doesNotMatch(context, /remote_wait/);
     assert.match(context, /未确认任务（25 个）/);
     assert.match(context, /其余 15 个未确认任务/);
     assert.match(context, /还有更多.*remote_pending/);
@@ -412,7 +404,6 @@ it('bounds many completion events and points at service list tooling', async () 
     assert.match(context, /待处理完成事件（25 个/);
     assert.match(context, /其余 15 个完成事件/);
     assert.match(context, /remote_service action=list/);
-    assert.match(context, /ssh-mcp-job service list/);
     const listed = context.match(/"jobId":"job-ev-\d+"/g) ?? [];
     assert.ok(listed.length === 10, `listed ${listed.length} events`);
     await stopService(stateDir);
@@ -446,6 +437,7 @@ it('shares ten slots across bindings and registries, with failures first and no 
     const rows = context.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line));
     assert.equal(rows.length, 10);
     assert.deepEqual(ids.slice(0, 3), ['duplicate-job', 'duplicate-job', 'id-13']);
+    assert.ok(rows[2].reason?.startsWith('🚀'), 'compact completion summaries retain a reason preview');
     assert.equal(ids.filter(id => id === 'duplicate-job').length, 2);
     assert.match(context, /其余 6 个完成事件/);
     assert.ok(Buffer.byteLength(context) <= MAX_CONTEXT_BYTES);

@@ -14,6 +14,7 @@ import { RemoteAgentClient } from '../build/services/remote-agent-client.js';
 import { readTaskObservations } from '../build/services/wait-service-inbox.js';
 import { identityStateDirectory, loadWorkspaceConfig } from '../build/config/workspace.js';
 import { WaitService } from '../build/services/wait-service-server.js';
+import { WaitServiceClient } from '../build/services/wait-service-client.js';
 import { readCompletionEvents } from '../build/services/wait-service-events.js';
 import { fakeRemote, observationOptions, parseToolResult, runtimeFactory, startLocalTask, taskFakePreload, waitUntil, withRoot, writeWorkspace }
   from './fixtures/wait-service-observation.mjs';
@@ -88,15 +89,81 @@ async function fixture(t, run) {
 const start = (call, command = 'sleep 60') => call('remote_bash', { intent: 'run', command });
 const ids = ({ tasks }) => tasks.map(task => task.jobId).sort();
 
+it('both v5 directories discourage habitual waits and help distinguishes host wake availability', async t => {
+  await fixture(t, async ({ connect }) => {
+    for (const host of ['codex', 'zcode']) {
+      const call = await connect(host);
+      const { tools } = await call.client.listTools();
+      const description = name => tools.find(tool => tool.name === name).description;
+      assert.match(description('remote_wait'), /once.*blocking.*start.*10s/i);
+      assert.match(description('remote_wait'), /never poll/i);
+      assert.doesNotMatch(description('remote_bash'), /remote_wait/);
+      const { guide } = await call('remote_help');
+      assert.match(guide, /remote_wait.*一次.*10 秒/);
+      assert.match(guide, /不.*轮询/);
+      assert.match(guide, host === 'codex' ? /默认.*被动/ : /授权.*空闲/);
+    }
+  });
+});
+
+it('v5 starts report observation, not a wake promise, and legacy keeps the full registration', async t => {
+  await fixture(t, async ({ connect, remote, stateDir }) => {
+    const service = new WaitService({ stateDir, processStartTime: 'test:lean-start',
+      observation: observationOptions(runtimeFactory(remote).createRuntime) });
+    try {
+      await service.start();
+      for (const host of ['codex', 'zcode']) {
+        const result = await start(await connect(host));
+        assert.deepEqual(result, { jobId: result.jobId, state: 'starting', binding: 'alpha', observing: true });
+        assert.ok(Buffer.byteLength(JSON.stringify({ ...result, jobId: 'x'.repeat(36) })) <= 160);
+      }
+      const legacy = await start(await connect('legacy'));
+      assert.ok(legacy.registration.path);
+      assert.equal(legacy.sessionId, 'shared');
+      assert.equal(legacy.intent, 'run');
+      const call = await connect('codex');
+      const live = t.mock.method(WaitServiceClient.prototype, 'registerTask', async () => ({
+        observing: false, status: 'existing-event',
+      }));
+      const done = await start(call);
+      assert.equal(done.observing, false);
+      assert.equal(done.registration.service.status, 'existing-event');
+      assert.match(done.warning, /remote_output/);
+      live.mock.mockImplementation(async () => { throw Object.assign(new Error('declined'), { code: 'REJECTED' }); });
+      const rejected = await start(call);
+      assert.equal(rejected.observing, false);
+      assert.deepEqual(rejected.registration.service, { status: 'error', code: 'REJECTED', message: 'declined' });
+      assert.match(rejected.warning, /remote_status.*do not restart/i);
+    } finally { await service.stop({ force: true }); }
+  });
+});
+
+it('v5 inbox failure preserves the original task and recovery action', async t => {
+  await fixture(t, async ({ connect, stateDir, record }) => {
+    await writeFile(stateDir, 'not a directory');
+    const result = await start(await connect('zcode'));
+    assert.equal(result.observing, false);
+    assert.equal(result.registration.code, 'INBOX_WRITE_FAILED');
+    assert.equal(result.registration.status, 'failed');
+    assert.ok(result.registration.message);
+    assert.match(result.warning, /remote_status.*do not restart/i);
+    assert.equal((await record(result.jobId)).origin.host, 'zcode');
+  });
+});
+
 it('candidate remote_bash writes the trusted host to both task and inbox without sending it to SSH', async t => {
   await fixture(t, async ({ connect, record, remote, stateDir }) => {
     for (const host of ['codex', 'zcode']) {
       const call = await connect(host);
-      const { jobId, registration, message } = await start(call);
+      const { jobId, registration, observing, warning } = await start(call);
+      assert.equal(observing, false);
       assert.equal(registration.status, 'recorded');
       assert.equal(registration.service.status, 'unavailable');
-      assert.match(message, /remote_pending/);
-      assert.doesNotMatch(message, /wakes/);
+      assert.ok(registration.service.code);
+      assert.equal(registration.path, undefined);
+      assert.equal(registration.registrationId, undefined);
+      assert.match(warning, /remote_status.*do not restart/i);
+      assert.doesNotMatch(warning, /wake|remote_wait/);
       const task = await record(jobId);
       assert.equal(task.origin?.host, host);
       assert.equal(task.sessionId, 'shared');
@@ -187,7 +254,9 @@ it('lost start receipt survives plugin exit; a late service reconciles the same 
       assert.deepEqual((await other('remote_service', { action: 'list' })).events, []);
       assert.deepEqual(ids(await other('remote_pending')), []);
       const [task] = (await again('remote_pending')).tasks;
-      assert.equal(task.eventId, event.eventId);
+      assert.equal(task.jobId, event.jobId);
+      assert.equal(task.eventId, undefined);
+      assert.equal(task.deliveryStatus, undefined);
       assert.equal(task.state, 'exited');
       await again('remote_ack', { jobId });
       assert.deepEqual(ids(await again('remote_pending')), []);

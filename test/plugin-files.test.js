@@ -73,7 +73,7 @@ async function fixture(t, exchange = async (_action, request, manager) => ({ ...
       hostSession: true,
       resolveSessionId: (_, extra) => extra._meta.session,
       discoverBindings: extra => discoverWorkspaceBindings(extra._meta.root, host),
-      loadBindingConfig: binding => loadWorkspaceConfig(binding.profilePath, host, host === 'codex' ? 'plugin' : undefined),
+      loadBindingConfig: binding => loadWorkspaceConfig(binding.profilePath, host, 'plugin'),
       resolveOrigin: config => taskOriginFor(config, host, home),
     });
     tools.push(client, server, registration);
@@ -292,4 +292,17 @@ it('interleaved SDK tools enforce real Python read ranges, conflicts, cursors an
   })));
   assert.deepEqual(results.map(result => result.rebased).sort(), [false, true]);
   assert.equal((await call(a, 'remote_read', file)).text, 'ALPHA X\nbeta needle\nGAMMA\n');
+
+  // The same SDK-to-helper path should find dependency matches only on request.
+  await linux('mkdir', [work + '/node_modules']);
+  await call(a, 'remote_write', { path: '.gitignore', create: true, text: 'node_modules/\n' });
+  await call(a, 'remote_write', { path: 'node_modules/vendor.js', create: true, text: 'vendorNeedle' });
+  for (const [tool, pattern, field] of [['remote_find', 'vendor.js', 'entries'], ['remote_search', 'vendorNeedle', 'matches']]) {
+    const filtered = await call(a, tool, { pattern });
+    assert.deepEqual(filtered[field], [], JSON.stringify(filtered));
+    assert.deepEqual((await zcode(a, tool, { pattern }))[field], []);
+    const full = await zcode(a, tool, { pattern, respectGitignore: false });
+    assert.equal(full[field]?.length, 1, JSON.stringify(full));
+    assert.match(full[field][0].path, /node_modules\/vendor\.js$/);
+  }
 });

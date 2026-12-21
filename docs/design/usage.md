@@ -13,7 +13,7 @@ Windows 上的 ZCode 和 Codex 各安装一个插件，使用同一套远端文�
 
 ### ZCode 插件（推荐主流程）
 
-ZCode 在线 Git 市场引用已发布的 ZIP，当前双宿主构建只供本地验证。不要混用同名市场或在日常账户下覆盖同版缓存。
+ZCode 在线 Git 市场引用已发布的 ZIP，Codex 使用同版完整离线包中的本地市场。不要混用同名市场或在日常账户下覆盖同版缓存。
 
 Windows x64 内网电脑请完整解压离线包到固定目录，退出 ZCode（含托盘）后双击 `ZCode-Offline.cmd`，确认安装并在新会话中调用 `remote_setup`。本地市场指向 `plugins/ssh-mcp-server/`，插件内联 JS 依赖，外层提供便携 Node。启动器只修改新进程的 PATH；若系统没有 Node，每次均从启动器打开桌面。只有开发者源码安装需要按 `plugin-skills/setup/development.md` 构建，不适合离线主机。
 
@@ -124,7 +124,7 @@ policy 组与默认值（未写的字段按默认生效）：
 | retention | confirmedTaskLogMs | 259200000（3 天，自 ack 起） |
 | retention | confirmedResultMs / unconfirmedResultMs / unknownRecordMs | 各 2592000000（30 天） |
 | retention | interruptedTransferDataMs / readTokenMs | 各 259200000（3 天） |
-| search | respectGitignore / includeHidden | false / true（.git 内部始终排除） |
+| search | respectGitignore / includeHidden | 插件 true / true，旧入口 false / true（始终排除 .git 内部） |
 | search | scanBudgetBytes / timeBudgetMs / pageSizeBytes | 536870912 / 10000 / 65536 |
 | maintenance | intervalMs / maxItemsPerRun / timeBudgetMs | 3600000 / 100 / 2000 |
 
@@ -134,7 +134,7 @@ policy 组与默认值（未写的字段按默认生效）：
 
 查找和内容搜索的时间预算都从枚举目录开始，包含过滤、扫描和等待外部搜索工具退出。ZCode 全局插件在选定绑定后最多等 25 秒，远端每页按策略值与 20 秒中的较小值执行。旧工作区仍可根据长预算延长默认 SSH 交换时限。显式 `commandTimeoutMs` 和客户端上限仍有效。
 
-收到 `SCAN_TIME_LIMIT` 时，有 `nextCursor` 就用原条件继续；若连候选清单都未建成，首次游标会从头枚举。续页仍无法推进或宿主等待到期时，缩小 `path` 后重新查询。结果页仍限制为 64 KiB；`pageSizeBytes`、`respectGitignore`、`includeHidden` 尚未从 profile 接入工具执行。
+收到 `SCAN_TIME_LIMIT` 时，有 `nextCursor` 就用原条件继续；若连候选清单都未建成，首次游标会从头枚举。续页仍无法推进或宿主等待到期时，缩小 `path` 后重新查询。结果页仍限制为 64 KiB；`pageSizeBytes` 尚未从 profile 接入工具执行。两端插件读取绑定的 `respectGitignore` 和 `includeHidden`，本次显式参数优先。
 
 手工编辑 profile 中的 policy 节同样受 schema 校验：未知字段、非正整数或布尔类型错误会让配置加载失败并明确报出字段位置。
 
@@ -213,7 +213,7 @@ node build/cli/job.js doctor --workspace D:/RemoteWork/example/.ssh-mcp-workspac
 ### 两端插件与旧工作区差异
 
 - 两端插件拒绝 `sessionId` 参数。ZCode 核对当前会话与工作区的两份请求上下文；Codex 按线程、回合、工具调用和工具名逐一配对。切换项目请开新会话，不能借用父会话。只有旧 `--workspace` 入口继续传恢复钩子提供的真实 `sessionId`。
-- ZCode 远端命令统一使用 `remote_bash`（第一参数 `intent`，第二参数 `command`）：登记并启动持久任务后立即返回 `jobId` 与 `state=starting`，不阻塞主回合，不写观察进程；共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒。处理结果后 `remote_ack`（多项 `jobIds` 批量），`remote_wait` 仅作最多 10 秒短观察。
+- ZCode 远端命令统一使用 `remote_bash`（第一参数 `intent`，第二参数 `command`）：登记并启动持久任务后立即返回 `jobId` 与 `state=starting`，不阻塞主回合，不写观察进程；共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒。处理结果后 `remote_ack`（多项 `jobIds` 批量），不要在启动后循环等待。
 - 多绑定用 `remote_bindings` 查看列表，需要选择的工具传 `binding`（绑定名或 workspaceId）；`remote_service` 只读查询服务 `status`/`list`，服务写操作只经 CLI `ssh-mcp-job service ensure|status|list|stop|reap`。
 - 插件 `Stop`/`UserPromptSubmit` hook 在有待处理任务/登记/事件/传输时 ensure 共享服务；`UserPromptSubmit` 离线注入恢复上下文（不连 SSH）；`SessionStart` 复用 `sessionStart` 开关默认关闭。
 - 传输驱动由共享服务托管（`remote_upload`/`remote_download` start 只登记返回 `preparing`），传输不进入扩展唤醒完成事件账本；处理终态后 `ack`。
@@ -341,7 +341,21 @@ node <安装目录>/build/cli/job.js transfer pending --workspace <配置文件>
 - 服务崩溃/停止后 `service reap` 清理陈旧驱动与失效登记，但不误杀存活托管驱动/服务、不删除可恢复记录（含 paused 元数据）；核对启动时间/命令行防止 PID 复用误杀。
 - 本机源/目标须处于工作区或 `allowedLocalPaths`；不自动允许 `%TEMP%`。GNU tar 的 Windows 归档路径使用 `/c/...` 等 MSYS 路径或 `--force-local`，该规则不泛化到其他 tar 实现。
 
+<a id="search-scope"></a>
+
+### 搜索与分页
+
+ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选择范围：本次 `respectGitignore` → 绑定的 `policy.search.respectGitignore` → 默认 `true`。旧入口未设置时仍按全量处理。用插件 `remote_setup` 的 `inspect` 查看绑定生效值。
+
+例如项目在 `.gitignore` 中写了 `node_modules/`，查 `{"pattern":"createClient"}` 默认跳过依赖；要连依赖一起查，传 `{"pattern":"createClient","respectGitignore":false}`。这不是按目录名硬编码的黑名单。执行器只解析工作区内的分层 `.gitignore` 规则子集，不查询 Git 索引或全局排除配置。全量也不会搜索 `.git` 内部或越过文件访问边界。隐藏文件开关 `includeHidden` 与忽略规则独立。
+
+检查 `reason`、`nextCursor` 和跳过的文件数；有后续页时用相同参数带上游标，改变过滤条件请从第一页重查。查运行能力用 `remote_workspace({ "verbose": true })`；`includeStorage` 仍单独查询空间。
+
 ### 后台任务
+
+两个插件的 `remote_bash` 返回任务编号，不代表执行完毕。`observing` 表示服务是否接管观察，不表示宿主已授权通知。先做独立工作。仅在直接依赖短任务或需要核对启动时，用原编号做一次 `remote_wait`（≤10 秒）。超时仅结束这次观察，不要连续 wait、改刷 status/pending 或重复提交命令。没有其他工作时，说明待办并让出回合；未授权通知时，下次回原会话查结果。
+
+`remote_output` 分别返回标准输出和错误流。默认优先读每条流的 `text`；二进制、非 UTF-8、字节切在字符中间或文本转义后超出回包预算时保留 Base64 `data`，空流可能省略。需要原始双流时传 `format: "base64"`。按各流 `nextOffset` 字节游标续读，不按字符数推进；`tail: true` 只取末尾。退出码以 `remote_status` 为准。
 
 <a id="codex-wake"></a>
 
@@ -361,11 +375,11 @@ node <安装目录>/build/cli/job.js transfer pending --workspace <配置文件>
 
 #### ZCode 插件
 
-- 直接调用 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId` 与 `state=starting`；主回合不被等待占用，不需要 ZCode 原生后台 Shell，也不需要 `ssh-mcp-job run` 等待器。返回中的 `registration` 显示 inbox/服务登记状态；失败 warning 不丢失 `jobId`。
+- 直接调用 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId` 与 `state=starting`；主回合不被等待占用，不需要 ZCode 原生后台 Shell，也不需要 `ssh-mcp-job run` 等待器。未能正常登记时，按返回的警告和原 `jobId` 恢复。
 - 启动调用最多等 25 秒，不限制任务运行时长。`START_NOT_SENT` 表示未发送启动请求；`START_UNCONFIRMED` 表示已发送但尚未核实，请用原 `jobId` 查 `remote_status`，不要重新运行命令。若宿主取消后没有收到编号，先查原会话的 `remote_pending`。
 - 若客户端异常退出后，任务一直为 `prepared`，先确认原任务是否仍需要执行。若要放弃，用原 `jobId` 调用 `remote_cancel`，核实状态变为 `cancelled` 后再 `remote_ack`。取消不会启动命令。
 - 升级或回退前请停止共用同一状态目录的旧 MCP、CLI 和等待服务，再统一更新。旧版本不识别禁止补发启动请求的 `dispatchGuarded` 标记。
-- `remote_wait` 仅观察状态和日志长度，不取日志正文。需要查看输出时用 `remote_output`，从你上次实际读取的位置继续；等待结束不等于日志已读。
+- `remote_wait` 不取日志正文。需要查看输出时用 `remote_output`，从你上次实际读取的位置继续；等待结束不等于日志已读。
 - 共享等待服务观察命令任务并持久化完成事件。扩展通过会话摘要确认空闲后发一条短唤醒，按宿主返回的操作编号追踪。排队、运行和等待审批期间不再发送；Stop、任务确认和超时均不能证明提醒结束。状态不明时等待下次 Prompt 恢复。
 - 全局 `UserPromptSubmit` 钩子从本机账本读取本会话的结果，按绑定和任务编号去重，失败优先、同类最新优先。完成结果、未完成任务和传输合计最多 10 条，整个提示最多 8 KiB。其余只报数量，按绑定查 `remote_pending`、`remote_service action=list` 或 `remote_transfer_pending`。若主动唤醒未附摘要，也用这些工具查询。[同会话唤醒规则](wake-single-flight.md)
 - 收到唤醒后核对状态、读取日志并处理结果，再调用 `remote_ack`；一次处理多项结果时用 `jobIds`（1–50 个编号）批量确认。`remote_pending` 可离线查看本会话未确认任务；`remote_service` 只读查看服务观察摘要。
@@ -421,8 +435,8 @@ node <安装目录>/build/cli/job.js run --workspace <配置文件> --session <�
 | 冲突 | 内容、身份或元数据变化后拒绝旧凭据；自身精确 edit 成功后核对写入结果并续期，其余写入口不自动续期。已提交写入的簿记失败报 `COMMITTED_UNCONFIRMED`（文件已写入，须重读后再操作，不得当未写入盲重试） |
 | 编码 | 文本 UTF-8/BOM，保留原 CRLF 约定、权限与组；混合换行不整体重排。其他编码按 base64 传输 |
 | 链接 | 经过符号链接的修改、多硬链接和非自有文件的替换明确不支持 |
-| 搜索 | 字面量、大小写敏感、UTF-8；Linux 按 rg → GNU grep → Python 分块搜索选择后端，三后端结果一致（#11）。默认不读 .gitignore、包含隐藏文件，.git 内部始终排除；无单文件大小排除，200 MiB 网表可搜索；每页结果 64 KiB、默认扫描预算 512 MiB / 10 秒，预算耗尽返回 partial 与可续游标 |
-| 查找 | 递归 glob 按文件名或相对路径匹配，目录分页；最多 50,000 个条目；rg 可用时用其枚举、否则 Python 遍历，结果一致（#12） |
+| 搜索 | 字面量、大小写敏感、UTF-8；Linux 按 rg → GNU grep → Python 分块搜索选择后端，三后端结果一致（#11）。插件默认按 .gitignore 过滤、包含未被忽略的隐藏文件，.git 内部始终排除；无单文件大小排除，200 MiB 网表可搜索；每页结果 64 KiB、默认扫描预算 512 MiB / 10 秒，预算耗尽返回 partial 与可续游标 |
+| 查找 | 递归 glob 按文件名或相对路径匹配，目录分页；最多 50,000 个条目；按 .gitignore 过滤时由 Python 遍历并跳过被忽略的目录；全量时优先 rg 枚举，不可用、失败或原始候选超限时回退 Python（#12） |
 | rg | VM 未安装；Shell 直接执行 rg 会按真实退出结果返回。可由用户另行提供兼容的离线 rg，不自动安装 |
 | 工具返回 | 默认有界；read 只授权实际返回片段，edit 续期不扩大到未读间隔。文件文本输出按 JSON 序列化预算限制 |
 | 命令日志 | stdout/stderr 分开持久保存。默认每任务合计 256 MiB，超限终止受管理命令并明确 OUTPUT_LIMIT；工作区额度耗尽时停止保存新日志并标注 STORAGE_LIMIT（命令继续运行） |

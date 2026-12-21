@@ -137,10 +137,8 @@ it('named bindings coexist as discoverable profiles and plugin recovery sees onl
     await assert.rejects(configureFromTool({ ...inputs[1], remoteRoot: '/changed' }), { code: 'SETUP_CONFLICT' });
     const jobs = [];
     const unprovenJobs = [];
-    const workspaceIds = [];
     for (const result of results) {
       const config = await loadWorkspaceConfig(result.profilePath);
-      workspaceIds.push(config.workspaceId);
       let assigned = 0;
       const tasks = new TaskService({ call: async (action, r) => {
         if (action === 'task_register') return { jobId: config.workspaceId + '-job-' + (++assigned), state: 'prepared' };
@@ -163,9 +161,9 @@ it('named bindings coexist as discoverable profiles and plugin recovery sees onl
     for (const job of unprovenJobs) assert.ok(!context.includes(job), 'legacy recovery needs proof of the same profile path');
     assert.doesNotMatch(context, /unproven-legacy/);
     for (const result of results) {
-      assert.ok(context.includes(JSON.stringify(result.profilePath).slice(1, -1)), 'plugin recovery lists each discovered binding profile');
+      assert.ok(!context.includes(JSON.stringify(result.profilePath).slice(1, -1)), 'recovery omits profile paths');
     }
-    for (const workspaceId of workspaceIds) assert.ok(context.includes(workspaceId));
+    for (const { binding } of discovery.bindings) assert.ok(context.includes(binding));
     assert.doesNotMatch(context, /private-other-session/);
     await assert.rejects(access(join(root, '.zcode')), { code: 'ENOENT' }, 'plugin recovery writes no project ZCode config');
     // Issue #31: configure writes no markdown; guidance lives in remote_help.

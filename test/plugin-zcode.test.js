@@ -112,6 +112,7 @@ it('one ZCode stdio serves static setup, project-specific discovery and work wit
   const visible = body(await call('remote_bindings', child));
   assert.equal(visible.defaultBinding, 'alpha');
   assert.deepEqual(visible.bindings.map(item => item.binding), ['alpha']);
+  assert.equal('profilePath' in visible.bindings[0], false);
   body(await call('remote_workspace', child, { binding: 'private' }), 'BINDING_NOT_FOUND');
   for (const action of ['inspect', 'update', 'remove']) {
     body(await call('remote_setup', child, { action, bindingName: 'private', revision: 'guess' }), 'SETUP_PROFILE_NOT_FOUND');

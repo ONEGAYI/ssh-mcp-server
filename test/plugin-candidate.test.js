@@ -37,3 +37,47 @@ it('candidate registration keeps constraints and annotations in a 21-tool host-o
   assert.equal((await call('remote_setup', { policy: { limits: { invalid: 1 } } })).isError, true);
   assert.deepEqual(seen, []);
 });
+
+it('binding selection alone does not opt an embedded toolset into the v5 response format', async () => {
+  const { registerWorkspaceToolset } = await import('../build/core/workspace-tools.js');
+  const { z } = await import('zod');
+  const schemas = new Map();
+  registerWorkspaceToolset({ registerTool(name, config) { schemas.set(name, config.inputSchema); } },
+    { bindingSchema: z.string().optional() });
+  assert.equal(schemas.get('remote_output').format, undefined);
+  assert.equal(schemas.get('remote_workspace').verbose, undefined);
+});
+
+it('v5 projects wait and output on the MCP side without leaking presentation arguments into SSH', async () => {
+  const { registerWorkspaceToolset } = await import('../build/core/workspace-tools.js');
+  const { z } = await import('zod');
+  const handlers = new Map();
+  const calls = [];
+  const origin = { host: 'codex', bindingKey: 'a'.repeat(64), environmentId: 'b'.repeat(64) };
+  const jobId = 'task-1';
+  const chunk = { data: 'aGkK', startOffset: 0, nextOffset: 3, hasMore: false, totalBytes: 3 };
+  const runtime = {
+    tasks: {
+      record: async () => ({ sessionId: 'owner', origin }),
+      wait: async () => ({ task: { jobId, state: 'running' }, timedOut: true, stdoutOffset: 3, stderrOffset: 0 }),
+    },
+    remote: { async call(action, args) {
+      calls.push({ action, args });
+      return { jobId, state: 'running', terminal: false, stdout: chunk, stderr: { ...chunk, data: '', nextOffset: 0, totalBytes: 0 } };
+    } },
+  };
+  registerWorkspaceToolset({ registerTool(name, config, handler) { handlers.set(name, handler); } }, {
+    hostSession: true, bindingSchema: z.string().optional(),
+    resolveSessionId: () => 'owner',
+    resolveContext: async () => ({ runtime, origin, maintain() {} }),
+  });
+  async function call(name, args) {
+    const reply = await handlers.get(name)(args, {});
+    assert.ok(!reply.isError, reply.content[0].text);
+    return JSON.parse(reply.content[0].text);
+  }
+  assert.ok((await call('remote_wait', { jobId })).nextAction);
+  assert.equal((await call('remote_output', { jobId })).stdout.text, 'hi\n');
+  assert.equal((await call('remote_output', { jobId, format: 'base64' })).stdout.data, 'aGkK');
+  assert.deepEqual(calls, Array(2).fill({ action: 'output', args: { jobId } }));
+});
