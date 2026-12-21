@@ -375,6 +375,9 @@ it('bounds many pending tasks and tells the model to query remote_pending', asyn
     const run = runHook('user-prompt-submit', { input: promptInput(root), env, timeoutMs: 20000 });
     const context = assertPromptOutput(run, 'many tasks');
     assert.ok(Buffer.byteLength(context, 'utf8') <= MAX_CONTEXT_BYTES);
+    assert.match(context, /remote_status.*终态.*退出码.*截断.*按需.*remote_output.*处理.*后.*remote_ack/);
+    assert.match(context, /不.*轮询/);
+    assert.doesNotMatch(context, /remote_wait/);
     assert.match(context, /未确认任务（25 个）/);
     assert.match(context, /其余 15 个未确认任务/);
     assert.match(context, /还有更多.*remote_pending/);
