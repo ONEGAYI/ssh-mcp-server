@@ -445,6 +445,26 @@ class RemoteDiscoveryTest(unittest.TestCase):
 
     # --- filters ----------------------------------------------------------------
 
+    def test_ignore_bom_in_root_and_nested_rules(self):
+        self.write('.gitignore', '\ufeffnode_modules/\n')
+        self.write('pkg/.gitignore', '\ufeffdist/\n')
+        for name in ['node_modules/dep.js', 'pkg/dist/dep.js', 'pkg/keep.js']:
+            self.write(name, NEEDLE)
+        for op, pattern, field in [('file_find', '*.js', 'entries'), ('file_search', NEEDLE, 'matches')]:
+            with self.subTest(op=op):
+                page = self.call(op, dict(path='.', pattern=pattern, respectGitignore=True))['result']
+                self.assertEqual([row['path'] for row in page[field]], ['pkg/keep.js'])
+
+    def test_explicit_hidden_search_roots_respect_include_hidden(self):
+        self.write('pkg/.cache/sub/a.js', NEEDLE)
+        self.write('pkg/.hidden.js', NEEDLE)
+        for op, pattern, field in [('file_find', '*', 'entries'), ('file_search', NEEDLE, 'matches')]:
+            for path in ['pkg/.cache', 'pkg/.cache/sub', 'pkg/.hidden.js']:
+                for backend in ['rg+grep', 'none']:
+                    with self.subTest(op=op, path=path, backend=backend):
+                        args = dict(path=path, pattern=pattern, includeHidden=False, respectGitignore=False)
+                        self.assertEqual(self.call(op, args, backend)['result'][field], [])
+
     def test_gitignore_escaped_globs_match_literals_not_wildcards(self):
         self.write('.gitignore', r'\[draft\].js' + '\n' + r'file\?.js' + '\n' + r'star\*.js' + '\n')
         for name in ['[draft].js', 'd.js', 'file?.js', 'file1.js', 'star*.js', 'star2.js']:

@@ -13,7 +13,7 @@ Windows 上的 ZCode 和 Codex 各安装一个插件，使用同一套远端文�
 
 ### ZCode 插件（推荐主流程）
 
-ZCode 在线 Git 市场引用已发布的 ZIP，当前双宿主构建只供本地验证。不要混用同名市场或在日常账户下覆盖同版缓存。
+ZCode 在线 Git 市场引用已发布的 ZIP，Codex 使用同版完整离线包中的本地市场。不要混用同名市场或在日常账户下覆盖同版缓存。
 
 Windows x64 内网电脑请完整解压离线包到固定目录，退出 ZCode（含托盘）后双击 `ZCode-Offline.cmd`，确认安装并在新会话中调用 `remote_setup`。本地市场指向 `plugins/ssh-mcp-server/`，插件内联 JS 依赖，外层提供便携 Node。启动器只修改新进程的 PATH；若系统没有 Node，每次均从启动器打开桌面。只有开发者源码安装需要按 `plugin-skills/setup/development.md` 构建，不适合离线主机。
 
@@ -355,7 +355,7 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 
 两个插件的 `remote_bash` 返回任务编号，不代表执行完毕。`observing` 表示服务是否接管观察，不表示宿主已授权通知。先做独立工作。仅在直接依赖短任务或需要核对启动时，用原编号做一次 `remote_wait`（≤10 秒）。超时仅结束这次观察，不要连续 wait、改刷 status/pending 或重复提交命令。没有其他工作时，说明待办并让出回合；未授权通知时，下次回原会话查结果。
 
-`remote_output` 分别返回标准输出和错误流。默认优先读每条流的 `text`；二进制、非 UTF-8 或字节切在字符中间时保留 Base64 `data`，空流可能省略。需要原始双流时传 `format: "base64"`。按各流 `nextOffset` 字节游标续读，不按字符数推进；`tail: true` 只取末尾。退出码以 `remote_status` 为准。
+`remote_output` 分别返回标准输出和错误流。默认优先读每条流的 `text`；二进制、非 UTF-8、字节切在字符中间或文本转义后超出回包预算时保留 Base64 `data`，空流可能省略。需要原始双流时传 `format: "base64"`。按各流 `nextOffset` 字节游标续读，不按字符数推进；`tail: true` 只取末尾。退出码以 `remote_status` 为准。
 
 <a id="codex-wake"></a>
 

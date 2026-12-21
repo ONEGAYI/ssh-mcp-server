@@ -59,6 +59,8 @@ export interface WorkspaceToolActionArgs {
 }
 
 export interface WorkspaceToolsetOptions {
+  /** Only the v5 plugins opt into the host-scoped wire format. */
+  hostSession?: boolean;
   guide: string;
   /** Omitted for host-only identity; legacy callers keep their existing schema. */
   sessionIdSchema?: z.ZodTypeAny;
@@ -105,8 +107,7 @@ export function toolFailure(error: unknown, input: Record<string, any> = {}) {
 
 /** Shared workspace tool wiring for the legacy single-profile server and the plugin-global server. */
 export function registerWorkspaceToolset(server: ToolRegistrar, options: WorkspaceToolsetOptions): void {
-  // Only host-scoped plugins infer session identity. The v4 directory and wire format stay frozen.
-  const plugin = !!options.bindingSchema && !options.sessionIdSchema;
+  const plugin = options.hostSession === true;
   if (options.registerHelp !== false) {
     server.registerTool("remote_help", {
       description: options.helpDescription ?? "Binding usage guide: files, command tasks, transfers and recovery. Read when workflow rules are unclear. Local-only, including while SSH is down.",

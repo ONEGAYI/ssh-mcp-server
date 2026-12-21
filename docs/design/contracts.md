@@ -109,7 +109,7 @@ policy 配置节 schema 与规格默认值：limits（本机/远端每工作区�
 
 ### 搜索忽略规则（2026-09-13 已实施，票据 #11）
 
-- `remote_search` 默认不按 `.gitignore` 排除候选文件（`respectGitignore=false`），保留搜索生成网表等被 Git 忽略内容的能力；显式传 `respectGitignore=true` 才启用层级 `.gitignore` 过滤。语义子集（纯标准库自写）：否定规则、目录规则（尾 `/`）、转义（`\#`、`\!`、`\ `）、锚定与 basename 模式、嵌套 `.gitignore` 深层覆盖浅层、被忽略父目录不能通过否定重新包含子文件。不读全局 ignore 或其他 `.ignore` 文件。
+- ZCode / Codex v5.1 插件的 `remote_search` 和 `remote_find` 默认按层级 `.gitignore` 过滤（支持 UTF-8 BOM），旧入口默认不启用。单次 `respectGitignore` 优先于插件绑定的 `policy.search.respectGitignore`，显式 `false` 可搜索被忽略的生成网表等内容。语义子集（纯标准库自写）：否定规则、目录规则（尾 `/`）、转义（`\#`、`\!`、`\ `）、锚定与 basename 模式、嵌套 `.gitignore` 深层覆盖浅层、被忽略父目录不能通过否定重新包含子文件。不读全局 ignore 或其他 `.ignore` 文件。
 - 默认包含点开头的文件和目录（`includeHidden=true`），可显式关闭；`.git/` 内部始终排除——递归枚举剪枝，显式指定 `.git` 内路径也拒绝（`PATH_NOT_ALLOWED`）。隐藏按名称点前缀定义。
 - 三个后端共用同一候选筛选器（同一排序后的文件列表），后端选择不能隐式改变过滤结果。
 - 本项不解除路径访问限制、二进制处理和结果预算。
@@ -126,14 +126,15 @@ policy 配置节 schema 与规格默认值：limits（本机/远端每工作区�
   - **大小文件路径**：≥1 MiB 的文件走外部后端；更小的文件直接用内建扫描（避免每文件 fork 开销）。`engine` 字段报告本页实际使用的后端；外部后端全部失败时如实报告 `python-literal`。
   - **崩溃不当无匹配**：外部进程退出码 >1 或被信号杀死时，撤销该文件已产出命中、当页计数 `fallbackFiles+1`、文件改用内建扫描重扫；连续 3 个文件失败后本页剩余文件全部内建。
   - **跳过摘要**：NUL 字节或 UTF-8 解码失败的文件计入 `skippedFiles`（`skippedDetail` 分 binary/encoding/io），不静默消失。超过 8 MiB 无换行的超长行按 1 MiB 片段加 `len(pattern)-1` 字节重叠报告，跨片段匹配不遗漏（重叠区命中极罕见地可能重复报告，行标记 `lineTruncated`）。
+- 插件普通完成页可省略 `engine`、零计数和空游标；截断原因和续页游标仍保留。`remote_workspace` 传 `verbose: true` 可查看完整能力。
 - 能力上报：`file_workspace` 的 `capabilities.searchEngine` 报最高可用后端，`searchBackends` 报有序可用列表（`python-literal` 恒在），`findEngine`/`findBackends` 报文件名查找后端（见下节），`gitignoreSearch: true`，并附默认扫描预算字段。
 
 ### 文件名查找后端与过滤（2026-09-13 已实施，票据 #12）
 
-- **后端选择**：`remote_find` 的枚举按可用性取 rg → Python 遍历；**grep 不用于文件名枚举**（仅有 grep 的主机走 `python-walk` 且不调用 grep）。rg 存在时以 argv 列表执行 `rg --files --hidden --no-ignore --no-messages -0 -- <root>`：`--hidden`/`--no-ignore` 关闭 rg 自身的隐藏与忽略默认行为（公共筛选器是唯一裁决者），根路径作为单个参数传递、NUL 分隔增量读取，扫描时限与候选硬顶约束该进程。
-- **结果不依赖后端**：rg 只提供文件条目；目录、符号链接等条目由 Python 骨架遍历（同一筛选规则、跳过普通文件）补齐，两路归并为一条全局按路径排序的流并去重。rg 崩溃或无法启动时本页回退纯 Python 遍历（不能冒充空树），`engine` 如实报本页实际使用的 `ripgrep-files` 或 `python-walk`。骨架遍历惰性产出（每目录排序的 k 路归并），预算中断留下的必然是真排序前缀。
+- **后端选择**：`remote_find` 启用忽略规则时用 Python 逐目录剪枝，否则按可用性取 rg → Python 遍历；**grep 不用于文件名枚举**（仅有 grep 的主机走 `python-walk` 且不调用 grep）。rg 存在时以 argv 列表执行 `rg --files --hidden --no-ignore --glob '!.git' --no-messages -0 -- <root>`：`--hidden`/`--no-ignore` 关闭 rg 自身的隐藏与忽略默认行为（公共筛选器是唯一裁决者），根路径作为单个参数传递、NUL 分隔增量读取，扫描时限与候选硬顶约束该进程。
+- **结果不依赖后端**：rg 只提供文件条目；目录、符号链接等条目由 Python 骨架遍历（同一筛选规则、跳过普通文件）补齐，两路归并为一条全局按路径排序的流并去重。rg 崩溃、无法启动或原始候选数超限时，本页回退纯 Python 遍历并按可见条目核对上限（不能冒充空树），`engine` 如实报本页实际使用的 `ripgrep-files` 或 `python-walk`。骨架遍历惰性产出（每目录排序的 k 路归并），预算中断留下的必然是真排序前缀。
 - **glob 契约保持**：模式继续按 basename 或相对路径 `fnmatch` 匹配，条目仍为 `{path, type, size}`，顺序仍为全局路径排序；`file_list` 既有行为不变（非递归、摘要游标、无 engine 字段）。
-- **过滤对齐 search**：`includeHidden` 默认 true、`respectGitignore` 默认 false，语义与 `remote_search` 完全同一（层级 .gitignore、被忽略父目录不能复活子文件、嵌套否定）；`.git` 内部始终排除，显式指定 `.git` 内路径拒绝 `PATH_NOT_ALLOWED`。
+- **过滤对齐 search**：`includeHidden` 默认 true、`respectGitignore` 按入口取上述默认值，语义与 `remote_search` 完全同一（层级 .gitignore、被忽略父目录不能复活子文件、嵌套否定）；`.git` 内部始终排除，显式指定 `.git` 内路径拒绝 `PATH_NOT_ALLOWED`。
 - **分页与预算**：复用 #11 机制——`limit` 与每页 64 KiB 结果预算（`RESULT_LIMIT`）；`scanBudgetBytes` 按本页新考虑候选的路径字节记账（已返回条目续页跳过不计费，保证小预算也能推进），时间预算约束枚举（rg 读取与遍历共用时限）；预算耗尽返回 `truncated`、`reason`（`SCAN_BYTE_LIMIT`/`SCAN_TIME_LIMIT`）与可续游标，从最后考虑的候选之后继续，不重扫已返回条目；枚举阶段（含 rg `--files` 读取）耗尽同样返回 partial 与重启游标，不冒充 HELPER_ERROR；**续页在"跳过已返回候选"阶段就耗尽时间预算（游标零推进，重试必在同一位置再超时）时返回明确的 `SCAN_TIME_LIMIT` 错误**，指引缩小目录而非同游标 partial；枚举自然完成才报告 `totalEntries`（partial 页为 null，不冒充完整计数）。50000 候选硬顶（`SCAN_LIMIT`）保留。
 - **游标**：绑定工作区、会话、根路径、模式、隐藏/忽略开关与预算参数；查询变化返回 `STALE_CURSOR`。目录枚举是尽力快照（规格 5.2），翻页期间目录增删不触发检测，需要新查询。
 
@@ -251,6 +252,8 @@ MCP 提供查询、列举、读日志、短时等待和取消能力。若另行�
 ### 日志与大输出
 
  stdout 与 stderr 在非 PTY 模式下分开保存和读取，各自拥有稳定字节游标；不能假定两路记录给出严格总时间顺序。读取返回内容、下一游标、当前是否到尾、任务是否结束及截断状态。
+
+插件 `remote_output` 优先返回 UTF-8 `text`，原点空流可省略；二进制、跨字符页或文本转义将使 JSON 超限时保留 Base64 `data`。显式 `format: "base64"` 返回原双流，游标始终按字节计算。退出码和日志截断以 `remote_status` 为准。
 
 工具返回默认最多 64 KiB，可配置但必须有硬上限。返回上限不直接终止任务。远端存储上限独立配置；不得静默丢弃日志。首版默认每任务日志合计上限 256 MiB，达到上限后请求停止受管理任务并报告 `OUTPUT_LIMIT`；写入前按剩余额度裁剪，结果明确标注日志截断。
 

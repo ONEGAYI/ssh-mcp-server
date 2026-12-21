@@ -11,6 +11,7 @@ import { WaitService } from '../build/services/wait-service-server.js';
 import { connectWaitService } from '../build/services/wait-service-client.js';
 import { loadWorkspaceConfig, identityStateDirectory } from '../build/config/workspace.js';
 import { FileService } from '../build/services/file-service.js';
+import { payloadView } from '../build/core/payload-view.js';
 import { TransferService } from '../build/services/transfer-service.js';
 import { taskOriginFor } from '../build/services/task-origin.js';
 import { TaskService } from '../build/services/task-service.js';
@@ -396,6 +397,12 @@ it('plugin transfers keep paused and cancelling follow-ups in-session; legacy ca
   for (const service of [legacy, plugin]) {
     const started = await service.start('shared', 'download', { path: 'source', localPath: 'target' });
     const { transferId } = started;
+    if (service === plugin) {
+      const active = { ...started, driverRunning: true, resumeRequired: false };
+      assert.equal(payloadView('remote_download', active, {}).message, undefined);
+      const note = { ...active, message: 'Check the receiver' };
+      assert.deepEqual(payloadView('remote_download', note, {}), note);
+    }
     await writeFile(join(h.transferDir(transferId), 'driver.json'), JSON.stringify({ error: { phase: 'transfer-state' } }));
     const resumed = await service.resume('shared', transferId);
     const cancelled = await service.cancel('shared', transferId);

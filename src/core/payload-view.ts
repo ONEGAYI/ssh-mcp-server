@@ -1,3 +1,5 @@
+import { pluginTransferNotice, transferStateNotice } from "../services/transfer-service.js";
+
 type Payload = Record<string, unknown>;
 
 function isPayload(value: unknown): value is Payload {
@@ -21,7 +23,9 @@ function outputView(value: Payload): Payload {
     if (/[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/.test(text) || Buffer.from(text).toString("base64") !== data) continue;
     result[stream] = { text, ...cursor };
   }
-  return result;
+  // Escaped control characters can cost six JSON bytes each. The original
+  // two 16,000-byte pages fit even in Base64; never truncate a byte cursor.
+  return Buffer.byteLength(JSON.stringify(result)) <= 64 * 1024 ? result : value;
 }
 
 function discoveryView(value: Payload): Payload {
@@ -58,8 +62,8 @@ function transferView(name: string, value: Payload): Payload {
   const { diagnosticLog, ...result } = value;
   // Only suppress known boilerplate. Resume/cancel and exceptional snapshots
   // may carry instructions even without an error code.
-  if (result.message === `The transfer stopped in state ${value.state}`
-      || result.message === `Durably registered locally; check ${name} action=status in this session and resume this transferId if required`) {
+  if (result.message === transferStateNotice(String(value.state))
+      || result.message === pluginTransferNotice(name)) {
     delete result.message;
   }
   return result;
@@ -104,13 +108,6 @@ export function payloadView(name: string, value: unknown, input: Record<string, 
       if (result.newline === "LF" || result.newline === null) delete result.newline;
       if (result.nextOffset === null) delete result.nextOffset;
       return result;
-    }
-    case "remote_edit": {
-      const { editResults, ...summary } = value;
-      if (value.written === true && value.rereadRequired === false && value.rebased === false
-          && value.editsApplied === 1 && Array.isArray(editResults) && editResults.length === 1
-          && editResults[0]?.scope === "file" && editResults[0].rangesTruncated === false) return summary;
-      return value;
     }
     default: return value;
   }

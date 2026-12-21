@@ -38,6 +38,16 @@ it('candidate registration keeps constraints and annotations in a 21-tool host-o
   assert.deepEqual(seen, []);
 });
 
+it('binding selection alone does not opt an embedded toolset into the v5 response format', async () => {
+  const { registerWorkspaceToolset } = await import('../build/core/workspace-tools.js');
+  const { z } = await import('zod');
+  const schemas = new Map();
+  registerWorkspaceToolset({ registerTool(name, config) { schemas.set(name, config.inputSchema); } },
+    { bindingSchema: z.string().optional() });
+  assert.equal(schemas.get('remote_output').format, undefined);
+  assert.equal(schemas.get('remote_workspace').verbose, undefined);
+});
+
 it('v5 projects wait and output on the MCP side without leaking presentation arguments into SSH', async () => {
   const { registerWorkspaceToolset } = await import('../build/core/workspace-tools.js');
   const { z } = await import('zod');
@@ -57,7 +67,7 @@ it('v5 projects wait and output on the MCP side without leaking presentation arg
     } },
   };
   registerWorkspaceToolset({ registerTool(name, config, handler) { handlers.set(name, handler); } }, {
-    bindingSchema: z.string().optional(),
+    hostSession: true, bindingSchema: z.string().optional(),
     resolveSessionId: () => 'owner',
     resolveContext: async () => ({ runtime, origin, maintain() {} }),
   });

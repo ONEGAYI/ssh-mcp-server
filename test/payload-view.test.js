@@ -16,6 +16,17 @@ test('output exposes UTF-8 without a second copy or invented exit code; counts b
   assert.equal(stdout.data, '5LitCg==');
 });
 
+test('escaped log text must fit the 64 KiB wire budget without losing either stream', () => {
+  const bytes = Buffer.from('\x1b[0m'.repeat(4000));
+  const chunk = { ...empty, data: bytes.toString('base64'), nextOffset: bytes.length, totalBytes: bytes.length };
+  const output = payloadView('remote_output', { jobId, state: 'running', stdout: chunk, stderr: chunk }, {});
+  assert.ok(Buffer.byteLength(JSON.stringify(output)) <= 65536);
+  for (const stream of [output.stdout, output.stderr]) {
+    assert.deepEqual(stream.text == null ? Buffer.from(stream.data, 'base64') : Buffer.from(stream.text), bytes);
+    assert.equal(stream.nextOffset, bytes.length);
+  }
+});
+
 test('output keeps each raw binary, invalid or split UTF-8 page intact, including tail and EOF cursors', () => {
   const stderr = { data: '77u/eA==', startOffset: 3, nextOffset: 7, totalBytes: 7, hasMore: false };
   for (const [data, startOffset, nextOffset, totalBytes] of [
@@ -45,12 +56,12 @@ test('read removes ordinary formatting metadata, not credentials, byte and line 
   assert.deepEqual(payloadView('remote_read', binary, { encoding: 'base64' }), binary);
 });
 
-test('edit summarizes a simple replacement only; scoped, rebased and committed-but-reread receipts stay explicit', () => {
+test('edit preserves exact ranges for simple, scoped, rebased and committed-but-reread receipts', () => {
   const fields = { path: '/r/f', written: true, bytesWritten: 1, beforeVersion: 'm1', version: 'm2',
     editsApplied: 1, readToken: 't', complete: true, concurrentReplayAvailable: true, rereadRequired: false, rebased: false };
   const item = { scope: 'file', replacementsApplied: 1, ranges: [[0, 1]], rangesTruncated: false };
   const basic = { ...fields, editResults: [item] };
-  assert.deepEqual(payloadView('remote_edit', basic, {}), fields);
+  assert.deepEqual(payloadView('remote_edit', basic, {}), basic);
   for (const patch of [
     { editResults: [{ ...item, scope: 'readRanges' }] }, { editResults: [{ ...item, rangesTruncated: true }] },
     { editsApplied: 2, editResults: [item, item] }, { rebased: true },

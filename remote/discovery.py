@@ -171,7 +171,7 @@ class IgnoreLayers:
         ignore_file = directory / '.gitignore'
         try:
             if stat.S_ISREG(ignore_file.lstat().st_mode):
-                with ignore_file.open(encoding='utf8', errors='ignore') as lines:
+                with ignore_file.open(encoding='utf-8-sig', errors='ignore') as lines:
                     rules = parse_gitignore(lines, budget)
         except OSError:
             rules = []
@@ -216,6 +216,14 @@ def capped_paths(stream):
         yield path
 
 
+def hidden_search_root(service, root):
+    # Ignore dots in the workspace's own path, but not in a requested subtree.
+    if root == service.workspace:
+        return False
+    parts = root.relative_to(service.workspace).parts if service.workspace in root.parents else (root.name,)
+    return any(part.startswith('.') for part in parts)
+
+
 def stream_paths(service, root, include_hidden=True, respect_gitignore=False,
                  skip_files=False, budget=None, recursive=True):
     """Lazily yield filtered candidates in globally sorted order (issue #12).
@@ -225,6 +233,8 @@ def stream_paths(service, root, include_hidden=True, respect_gitignore=False,
     nested .gitignore cannot affect siblings. skip_files drops regular files
     when rg already enumerated them.
     """
+    if not include_hidden and hidden_search_root(service, root):
+        return
     ignore = IgnoreLayers() if respect_gitignore else None
     prefix = ignore.ancestors(service, root, budget) if ignore else []
     if prefix is None:
@@ -1070,7 +1080,8 @@ def file_find(service, root, request):
     budget = page_budget(request, budget_bytes, budget_seconds)
     # rg --no-ignore would enumerate entire ignored trees (e.g. dependencies)
     # against the candidate cap before the common filter could prune them.
-    rg_binary = None if respect_gitignore else shutil.which('rg')
+    prune_root = not include_hidden and hidden_search_root(service, root)
+    rg_binary = None if respect_gitignore or prune_root else shutil.which('rg')
     stream = None
     engine = 'python-walk'
     if rg_binary is not None:
