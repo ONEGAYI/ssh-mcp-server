@@ -57,6 +57,12 @@ export class FileService {
       throw new RemoteAgentError("INVALID_CONFIG", `policy.search.${issue.path.join(".")}: ${issue.message}`);
     }
     const { scanBudgetBytes, timeBudgetMs } = budget.data;
+    // Only v5 requests carry an origin. Older ZCode also supplies a signal,
+    // but like fixed profiles it keeps the remote helper's filter defaults.
+    if (this.origin) {
+      scoped.respectGitignore ??= policy.search.respectGitignore;
+      scoped.includeHidden ??= policy.search.includeHidden;
+    }
     if (signal) {
       signal.throwIfAborted();
       const timeoutMs = Math.min(connection.commandTimeoutMs ?? PLUGIN_DISCOVERY_TIMEOUT_MS, PLUGIN_DISCOVERY_TIMEOUT_MS);

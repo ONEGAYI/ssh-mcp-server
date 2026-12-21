@@ -161,7 +161,7 @@ export async function loadWorkspaceConfig(profilePath: string, client?: Workspac
     directoryScope: profile.directoryScope ?? "restricted",
     localStateDir: profile.localStateDir ? resolve(dirname(absolute), profile.localStateDir) : join(homedir(), ".ssh-mcp-agent"),
     localRoot: profile.localRoot ? resolve(dirname(absolute), profile.localRoot) : dirname(absolute),
-    policy: resolvePolicy(profile.policy),
+    policy: resolvePolicy(profile.policy, mode === "plugin" ? mode : undefined),
     clients,
     sessionStart: { ...sessionStartDefaults, ...profile.sessionStart },
   };

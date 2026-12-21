@@ -445,6 +445,88 @@ class RemoteDiscoveryTest(unittest.TestCase):
 
     # --- filters ----------------------------------------------------------------
 
+    def test_gitignore_subtree_pages_inherit_ancestors_and_isolate_siblings(self):
+        sys.path.insert(0, str(HELPER.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import discovery
+        from common import AgentError
+        from files import FileService
+
+        self.write('.gitignore', '/pkg/node_modules/\n*.gen.js\n/pkg/root.js\n')
+        self.write('pkg/.gitignore', '!keep.gen.js\n')
+        self.write('pkg/a/.gitignore', 'later.js\n')
+        ignored = ['pkg/node_modules/dep.js', 'pkg/root.js', 'pkg/skip.gen.js', 'pkg/a/later.js']
+        kept = ['pkg/later.js', 'pkg/keep.gen.js', 'pkg/example/node_modules/dep.js']
+        for name in ignored + kept + ['pkg/.dot.js', 'pkg/.git/private.js']:
+            self.write(name, NEEDLE + '\n')
+        state = self.root / 'state'
+        state.mkdir()
+        service = FileService(state, str(self.work), 'session-one')
+
+        # Simulate an installed but unavailable external engine. With ignore
+        # filtering the walker must prune before rg can collect ignored files.
+        with mock.patch.object(discovery.shutil, 'which', return_value='rg'), \
+                mock.patch.object(discovery, 'rg_list', side_effect=discovery.BackendFailure) as rg:
+            for action, pattern, key in [('file_search', NEEDLE, 'matches'), ('file_find', '*.js', 'entries')]:
+                with self.subTest(action=action):
+                    request = dict(path='pkg', pattern=pattern, limit=1, respectGitignore=True, includeHidden=False)
+                    page = discovery.discover(service, action, request)
+                    self.assertEqual(page.get('reason'), 'RESULT_LIMIT')
+                    with self.assertRaises(AgentError) as stale:
+                        discovery.discover(service, action, dict(request, respectGitignore=False, cursor=page['nextCursor']))
+                    self.assertEqual(stale.exception.code, 'STALE_CURSOR')
+                    paths = []
+                    for _ in range(len(kept) + 1):
+                        paths.extend(Path(item['path']).as_posix() for item in page[key])
+                        if not page['nextCursor']:
+                            break
+                        page = discovery.discover(service, action, dict(request, cursor=page['nextCursor']))
+                    self.assertFalse(page['truncated'])
+                    self.assertEqual(paths, sorted(kept))
+                    for path in ['pkg/node_modules', 'pkg/node_modules/dep.js', 'pkg/root.js']:
+                        self.assertEqual(discovery.discover(service, action, dict(request, path=path))[key], [])
+                    rg.assert_not_called()
+                    full = discovery.discover(service, action, dict(request, limit=100, respectGitignore=False))
+                    self.assertEqual(sorted(Path(item['path']).as_posix() for item in full[key]), sorted(kept + ignored))
+                    if action == 'file_find':
+                        rg.assert_called_once()
+                        self.assertEqual(full['engine'], 'python-walk')
+
+    def test_gitignore_never_reads_above_allowed_root(self):
+        sys.path.insert(0, str(HELPER.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import discovery
+        from files import FileService
+
+        self.write('.gitignore', '*.js\n')
+        self.write('pkg/.gitignore', 'excluded.js\n')
+        self.write('pkg/src/kept.js', NEEDLE)
+        self.write('pkg/src/excluded.js', NEEDLE)
+        state = self.root / 'state'
+        state.mkdir()
+        service = FileService(state, str(self.work), 'session-one', [str(self.work / 'pkg')])
+        for action, key, pattern in [('file_search', 'matches', NEEDLE), ('file_find', 'entries', '*.js')]:
+            page = discovery.discover(service, action, dict(path='pkg/src', pattern=pattern, respectGitignore=True))
+            self.assertEqual([Path(item['path']).name for item in page[key]], ['kept.js'])
+
+    def test_gitignore_trailing_globstar_allows_reincluding_direct_children(self):
+        sys.path.insert(0, str(HELPER.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import discovery
+        from files import FileService
+
+        self.write('.gitignore', '**/out/**\n!**/out/keep.js\n')
+        self.write('src/out/keep.js', NEEDLE)
+        self.write('src/out/generated.js', NEEDLE)
+        self.write('out/keep.js', NEEDLE)
+        self.write('out/deep/keep.js', NEEDLE)
+        state = self.root / 'state'
+        state.mkdir()
+        service = FileService(state, str(self.work), 'session-one')
+        for action, key, pattern in [('file_search', 'matches', NEEDLE), ('file_find', 'entries', '*.js')]:
+            page = discovery.discover(service, action, dict(pattern=pattern, respectGitignore=True))
+            self.assertEqual([Path(item['path']).as_posix() for item in page[key]], ['out/keep.js', 'src/out/keep.js'])
+
     def test_gitignore_semantics_when_explicitly_enabled(self):
         self.write('logs/keep.log', 'keep {}\n'.format(NEEDLE))
         self.write('logs/skip.log', 'skip {}\n'.format(NEEDLE))
