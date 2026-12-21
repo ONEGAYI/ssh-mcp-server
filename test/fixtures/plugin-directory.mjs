@@ -20,6 +20,15 @@ export function assertPluginDirectory(tools, t, host) {
       expected.properties.action.enum.push('migrate_codex');
       expected.properties.migration = { type: 'string', enum: ['apply', 'rollback'] };
     }
+    if (previous.name === 'remote_workspace') expected.properties.verbose = { type: 'boolean' };
+    if (previous.name === 'remote_output') {
+      expected.properties.format = { type: 'string', enum: ['auto', 'base64'] };
+      assert.match(tool.description, /UTF-8/);
+    }
+    if (['remote_search', 'remote_find'].includes(previous.name)) {
+      assert.match(tool.description, /respectGitignore=false/);
+      assert.doesNotMatch(tool.description, /gitignore ignored/);
+    }
     delete expected.properties.sessionId;
     expected.additionalProperties = false;
     assert.deepEqual(constraints(tool.inputSchema), expected, previous.name);

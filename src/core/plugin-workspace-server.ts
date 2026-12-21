@@ -40,8 +40,11 @@ import {
   type WorkspaceToolsetOptions,
 } from "./workspace-tools.js";
 
+import { payloadView } from "./payload-view.js";
+
 export const TASK_GUIDE = `优先做其他工作。仅在下一步必须等结果或需核对启动回执时，用原 jobId 调用 remote_wait 一次（最多 10 秒）。超时就停止等待，不轮询，也不改刷 remote_status 或 remote_pending。没有其他工作时汇报进度，稍后在原会话继续。
-用 remote_output / remote_status 核对结果，处理后再 remote_ack（同绑定多项用 jobIds）。`;
+用 remote_output / remote_status 核对结果，处理后再 remote_ack（同绑定多项用 jobIds）。日志默认返回 text，非 UTF-8 或跨字符分块保留 Base64 data，按各流 nextOffset 续读。
+remote_find / remote_search 默认按 .gitignore 过滤；单次 respectGitignore=false 可搜全量（仍排除 .git），覆盖绑定策略。检查 reason 和 nextCursor。`;
 
 function zcodeGuide(hostSession: boolean) {
   const recovery = hostSession
@@ -215,7 +218,8 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
   }, async (_input: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
     try {
       const discovery = await discoverBindings(extra);
-      return toolSuccess(discovery.summary());
+      const summary = discovery.summary();
+      return toolSuccess(hostSession ? payloadView("remote_bindings", summary, {}) : summary);
     } catch (error) {
       return toolFailure(error);
     }

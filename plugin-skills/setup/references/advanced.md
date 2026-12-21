@@ -32,7 +32,7 @@
 | limits | localWorkspaceBytes、remoteWorkspaceBytes | 两端每工作区各 10 GiB |
 | retention | confirmedTaskLogMs、interruptedTransferDataMs、readTokenMs | 各 3 天，分别对应已确认任务日志、中断传输临时数据、读取凭据 |
 | retention | confirmedResultMs、unconfirmedResultMs、unknownRecordMs | 各 30 天，分别对应已确认结果、未确认结果、未知记录 |
-| search | respectGitignore、includeHidden | false、true；始终排除 .git 内部 |
+| search | respectGitignore、includeHidden | 插件默认 true、true；旧入口默认 false、true。单次 remote_search / remote_find 可传 respectGitignore=false 搜全量或 true 按 .gitignore 过滤；始终排除 .git 内部 |
 | search | scanBudgetBytes | 每页扫描默认 512 MiB，范围 65536–2147483648 字节 |
 | search | timeBudgetMs、pageSizeBytes | 每页扫描默认 10000 毫秒（1000–60000），序列化返回默认 65536 字节 |
 | maintenance | intervalMs、maxItemsPerRun、timeBudgetMs | 每 3600000 毫秒在线维护一次，每次最多 100 项、2000 毫秒 |

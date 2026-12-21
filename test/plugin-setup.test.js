@@ -64,10 +64,13 @@ for (const host of ['codex', 'zcode']) {
       assert.equal(result.pluginManaged, true);
       assert.equal((await list()).defaultBinding, bindingName);
       const { config, revision } = await setup({ ...target, action: 'inspect' });
+      assert.equal(config.policy.search.respectGitignore, true);
       assert.deepEqual(config.clients, clients ?? [host]);
       assert.equal(config.codexIntegration, config.clients.includes('codex') ? 'plugin' : undefined);
       const update = await setup({ ...target, action: 'update', revision, sessionStart: { maxBytes: 0 } });
       assert.deepEqual(update.changed, ['sessionStart.maxBytes']);
+      assert.equal(update.policy.search.respectGitignore, true);
+      assert.equal(JSON.parse(await readFile(result.profilePath)).policy?.search?.respectGitignore, undefined);
       assert.equal((await setup({ ...target, action: 'remove', revision })).code, 'SETUP_CONFLICT');
       assert.deepEqual(await readdir(root), ['.ssh-mcp-workspace.' + bindingName + '.json']);
       assert.equal((await setup({ ...target, action: 'remove', revision: update.revision })).status, 'removed');

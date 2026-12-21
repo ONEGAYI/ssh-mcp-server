@@ -23,7 +23,7 @@ export function taskView(name: string, value: unknown): unknown {
       const { task, timedOut, stdoutOffset, stderrOffset, ...rest } = value;
       return {
         ...rest, task: taskSummary(task), timedOut,
-        ...(timedOut && { nextAction: "Do not poll. Continue other work or report progress; resume later by jobId." }),
+        ...(timedOut === true && { nextAction: "Do not poll. Continue other work or report progress; resume later by jobId." }),
       };
     }
     case "remote_pending": {
