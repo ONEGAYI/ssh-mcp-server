@@ -445,6 +445,46 @@ class RemoteDiscoveryTest(unittest.TestCase):
 
     # --- filters ----------------------------------------------------------------
 
+    def test_gitignore_escaped_globs_match_literals_not_wildcards(self):
+        self.write('.gitignore', r'\[draft\].js' + '\n' + r'file\?.js' + '\n' + r'star\*.js' + '\n')
+        for name in ['[draft].js', 'd.js', 'file?.js', 'file1.js', 'star*.js', 'star2.js']:
+            self.write(name, NEEDLE)
+        for op, pattern, field in [('file_find', '*.js', 'entries'), ('file_search', NEEDLE, 'matches')]:
+            result = self.call(op, {'path': '.', 'pattern': pattern, 'respectGitignore': True})['result']
+            self.assertEqual(sorted(row['path'] for row in result[field]), ['d.js', 'file1.js', 'star2.js'])
+
+    def test_find_rg_raw_overflow_rechecks_cap_after_visibility_filter(self):
+        sys.path.insert(0, str(HELPER.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import discovery
+        from files import FileService
+        from common import AgentError
+        for path in ['visible', '.git/one', '.git/two', '.cache/three']:
+            self.write(path, 'a')
+        (self.root / 'state').mkdir()
+        service = FileService(self.root / 'state', str(self.work), 'session-one')
+        rg = str(make_backend_dir(self.root, ['rg']) / 'rg')
+        request = dict(path='.', pattern='*', respectGitignore=False, includeHidden=False)
+        with mock.patch.object(discovery.shutil, 'which', return_value=rg), \
+                mock.patch.object(discovery, 'MAX_CANDIDATES', 2):
+            page = discovery.discover(service, 'file_find', request)
+            self.assertEqual([item['path'] for item in page['entries']], ['visible'])
+            self.write('two', 'a')
+            self.write('three', 'a')
+            with self.assertRaises(AgentError) as capped:
+                discovery.discover(service, 'file_find', request)
+            self.assertEqual(capped.exception.code, 'SCAN_LIMIT')
+
+    def test_gitignore_parsing_checks_the_page_deadline(self):
+        sys.path.insert(0, str(HELPER.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import discovery
+        budget = mock.Mock()
+        budget.check_time.side_effect = [None, discovery.BudgetStop('time')]
+        with self.assertRaises(discovery.BudgetStop):
+            discovery.parse_gitignore(['first', 'second', 'third'], budget)
+        self.assertEqual(discovery.parse_gitignore(['file\\ ' + ' ' * 10000], mock.Mock())[0]['segments'], ['file '])
+
     def test_gitignore_subtree_pages_inherit_ancestors_and_isolate_siblings(self):
         sys.path.insert(0, str(HELPER.parent))
         self.addCleanup(sys.path.pop, 0)

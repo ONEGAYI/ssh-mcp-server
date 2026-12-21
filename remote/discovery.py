@@ -71,14 +71,19 @@ def search_capabilities():
 # basename patterns, nesting (deeper files win) and the git rule that a file
 # under an ignored directory cannot be re-included.
 
-def parse_gitignore(text):
+def parse_gitignore(lines, budget):
     rules = []
-    for raw in text.split('\n'):
-        line = raw.rstrip('\r')
+    for raw in lines:
+        budget.check_time()
+        line = raw.rstrip('\r\n')
         if not line.strip() or line.startswith('#'):
             continue
-        while line.endswith(' ') and not line.endswith('\\ '):
-            line = line[:-1]
+        # Keep the first escaped trailing space. Avoid quadratic slicing on
+        # a long run of spaces after a pattern.
+        trimmed = line.rstrip(' ')
+        if len(trimmed) != len(line):
+            escapes = len(trimmed) - len(trimmed.rstrip('\\'))
+            line = trimmed + (' ' if escapes % 2 else '')
         if not line:
             continue
         negated = line.startswith('!')
@@ -92,7 +97,9 @@ def parse_gitignore(text):
         body = body.lstrip('/')
         if not body:
             continue
-        body = re.sub(r'\\(.)', r'\1', body)
+        # fnmatch does not understand backslash escapes. Quote literal
+        # metacharacters before doing segment or ** matching.
+        body = re.sub(r'\\(.)', lambda m: ('[' + m[1] + ']' if m[1] in '*?[' else m[1]), body)
         rules.append({'negated': negated, 'directory': directory_only,
                       'anchored': anchored, 'segments': body.split('/')})
     return rules
@@ -152,19 +159,20 @@ class IgnoreLayers:
         directory = base
         for part in root.relative_to(base).parts:
             budget.check_time()
-            self.enter(directory, relative)
+            self.enter(directory, relative, budget)
             relative = relative + [part]
             directory = directory / part
             if self.ignored(relative, directory != root or root.is_dir()):
                 return None
         return relative
 
-    def enter(self, directory, relative):
+    def enter(self, directory, relative, budget):
         rules = []
         ignore_file = directory / '.gitignore'
         try:
             if stat.S_ISREG(ignore_file.lstat().st_mode):
-                rules = parse_gitignore(ignore_file.read_text('utf8', errors='ignore'))
+                with ignore_file.open(encoding='utf8', errors='ignore') as lines:
+                    rules = parse_gitignore(lines, budget)
         except OSError:
             rules = []
         self.layers.append((relative, rules))
@@ -250,7 +258,7 @@ def stream_paths(service, root, include_hidden=True, respect_gitignore=False,
             heapq.heappush(heap, (str(path), path, is_dir, layers, child))
 
     if ignore is not None:
-        ignore.enter(root, prefix)
+        ignore.enter(root, prefix, budget)
         push_children(root, prefix, list(ignore.layers))
     else:
         push_children(root, [], None)
@@ -262,7 +270,7 @@ def stream_paths(service, root, include_hidden=True, respect_gitignore=False,
         if recursive and is_dir:
             if ignore is not None:
                 ignore.layers = list(layers)
-                ignore.enter(path, relative)
+                ignore.enter(path, relative, budget)
                 push_children(path, relative, list(ignore.layers))
             else:
                 push_children(path, relative, None)
@@ -932,13 +940,13 @@ def rg_list(binary, root, budget):
     hidden/gitignore defaults so the common filter stays the only authority.
     Output is drained incrementally with the scan budget as the deadline and
     the candidate cap as the memory bound. Returns the sorted list of absolute
-    Path objects. Raises BackendFailure on abnormal exits; BudgetStop and the
-    candidate-cap error propagate to the caller.
+    Path objects. Abnormal exits and raw candidate overflow fall back to
+    the filtered Python walk. BudgetStop propagates to the caller.
     """
     # bytes argv for the same C-locale reason as external_scan: the root may
     # carry non-ASCII text (Chinese workspace paths) or surrogate escapes.
     argv = [binary.encode('utf8', 'surrogateescape'), b'--files', b'--hidden', b'--no-ignore',
-            b'--no-messages', b'-0', b'--', str(root).encode('utf8', 'surrogateescape')]
+            b'--glob', b'!.git', b'--no-messages', b'-0', b'--', str(root).encode('utf8', 'surrogateescape')]
     process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, close_fds=True)
     chunks = []
@@ -980,7 +988,9 @@ def rg_list(binary, root, budget):
             pass
         returncode = process.wait()
     if exceeded:
-        raise AgentError('SCAN_LIMIT', 'More than {} entries; narrow the search directory'.format(MAX_CANDIDATES))
+        # Unfiltered rg output can include hidden entries. Only capped_paths
+        # on the visible stream can conclude that the real limit was hit.
+        raise BackendFailure('rg exceeded its raw enumeration budget')
     if returncode > 1 or returncode < 0:
         raise BackendFailure('rg --files exited with {}'.format(returncode))
     lines = [line for line in (b'\0'.join(chunks).split(b'\0') if chunks else []) if line]

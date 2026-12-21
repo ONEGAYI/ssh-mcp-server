@@ -124,7 +124,7 @@ policy 组与默认值（未写的字段按默认生效）：
 | retention | confirmedTaskLogMs | 259200000（3 天，自 ack 起） |
 | retention | confirmedResultMs / unconfirmedResultMs / unknownRecordMs | 各 2592000000（30 天） |
 | retention | interruptedTransferDataMs / readTokenMs | 各 259200000（3 天） |
-| search | respectGitignore / includeHidden | false / true（.git 内部始终排除） |
+| search | respectGitignore / includeHidden | 插件 true / true，旧入口 false / true（始终排除 .git 内部） |
 | search | scanBudgetBytes / timeBudgetMs / pageSizeBytes | 536870912 / 10000 / 65536 |
 | maintenance | intervalMs / maxItemsPerRun / timeBudgetMs | 3600000 / 100 / 2000 |
 
@@ -134,7 +134,7 @@ policy 组与默认值（未写的字段按默认生效）：
 
 查找和内容搜索的时间预算都从枚举目录开始，包含过滤、扫描和等待外部搜索工具退出。ZCode 全局插件在选定绑定后最多等 25 秒，远端每页按策略值与 20 秒中的较小值执行。旧工作区仍可根据长预算延长默认 SSH 交换时限。显式 `commandTimeoutMs` 和客户端上限仍有效。
 
-收到 `SCAN_TIME_LIMIT` 时，有 `nextCursor` 就用原条件继续；若连候选清单都未建成，首次游标会从头枚举。续页仍无法推进或宿主等待到期时，缩小 `path` 后重新查询。结果页仍限制为 64 KiB；`pageSizeBytes`、`respectGitignore`、`includeHidden` 尚未从 profile 接入工具执行。
+收到 `SCAN_TIME_LIMIT` 时，有 `nextCursor` 就用原条件继续；若连候选清单都未建成，首次游标会从头枚举。续页仍无法推进或宿主等待到期时，缩小 `path` 后重新查询。结果页仍限制为 64 KiB；`pageSizeBytes` 尚未从 profile 接入工具执行。两端插件读取绑定的 `respectGitignore` 和 `includeHidden`，本次显式参数优先。
 
 手工编辑 profile 中的 policy 节同样受 schema 校验：未知字段、非正整数或布尔类型错误会让配置加载失败并明确报出字段位置。
 
@@ -436,7 +436,7 @@ node <安装目录>/build/cli/job.js run --workspace <配置文件> --session <�
 | 编码 | 文本 UTF-8/BOM，保留原 CRLF 约定、权限与组；混合换行不整体重排。其他编码按 base64 传输 |
 | 链接 | 经过符号链接的修改、多硬链接和非自有文件的替换明确不支持 |
 | 搜索 | 字面量、大小写敏感、UTF-8；Linux 按 rg → GNU grep → Python 分块搜索选择后端，三后端结果一致（#11）。插件默认按 .gitignore 过滤、包含未被忽略的隐藏文件，.git 内部始终排除；无单文件大小排除，200 MiB 网表可搜索；每页结果 64 KiB、默认扫描预算 512 MiB / 10 秒，预算耗尽返回 partial 与可续游标 |
-| 查找 | 递归 glob 按文件名或相对路径匹配，目录分页；最多 50,000 个条目；rg 可用时用其枚举、否则 Python 遍历，结果一致（#12） |
+| 查找 | 递归 glob 按文件名或相对路径匹配，目录分页；最多 50,000 个条目；按 .gitignore 过滤时由 Python 遍历并跳过被忽略的目录；全量时优先 rg 枚举，不可用、失败或原始候选超限时回退 Python（#12） |
 | rg | VM 未安装；Shell 直接执行 rg 会按真实退出结果返回。可由用户另行提供兼容的离线 rg，不自动安装 |
 | 工具返回 | 默认有界；read 只授权实际返回片段，edit 续期不扩大到未读间隔。文件文本输出按 JSON 序列化预算限制 |
 | 命令日志 | stdout/stderr 分开持久保存。默认每任务合计 256 MiB，超限终止受管理命令并明确 OUTPUT_LIMIT；工作区额度耗尽时停止保存新日志并标注 STORAGE_LIMIT（命令继续运行） |
