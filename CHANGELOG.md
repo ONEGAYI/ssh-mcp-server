@@ -2,6 +2,26 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.1.0] - 2026-12-21
+
+ZCode 和 Codex 插件默认按项目的 `.gitignore` 搜索。命令启动后不再反复提示等待，普通日志直接显示文本。[功能与审查修复 #107](https://github.com/ONEGAYI/ssh-mcp-server/pull/107)
+
+### 新功能
+
+- `remote_search`、`remote_find` 按本次参数、绑定策略、默认值的顺序选择过滤方式。要查依赖或生成网表，传 `respectGitignore: false`；仍排除 `.git`，保留目录边界与扫描预算。
+- `remote_output` 优先返回 UTF-8 `text`。二进制、跨字符分页或转义后超限时保留 Base64 `data`。需要原始双流时传 `format: "base64"`。
+
+### Bug 修复
+
+- 修复绑定过滤策略未生效、带 BOM 的首条忽略规则失效、子目录规则继承和转义匹配错误。避免隐藏路径或被忽略的依赖树提前耗尽候选上限。
+
+### 其他改进
+
+- 启动回执只在异常时展开恢复信息。短等待只用于直接依赖或核对启动，不要轮询；处理前先核对终态、退出码和截断情况。观察服务接管不代表宿主已授权通知。
+- 精简日常回包和恢复提示，保留编辑区间、分页游标、传输恢复和确认信息。用 `remote_workspace` 的 `verbose: true` 查看完整能力。
+
+> **升级提示**：解析插件回包的脚本请兼容省略的空流、可选诊断字段及上述日志格式。旧版独立入口保持原契约。排空在途工作，退出宿主，停止共用状态的 MCP、CLI 和等待服务，备份后统一升级。真实桌面模型行为和 CentOS 7 仍待[现场验收](https://github.com/ONEGAYI/ssh-mcp-server/issues/98)。
+
 ## [5.0.0] - 2026-12-19
 
 ZCode 和 Codex 现在各用一个插件完成配置、文件操作和任务恢复。新项目不再逐个安装 MCP 和钩子。两个插件可以使用同一份绑定，任务和传输只交还原宿主、原会话。[PR #100](https://github.com/ONEGAYI/ssh-mcp-server/pull/100) · [下载 v5.0.0 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.0.0)
