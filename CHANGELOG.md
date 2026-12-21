@@ -4,7 +4,7 @@
 
 ## [5.1.0] - 2026-12-21
 
-ZCode 和 Codex 插件默认按项目的 `.gitignore` 搜索。命令启动后不再反复提示等待，普通日志直接显示文本。[功能与审查修复 #107](https://github.com/ONEGAYI/ssh-mcp-server/pull/107)
+ZCode 和 Codex 插件默认按项目的 `.gitignore` 搜索。命令启动后不再反复提示等待，普通日志直接显示文本。[功能与审查修复 #107](https://github.com/ONEGAYI/ssh-mcp-server/pull/107) · [发布准备 #108](https://github.com/ONEGAYI/ssh-mcp-server/pull/108) · [下载 v5.1.0 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.0)
 
 ### 新功能
 
