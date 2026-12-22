@@ -2,6 +2,23 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.1.2] - 2026-12-22
+
+ZCode 和 Codex 的 `remote_bash` 启动失败时，现在能看到卡在哪一步、命令是否已派发，以及能否重试。[修复与审查 #113](https://github.com/ONEGAYI/ssh-mcp-server/pull/113)
+
+### Bug 修复
+
+- SSH 连接或远端执行器故障后，新调用不再复用故障连接。原有请求仍可完成，迟到的启动回执继续保存。
+- 区分 SSH 建连、执行器部署、任务登记、启动派发等阶段。25 秒前台超时与宿主主动取消不再给出同一条提示；底层先超时时，`transportCode` 保留错误码。
+
+### 恢复方式
+
+- `retry_once`：已确认未派发，仍需要执行时可重试一次。插件不会自动重发。
+- `stop`：宿主在派发前已取消，停止操作。`check_connection`：先核对绑定、认证及远端通路。
+- `check_status`：已派发但结果未知，只用原 `jobId` 查 `remote_status`。不要再用 MCP 或 SSH CLI 执行同一命令。
+
+> **升级提示**：排空任务和传输，退出宿主并停止共用状态的旧 MCP、CLI 和等待服务，备份后统一升级。重启宿主并新开会话。真实桌面和 CentOS 7 仍待[现场验收](https://github.com/ONEGAYI/ssh-mcp-server/issues/98)。
+
 ## [5.1.1] - 2026-12-22
 
 ZCode 和 Codex 在执行远端命令前按需启动共享等待服务。任务是否已接管，看本次回执的 `observing`；能否主动提醒，另看 `wake`。[PR #110](https://github.com/ONEGAYI/ssh-mcp-server/pull/110) · [发布准备 #111](https://github.com/ONEGAYI/ssh-mcp-server/pull/111) · [下载 v5.1.1 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.1)
