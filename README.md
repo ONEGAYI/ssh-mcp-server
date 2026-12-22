@@ -9,7 +9,7 @@
 > **从 v4 升级**：先处理在途任务和传输，退出宿主并停用共用状态的旧 MCP、CLI 和等待服务，备份状态后统一更新。旧 Codex 项目请先预览迁移；新插件不会自动删除项目配置。
 
 - **联网安装**：在 ZCode 添加 Git 市场 `https://github.com/ONEGAYI/ssh-mcp-server.git`，安装 `ssh-mcp-server`。已添加过该市场的用户直接刷新并更新。插件从 GitHub Release 下载，不含 Node，宿主需能执行 `node`。
-- **Windows x64 离线安装**：下载 [v5.1.0 完整离线包](https://github.com/ONEGAYI/ssh-mcp-server/releases/download/v5.1.0/ssh-mcp-5.1.0-offline.zip)，内含便携 Node，无需系统 Node、Git 或访问公网。
+- **Windows x64 离线安装**：下载 [v5.1.1 完整离线包](https://github.com/ONEGAYI/ssh-mcp-server/releases/download/v5.1.1/ssh-mcp-5.1.1-offline.zip)，内含便携 Node，无需系统 Node、Git 或访问公网。
 
 ### ZCode
 
