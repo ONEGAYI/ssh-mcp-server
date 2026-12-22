@@ -39,6 +39,7 @@ export const WAIT_SERVICE_TRANSFER_METHODS = [
   "transferStart", "transferWait", "transferStatus", "transferResume",
   "transferCancel", "transferAck", "transferRegister",
 ] as const;
+export const MCP_REGISTER_TASK_TIMEOUT_MS = 1500;
 export const MAX_DELIVERY_EVENT_IDS = 50;
 export const DEFAULT_TASK_INTENT = "CLI task";
 export const MAX_TASK_DISPLAY_BYTES = 65536;

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { identityStateDirectory, loadWorkspaceConfig } from "../config/workspace.js";
-import { resolveCodexWakeTarget } from "./codex-wake.js";
+import { probeCodexWakeTarget, resolveCodexWakeTarget } from "./codex-wake.js";
 import { runCodexWake, type CodexWakeTarget } from "./codex-wake-transport.js";
 import { acquireWaitServiceStartLock, isMissingError, waitServicePaths } from "./wait-service-common.js";
 import {
@@ -28,6 +28,7 @@ const iso = () => new Date().toISOString();
  * Recovered reservations (including an unknown write outcome) are read-only. */
 export class CodexWakeDriver {
   readonly resolve;
+  readonly probe;
   private readonly paths;
   private readonly stopSignal = new AbortController();
   private readonly active = new Map<string, Promise<void>>();
@@ -36,6 +37,7 @@ export class CodexWakeDriver {
   constructor(stateDir: string, private readonly options: CodexWakeOptions = {}) {
     this.paths = waitServicePaths(stateDir);
     this.resolve = options.resolve ?? resolveCodexWakeTarget;
+    this.probe = options.resolve ?? probeCodexWakeTarget;
   }
 
   async stop() {

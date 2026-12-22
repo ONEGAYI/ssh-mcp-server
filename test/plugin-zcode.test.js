@@ -210,6 +210,31 @@ it('a bound ZCode hook can establish ownership before MCP; empty projects are sk
   body(await call('remote_bindings', meta(a, 'hook-first')));
 });
 
+it('ZCode preflight claims only a selected project and concurrent hooks cannot warm two roots', async t => {
+  const { call, a, b, bind, env } = await fixture(t);
+  await bind(b, 'beta', ['zcode']);
+  const warmed = [];
+  const preflight = (cwd, session_id, binding) => runPreToolUseInput({
+    cwd, session_id, hook_event_name: 'PreToolUse',
+    tool_name: 'mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash',
+    tool_input: { binding, intent: 'probe', command: 'true' },
+  }, { env, ensureService: async () => { warmed.push(cwd); } });
+
+  await preflight(a, 'not-selected', 'missing');
+  body(await call('remote_bindings', meta(b, 'not-selected')));
+  assert.deepEqual(warmed, []);
+  await preflight(a, 'preflight-first', 'alpha');
+  assert.deepEqual(warmed, [a]);
+  body(await call('remote_bindings', meta(b, 'preflight-first')), 'WORKSPACE_MISMATCH');
+  body(await call('remote_bindings', meta(a, 'preflight-first')));
+
+  warmed.length = 0;
+  await Promise.all([preflight(a, 'hook-race'), preflight(b, 'hook-race')]);
+  assert.equal(warmed.length, 1);
+  body(await call('remote_bindings', meta(warmed[0], 'hook-race')));
+  body(await call('remote_bindings', meta(warmed[0] === a ? b : a, 'hook-race')), 'WORKSPACE_MISMATCH');
+});
+
 it('concurrent first use of a ZCode session cannot pin both directories', async t => {
   const { call, a, b, bind, connect } = await fixture(t);
   await bind(b, 'beta', ['zcode']);

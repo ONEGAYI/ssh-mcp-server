@@ -65,7 +65,7 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
   const bash = "Start a persistent command. Keep jobId; observing=true means background tracking. Work or yield (end turn); never sleep, poll or restart an uncertain launch. "
     + (options.host === "zcode"
       ? "Stop can retry handoff. An authorized extension can notify the idle session."
-      : "Passive by default: report pending work and resume in this thread. Only opted_in may notify.");
+      : "opted_in confirms authorization at handoff only; delivery is rechecked. Otherwise assume passive recovery: report pending work and resume in this thread.");
   const scoped: ToolRegistrar = {
     registerTool(name, config, handler) {
       server.registerTool(name, {

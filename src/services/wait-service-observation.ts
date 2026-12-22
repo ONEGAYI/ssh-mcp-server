@@ -578,17 +578,22 @@ export class TaskObservationEngine {
 
   /** The service (not the calling MCP) owns the delivery home. Never expose
    * the grant or reuse this snapshot when actually sending a notification. */
-  async codexWakeEligible(config: WorkspaceConfig, registration: TaskObservationRegistration): Promise<boolean | undefined> {
-    let timer: NodeJS.Timeout | undefined;
+  async codexWakeEligible(config: WorkspaceConfig, registration: TaskObservationRegistration,
+    receiptDeadline: number): Promise<boolean | undefined> {
+    // Never spend the final IPC margin on an optional preview. Slow ownership
+    // checks, inbox writes and observer admission all count against the deadline.
+    const previewMs = 200;
+    if (receiptDeadline - this.clock.now() <= previewMs + 100) return undefined;
+    let timer: unknown;
     try {
       return await Promise.race([
-        this.codexWake.resolve(config, registration.origin, registration.sessionId).then(Boolean),
-        new Promise<undefined>(done => { timer = setTimeout(() => done(undefined), 200); }),
+        this.codexWake.probe(config, registration.origin, registration.sessionId).then(target => target !== undefined),
+        new Promise<undefined>(done => { timer = this.clock.setTimeout(() => done(undefined), previewMs); }),
       ]);
     } catch {
       return undefined;
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) this.clock.clearTimeout(timer);
     }
   }
 

@@ -12,7 +12,7 @@ async function prepareService(event: NonNullable<Awaited<ReturnType<typeof regis
   if (tool !== "mcp__ssh_mcp_workspace__remote_bash" &&
       !(transfer && (action === undefined || action === "start" || action === "resume" || action === "status" || action === "cancel"))) return;
   const identity = await codexHookIdentity(event).catch(() => undefined);
-  if (identity && await prewarmForBinding("codex", identity.cwd, binding) === "unavailable") {
+  if (identity && await prewarmForBinding({ host: "codex", cwd: identity.cwd }, binding) === "unavailable") {
     process.stderr.write("SSH MCP: background service unavailable. Use the tool receipt; resume on the next prompt, do not poll.\n");
   }
 }

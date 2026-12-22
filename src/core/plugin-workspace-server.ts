@@ -29,6 +29,7 @@ import {
 } from "../services/wait-service-inbox.js";
 import { getWaitServiceStatus, listWaitService } from "../services/wait-service-admin.js";
 import { connectWaitService } from "../services/wait-service-client.js";
+import { MCP_REGISTER_TASK_TIMEOUT_MS } from "../services/wait-service-protocol.js";
 import {
   createWorkspaceContext,
   registerWorkspaceToolset,
@@ -285,7 +286,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
           const serviceClient = await connectWaitService({
             clientType: "mcp",
             connectTimeoutMs: 300,
-            requestTimeoutMs: 1500,
+            requestTimeoutMs: MCP_REGISTER_TASK_TIMEOUT_MS,
           });
           try {
             const serviceResult = await serviceClient.registerTask(observation);

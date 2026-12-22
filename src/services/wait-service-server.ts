@@ -42,6 +42,7 @@ import {
   type WaitServiceDeliveryReportResult,
   type WaitServiceListResult,
   type WaitServiceRegisterTaskResult,
+  MCP_REGISTER_TASK_TIMEOUT_MS,
   type WaitServiceRequestError,
   type WaitServiceScope,
   type WaitServiceStartTaskParams,
@@ -916,6 +917,7 @@ export class WaitService {
         }
         result = status;
       } else if (envelope.request.method === "registerTask") {
+        const receiptDeadline = this.clock.now() + MCP_REGISTER_TASK_TIMEOUT_MS;
         if (this.versionDrainRequested || this.draining) {
           throw this.versionBusyError(
             "The shared wait service is draining for a version switch and is not accepting new task registrations",
@@ -957,7 +959,7 @@ export class WaitService {
         }
         const handoff = await this.observer.registerObservation(registration);
         if (clientType === "mcp" && registration.origin?.host === "codex" && handoff.observing) {
-          handoff.codexWakeEligible = await this.observer.codexWakeEligible(runtime.config, registration);
+          handoff.codexWakeEligible = await this.observer.codexWakeEligible(runtime.config, registration, receiptDeadline);
         }
         result = handoff;
         this.touchActivity();

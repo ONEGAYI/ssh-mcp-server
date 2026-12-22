@@ -100,6 +100,10 @@ it('both v5 directories discourage habitual waits and help distinguishes host wa
       assert.doesNotMatch(description('remote_bash'), /remote_wait/);
       assert.match(description('remote_bash'), /yield.*sleep/i);
       assert.match(description('remote_bash'), host === 'codex' ? /passive/i : /idle/i);
+      if (host === 'codex') {
+        assert.doesNotMatch(description('remote_bash'), /only opted_in may notify/i);
+        assert.match(description('remote_bash'), /opted_in.*at (handoff|registration)/i);
+      }
       const { guide } = await call('remote_help');
       assert.match(guide, /remote_wait.*一次.*10 秒/);
       assert.match(guide, /不.*轮询/);
@@ -167,6 +171,25 @@ it('Codex eligibility is scoped, time bounded, never a delivery promise or a lea
       }
       await start(await connect('zcode'));
       assert.deepEqual(calls, ['authorized', 'other', 'error', 'slow'].map(id => ['alpha', 'codex', id]));
+    } finally { await service.stop({ force: true }); }
+  });
+});
+
+it('slow registration skips optional Codex eligibility rather than spending the task receipt deadline', async t => {
+  await fixture(t, async ({ connect, remote, stateDir }) => {
+    let elapsed = 0, probes = 0;
+    const service = new WaitService({ stateDir, processStartTime: 'test:slow-registration',
+      clock: { now: () => Date.now() + elapsed, setTimeout, clearTimeout },
+      authorizeScope: () => { elapsed += 1330; }, // 170 ms left of the MCP's 1500 ms budget
+      observation: observationOptions(runtimeFactory(remote).createRuntime, { codexWake: {
+        async resolve() { probes++; return new Promise(() => {}); },
+      } }) });
+    try {
+      await service.start();
+      const result = await start(await connect('codex'));
+      assert.equal(result.observing, true);
+      assert.equal(result.wake, 'unconfirmed');
+      assert.equal(probes, 0);
     } finally { await service.stop({ force: true }); }
   });
 });

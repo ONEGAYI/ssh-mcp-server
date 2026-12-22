@@ -138,19 +138,26 @@ export async function codexWakeStatus(profilePath: string, sessionId?: string) {
   }
 }
 
-/** Service only: resolve again under the claim lock and before queue/summary I/O.
- * Neither stored paths nor the targetId may appear in public diagnostics. */
-export async function resolveCodexWakeTarget(config: WorkspaceConfig, origin: TaskOrigin | undefined, sessionId: string) {
+/** Service only. Missing consent is different from being unable to read it.
+ * Never expose a target or a filesystem error in public diagnostics. */
+export async function probeCodexWakeTarget(config: WorkspaceConfig, origin: TaskOrigin | undefined, sessionId: string) {
   if (origin?.host !== "codex" || config.codexIntegration !== "plugin" || !uuid.safeParse(sessionId).success) return;
+  const s = await scope(config.profilePath);
+  const current = await loadWorkspaceConfig(s.profilePath, "codex", "plugin");
+  if (!current || current.identity !== config.identity ||
+      !sameOrigin(origin, await taskOriginFor(current, "codex", s.codexHome))) return;
   try {
-    const s = await scope(config.profilePath);
-    const current = await loadWorkspaceConfig(s.profilePath, "codex", "plugin");
-    if (!current || current.identity !== config.identity ||
-        !sameOrigin(origin, await taskOriginFor(current, "codex", s.codexHome))) return;
     return await currentGrant(s, origin);
-  } catch {
-    return undefined;
+  } catch (error) {
+    const fault = error as NodeJS.ErrnoException;
+    if (fault.code === "ENOENT" && (fault.path === s.dir || fault.path === s.file)) return;
+    throw error;
   }
+}
+
+/** Delivery always revalidates and fails closed, even after a positive preview. */
+export function resolveCodexWakeTarget(...args: Parameters<typeof probeCodexWakeTarget>) {
+  return probeCodexWakeTarget(...args).catch(() => undefined);
 }
 
 export async function disableCodexWake(profilePath: string) {

@@ -223,7 +223,9 @@ export async function runPreToolUseInput(raw: JsonRecord, deps: PluginHookDeps =
   if (!isRecord(args) || typeof args.intent !== "string" || !args.intent.trim() || args.intent.length > 500
       || typeof args.command !== "string" || !args.command.trim()) return;
   const input = await parseHookInput(raw, "PreToolUse", deps);
-  if (input) await prewarmForBinding("zcode", input.cwd, args.binding, deps);
+  if (input) {
+    await prewarmForBinding({ host: "zcode", cwd: input.cwd, sessionId: input.sessionId }, args.binding, deps);
+  }
 }
 
 /**
