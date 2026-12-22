@@ -22,7 +22,7 @@ export async function observeUnconfirmedStart(
   config: WorkspaceConfig,
   sessionId: string,
   intent: string,
-  options: WaitServiceStateDirOptions = {},
+  options: WaitServiceStateDirOptions & { pluginReceipt?: boolean } = {},
   origin?: TaskOrigin,
 ): Promise<never> {
   const fault = error as { code?: string; jobId?: string };
@@ -35,9 +35,10 @@ export async function observeUnconfirmedStart(
     await writeTaskObservationRegistration(registration, options);
   } catch {
     // Preserve the original error code and jobId even if the inbox is unavailable.
-    if (error instanceof Error) error.message += "; observation registration failed, use wait with the original jobId";
+    if (error instanceof Error) error.message += options.pluginReceipt
+      ? "; observation registration failed" : "; observation registration failed, use wait with the original jobId";
   }
-  if (origin && error instanceof Error) {
+  if (origin && !options.pluginReceipt && error instanceof Error) {
     error.message += ". Use remote_wait with the original jobId to reconcile, not another remote_bash.";
   }
   throw error;

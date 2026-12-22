@@ -2,8 +2,17 @@ import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { posix } from "node:path";
 
+export type ExchangePhase = "ssh_connect" | "helper_install" | "exchange";
+
+interface ExchangeOptions {
+  timeoutMs?: number;
+  beforeSend?: () => void;
+  signal?: AbortSignal;
+  onPhase?: (phase: ExchangePhase) => void;
+}
+
 export interface HelperTransport {
-  executeInputCommand(command: string, input: Buffer, name?: string, options?: { timeout?: number; beforeSend?: () => void }):
+  executeInputCommand(command: string, input: Buffer, name?: string, options?: { timeout?: number; beforeSend?: () => void; onConnecting?: (active: boolean) => void }):
     Promise<{ stdout: string; stderr: string; exitCode: number; signal?: string }>;
   /** Optional binary twin whose stdout stays a Buffer (issue #14): download
    * fetches return raw block bytes that a UTF-8 decode would corrupt. */
@@ -56,6 +65,8 @@ const INSTALL_HELPER = [
 /** Shared by MCP tools and the native background-Shell command entry point. */
 export class RemoteAgentClient {
   private installation?: Promise<string>;
+  private installing?: ExchangePhase;
+  private readonly installListeners = new Set<(phase: ExchangePhase) => void>();
   private readonly python: string;
 
   constructor(private readonly transport: HelperTransport, private readonly options: RemoteAgentOptions) {
@@ -67,9 +78,23 @@ export class RemoteAgentClient {
     quoteShell(options.remoteStateDir);
   }
 
-  private ensureInstalled(): Promise<string> {
+  private installProgress(phase: ExchangePhase) {
+    this.installing = phase;
+    for (const notify of this.installListeners) notify(phase);
+  }
+
+  private ensureInstalled(onPhase?: ExchangeOptions["onPhase"]): Promise<string> {
     if (!this.installation) {
-      this.installation = this.install().catch(error => { this.installation = undefined; throw error; });
+      this.installing = "helper_install";
+      this.installation = this.install().finally(() => {
+        this.installing = undefined;
+        this.installListeners.clear();
+      }).catch(error => { this.installation = undefined; throw error; });
+    }
+    // A file tool or another launch may already be installing the same helper.
+    if (this.installing && onPhase) {
+      this.installListeners.add(onPhase);
+      onPhase(this.installing);
     }
     return this.installation;
   }
@@ -89,7 +114,9 @@ export class RemoteAgentClient {
     const digest = createHash("sha256").update(data).digest("hex");
     const target = posix.join(this.options.remoteStateDir, "helpers", digest, "agent.py");
     const command = `${quoteShell(this.python)} -c ${quoteShell(INSTALL_HELPER)} ${quoteShell(target)} ${quoteShell(digest)}`;
-    const result = await this.transport.executeInputCommand(command, data, this.options.connectionName);
+    const result = await this.transport.executeInputCommand(command, data, this.options.connectionName, {
+      onConnecting: active => this.installProgress(active ? "ssh_connect" : "helper_install"),
+    });
     if (result.exitCode !== 0 || result.stdout.trim() !== "installed") {
       throw new RemoteAgentError("HELPER_INSTALL_FAILED", "Could not install the verified remote helper");
     }
@@ -102,15 +129,17 @@ export class RemoteAgentClient {
    * transfer blocks are a JSON control line plus raw binary, and the options
    * can extend the per-exchange timeout beyond the 30 s command default. */
   async exchange<T = Record<string, unknown>>(action: string, input: Buffer,
-    options: { timeoutMs?: number; beforeSend?: () => void; signal?: AbortSignal } = {}): Promise<T> {
+    options: ExchangeOptions = {}): Promise<T> {
     if (!/^[a-z][a-z0-9_-]*$/.test(action)) throw new RemoteAgentError("INVALID_ACTION", "Invalid helper action");
-    const target = await this.ensureInstalled();
+    const target = await this.ensureInstalled(options.onPhase);
+    options.onPhase?.("exchange");
     // Installation is shared. Cancel only the pending exchange, never tear down
     // the connection or imply a write already dispatched has been rolled back.
     options.signal?.throwIfAborted();
     const command = `${quoteShell(this.python)} ${quoteShell(target)} --root ${quoteShell(this.options.remoteStateDir)} ${quoteShell(action)}`;
     const response = await this.transport.executeInputCommand(command, input, this.options.connectionName, {
       ...(options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs }),
+      ...(options.onPhase && { onConnecting: (active: boolean) => options.onPhase!(active ? "ssh_connect" : "exchange") }),
       ...(options.signal || options.beforeSend ? {
         beforeSend: () => {
           options.signal?.throwIfAborted();
@@ -194,7 +223,7 @@ export class RemoteAgentClient {
   }
 
   async call<T = Record<string, unknown>>(action: string, request: Record<string, unknown>,
-    options: { timeoutMs?: number; beforeSend?: () => void; signal?: AbortSignal } = {}): Promise<T> {
+    options: ExchangeOptions = {}): Promise<T> {
     return this.exchange(action, Buffer.from(JSON.stringify(request), "utf8"), options);
   }
 }

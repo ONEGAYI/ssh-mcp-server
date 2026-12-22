@@ -223,7 +223,8 @@ MCP 提供查询、列举、读日志、短时等待和取消能力。若另行�
 - 动作：`handshake`（幂等激活协议）、`task_register`（登记并分配标识）、`task_start`（执行已登记任务）。三个动作都要求显式 `protocol: 2` 字段，缺失返回 `INVALID_PROTOCOL`。
 - `task_start` 找不到登记记录（含记录已被清理删除）一律返回 `REQUEST_EXPIRED_OR_UNKNOWN`，不走创建分支；重复 `task_start`（含启动响应丢失后的重试）按登记幂等，同一登记至多执行一次。
 - 登记成功但从未启动的记录可观察为 `prepared` 状态；登记期参数校验失败（`INVALID_COMMAND` / `INVALID_ENV` / `INVALID_TIMEOUT` / `INVALID_LIMIT`）不产生任何本地或远端任务记录，错误原样透传。启动期工作目录缺失（`INVALID_CWD`）与远端记录消失（`REQUEST_EXPIRED_OR_UNKNOWN`）落本地 `rejected.json` 并归类 `START_REJECTED`，可按既有流程确认。
-- ZCode 插件 `remote_bash` 从绑定发现开始共用 25 秒前台预算，不限制命令自身的运行时间。取消或超时时，若尚未发送 `task_start`，返回 `START_NOT_SENT`，远端可能已有 `prepared` 登记；已建本机记录的任务会保存启动拒绝。若已发送但前台未完成，返回 `START_UNCONFIRMED` 和原 `jobId`，用原编号核对，不重新登记。迟到的启动回执和观察登记继续落盘。
+- ZCode 和 Codex 插件 `remote_bash` 从绑定发现开始共用 25 秒前台预算，不限制命令自身的运行时间。取消或超时时，若尚未发送 `task_start`，返回 `START_NOT_SENT`，远端可能已有 `prepared` 登记；已建本机记录的任务会保存启动拒绝。若已发送但前台未完成，返回 `START_UNCONFIRMED` 和原 `jobId`，用原编号核对，不重新登记。迟到的启动回执和观察登记继续落盘。
+- 插件启动超时、取消及传输故障的回执含 `stage`、`reason` 与 `nextAction`。仅未派发的暂时故障建议 `retry_once`，宿主主动取消不建议重试。已派发而未确认时只允许 `check_status`，不能重发原命令。传输故障和远端阶段前台超时使旧连接退出复用；原请求及其他持有者释放后才关闭连接。
 - 可取消的启动在本机记录中写入 `dispatchGuarded: true`，禁止其他进程在开通道期间通过对账发起执行。仅当启动请求已经发出但回执丢失时，才解除这一保护，允许沿用原编号幂等对账。共用状态目录的旧进程不识别该标记，升级须一起更新并重启。
 - 版本握手与排空门槛：升级时旧入口 `start` 在协议激活前仍可创建任务（升级窗口），激活后仅保留对已存在任务的幂等观察重放，创建一律拒绝 `PROTOCOL_UPGRADE_REQUIRED`。存在**观察上仍在运行**的旧协议任务时，握手与登记返回 `LEGACY_TASKS_PENDING` 并列出阻塞标识，不静默强杀；旧任务保持可查询、可取消、可确认。判活与 status 同源（describe）：worker 已消失而记录仅形态上未终态的旧任务观察为 unknown，不再写入任何数据，也不阻塞切换——其记录按「生命周期与回收」节的 unknown 期限在协议激活后回收（#20 收紧；此前仅按 state.json 字段判定，死记录会永久阻塞升级）。激活检查与旧入口创建经同一固定协议锁串行，两种协议不会同时接收新写入；文件锁槽的旧 per-path 锁切换门槛（`LOCK_SWITCH_BLOCKED`，#8）继续独立生效。
 - 本机跟进记录新增 `protocol: 2` 标记区分新旧任务：协议任务的对账重放走 `task_start`（仅携带标识）；无标记的旧记录继续按旧入口形状重放。旧任务记录迁移与到期回收不在本契约段（见 #20、#16）。
