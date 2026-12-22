@@ -6,8 +6,8 @@
       "source": {
         "source": "url",
         "type": "zip",
-        "url": "https://github.com/ONEGAYI/ssh-mcp-server/releases/download/v5.1.0/ssh-mcp-server-5.1.0.zip",
-        "sha256": "5c023bd7c9693e65b292092a866ce7454001fc37d26618bba7df0007e3c02793",
+        "url": "https://github.com/ONEGAYI/ssh-mcp-server/releases/download/v5.1.1/ssh-mcp-server-5.1.1.zip",
+        "sha256": "f7c3deeaddcc9351f6f5e69648ec46d0a6fb699b0eaa7998ec1c22587e3ea6fe",
         "stripRoot": false
       },
       "version": "5.1.1",
