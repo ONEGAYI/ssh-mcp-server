@@ -2,6 +2,22 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.1.1] - 2026-12-22
+
+ZCode 和 Codex 在执行远端命令前按需启动共享等待服务。任务是否已接管，看本次回执的 `observing`；能否主动提醒，另看 `wake`。[PR #110](https://github.com/ONEGAYI/ssh-mcp-server/pull/110)
+
+### Bug 修复
+
+- 修复 Codex 查询通知授权过慢时，已经接管的任务可能误报未接管的问题。授权记录不可读或来不及核实时返回 `unconfirmed`，不再等同于没有授权。
+- ZCode 仅为有效绑定预启动服务。同一会话首次并发访问不同项目时，只有一个项目能取得归属。
+
+### 其他改进
+
+- ZCode 新增精确匹配 `remote_bash` 的 `PreToolUse`，保留 `Stop` 兜底；Codex 复用原有 `PreToolUse`，不重复注册钩子。命令仍由 MCP 派发一次。
+- `work_or_yield` 表示有独立工作就继续，否则报告进度并结束本轮。不要用 sleep 或重复等待维持回合。Codex 的 `opted_in` 只表示接管时有授权，投递前会再次核验。
+
+> **升级提示**：排空任务和传输，退出宿主，停止共用状态的旧 MCP、CLI 和等待服务，备份后统一升级。重启宿主并新开会话以加载新钩子。真实桌面通知与 CentOS 7 仍待[现场验收](https://github.com/ONEGAYI/ssh-mcp-server/issues/98)。
+
 ## [5.1.0] - 2026-12-21
 
 ZCode 和 Codex 插件默认按项目的 `.gitignore` 搜索。命令启动后不再反复提示等待，普通日志直接显示文本。[功能与审查修复 #107](https://github.com/ONEGAYI/ssh-mcp-server/pull/107) · [发布准备 #108](https://github.com/ONEGAYI/ssh-mcp-server/pull/108) · [下载 v5.1.0 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.0)
