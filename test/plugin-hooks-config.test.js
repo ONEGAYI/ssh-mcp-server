@@ -11,12 +11,13 @@ const hooksPath = join(repoRoot, 'hooks', 'hooks.json');
 const entryPath = join(repoRoot, 'hooks', 'entry.mjs');
 
 const expectedHooks = {
+  PreToolUse: { subcommand: 'pre-tool-use', minTimeoutMs: 5000, maxTimeoutMs: 5000 },
   Stop: { subcommand: 'stop', minTimeoutMs: 10000, maxTimeoutMs: 15000 },
   UserPromptSubmit: { subcommand: 'user-prompt-submit', minTimeoutMs: 10000, maxTimeoutMs: 15000 },
   SessionStart: { subcommand: 'session-start', minTimeoutMs: 60000, maxTimeoutMs: 65000 },
 };
 
-it('declares plugin-level Stop, UserPromptSubmit and SessionStart process hooks in the wrapper format', async () => {
+it('declares plugin-level PreToolUse, Stop, UserPromptSubmit and SessionStart process hooks in the wrapper format', async () => {
   const document = JSON.parse(await readFile(hooksPath, 'utf8'));
   assert.deepEqual(Object.keys(document), ['hooks'], 'hooks.json uses the { hooks: { ... } } wrapper');
   assert.deepEqual(Object.keys(document.hooks).sort(), Object.keys(expectedHooks).sort());
@@ -25,6 +26,7 @@ it('declares plugin-level Stop, UserPromptSubmit and SessionStart process hooks 
     assert.ok(Array.isArray(groups) && groups.length >= 1, `${event} has a matcher group array`);
     const group = groups[0];
     assert.ok(group && typeof group === 'object' && !Array.isArray(group));
+    if (event === 'PreToolUse') assert.equal(group.matcher, '^mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash$');
     if (group.matcher !== undefined) assert.equal(typeof group.matcher, 'string');
     assert.ok(Array.isArray(group.hooks) && group.hooks.length >= 1, `${event} group declares hooks`);
     const hook = group.hooks[0];
@@ -63,7 +65,7 @@ it('exits 0 silently for every subcommand when the built entry is absent', async
   try {
     await mkdir(join(root, 'hooks'), { recursive: true });
     await copyFile(entryPath, join(root, 'hooks', 'entry.mjs'));
-    for (const subcommand of ['stop', 'user-prompt-submit', 'session-start']) {
+    for (const subcommand of ['pre-tool-use', 'stop', 'user-prompt-submit', 'session-start']) {
       const run = spawnSync(process.execPath, [join(root, 'hooks', 'entry.mjs'), subcommand], {
         input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'sess', cwd: root }),
         encoding: 'utf8', timeout: 3000,

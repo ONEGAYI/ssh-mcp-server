@@ -79,7 +79,7 @@ test('default offline directory relocates with two distinct local markets and st
   const market = { name, source: { source: 'directory', path: moved } };
   const installed = { name, id: name + '@' + name, version, enabled: true, skillCount: 1,
     rootPath: join(moved, 'plugins', name), mcpServerNames: ['plugin:' + name + ':ssh-mcp-workspace'],
-    hookDetails: ['Stop', 'UserPromptSubmit', 'SessionStart'].map(event => ({ event, runnable: true })) };
+    hookDetails: ['PreToolUse', 'Stop', 'UserPromptSubmit', 'SessionStart'].map(event => ({ event, runnable: true })) };
   await writeFile(join(root, 'resources/glm/zcode.cjs'), `
     if (!process.argv.includes('list')) process.exit(1);
     console.log(JSON.stringify(process.argv.includes('marketplace') ? ${JSON.stringify([market])} : ${JSON.stringify([installed])}));
@@ -106,8 +106,9 @@ test('default offline directory relocates with two distinct local markets and st
     assert.match(guide, /^name: setup$/m);
     for (const [, link] of guide.matchAll(/\]\((references\/[^)]+\.md)\)/g)) await readFile(join(skill, link));
     const hooks = (await json(join(plugin, 'hooks/hooks.json'))).hooks;
-    assert.ok(hooks[isCodex ? 'PreToolUse' : 'Stop']);
-    assert.ok(!hooks[isCodex ? 'Stop' : 'PreToolUse']);
+    assert.deepEqual(Object.keys(hooks).sort(), isCodex
+      ? ['PreToolUse', 'SessionStart', 'UserPromptSubmit']
+      : ['PreToolUse', 'SessionStart', 'Stop', 'UserPromptSubmit']);
     const { mcpServers } = await json(join(plugin, '.mcp.json'));
     assert.doesNotMatch(JSON.stringify({ manifest, hooks, mcpServers }), isCodex ? /ZCODE_PLUGIN_ROOT/ : /\$\{PLUGIN_ROOT\}/);
     assert.deepEqual(Object.keys(mcpServers), ['ssh-mcp-workspace']);

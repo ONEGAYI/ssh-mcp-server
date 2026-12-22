@@ -96,7 +96,7 @@ def probe(root, source, zcode_cli):
         assert item['mcpServerNames'] == ['plugin:' + NAME + ':' + SERVER]
         assert item['skillCount'] == 1
         assert sorted(h['event'] for h in item['hookDetails'] if h['runnable']) == [
-            'SessionStart', 'Stop', 'UserPromptSubmit']
+            'PreToolUse', 'SessionStart', 'Stop', 'UserPromptSubmit']
         cache = Path(item['rootPath'])
         check_cache(cache, user, bundle / 'plugins' / NAME)
         print('ZCode:', item['mcpServerNames'], 'skills:', item['skillCount'], 'hooks:', len(item['hookDetails']))

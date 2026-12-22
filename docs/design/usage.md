@@ -23,7 +23,7 @@ Windows x64 内网电脑请完整解压离线包到固定目录，退出 ZCode�
 
 - `remote_setup` 管理项目绑定和迁移，新 ZCode 绑定只写绑定和必要连接配置，不写项目级 MCP 或钩子。
 - `ssh-mcp-workspace`（`build/core/plugin-zcode.js`）按工作区发现绑定配置与请求 `_meta.session_id` 推断会话；主命令入口是 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId`；每用户单例共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒，处理结果后用 `remote_ack` 确认。
-- 插件级 `Stop`/`UserPromptSubmit` hook 负责按需 ensure 共享服务与离线恢复提示（不连 SSH，无需工作区信任）；`SessionStart` 按每绑定 `sessionStart` 开关注入远端规则/技能，默认关闭。
+- `PreToolUse` 在本插件 `remote_bash` 前预启动共享服务。插件级 `Stop`/`UserPromptSubmit` 负责有待办时补接与离线恢复提示（不连 SSH，无需工作区信任）；`SessionStart` 按每绑定 `sessionStart` 开关注入远端规则/技能，默认关闭。
 - 传输（`remote_upload`/`remote_download`）的后台驱动由共享等待服务托管，不进入扩展唤醒完成事件账本；在原会话用 `remote_transfer_pending` 找回编号，用原工具查 `status`、按需 `resume`，处理终态后 `ack`。
 - 旧项目迁移：`remote_setup action="migrate_zcode"` 无 revision 只预览，带同一 revision 确认后按 hooks→MCP 顺序清理归属旧条目；Codex/AGY、外来条目、profile、任务/传输状态与 SSH 配置保留。手动入口见 `scripts/setup-workspace.mjs --zcode-migration`。
 
@@ -215,7 +215,7 @@ node build/cli/job.js doctor --workspace D:/RemoteWork/example/.ssh-mcp-workspac
 - 两端插件拒绝 `sessionId` 参数。ZCode 核对当前会话与工作区的两份请求上下文；Codex 按线程、回合、工具调用和工具名逐一配对。切换项目请开新会话，不能借用父会话。只有旧 `--workspace` 入口继续传恢复钩子提供的真实 `sessionId`。
 - ZCode 远端命令统一使用 `remote_bash`（第一参数 `intent`，第二参数 `command`）：登记并启动持久任务后立即返回 `jobId` 与 `state=starting`，不阻塞主回合，不写观察进程；共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒。处理结果后 `remote_ack`（多项 `jobIds` 批量），不要在启动后循环等待。
 - 多绑定用 `remote_bindings` 查看列表，需要选择的工具传 `binding`（绑定名或 workspaceId）；`remote_service` 只读查询服务 `status`/`list`，服务写操作只经 CLI `ssh-mcp-job service ensure|status|list|stop|reap`。
-- 插件 `Stop`/`UserPromptSubmit` hook 在有待处理任务/登记/事件/传输时 ensure 共享服务；`UserPromptSubmit` 离线注入恢复上下文（不连 SSH）；`SessionStart` 复用 `sessionStart` 开关默认关闭。
+- ZCode 与 Codex 均在 `PreToolUse` 验证本地绑定后尝试提前启动共享服务；ZCode `Stop` 和两端 `UserPromptSubmit` 在有待办时补接；`UserPromptSubmit` 离线注入恢复上下文（不连 SSH）；`SessionStart` 复用 `sessionStart` 开关默认关闭。
 - 传输驱动由共享服务托管（`remote_upload`/`remote_download` start 只登记返回 `preparing`），传输不进入扩展唤醒完成事件账本；处理终态后 `ack`。
 - 以下各节的文件保护、传输事务、维护与边界规则对 两端插件与旧工作区 MCP 同样适用；命令/恢复的宿主差异已分别注明。
 
@@ -353,7 +353,18 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 
 ### 后台任务
 
-两个插件的 `remote_bash` 返回任务编号，不代表执行完毕。`observing` 表示服务是否接管观察，不表示宿主已授权通知。先做独立工作。仅在直接依赖短任务或需要核对启动时，用原编号做一次 `remote_wait`（≤10 秒）。超时仅结束这次观察，不要连续 wait、改刷 status/pending 或重复提交命令。没有其他工作时，说明待办并让出回合；未授权通知时，下次回原会话查结果。
+两个插件都在 `remote_bash` 之前通过 `PreToolUse` 按需启动本机共享服务，不发 SSH 或执行命令。ZCode 精确匹配本插件的命令入口；Codex 沿用原钩子做身份配对和传输预启动。服务空闲退出后，不需要手工拉起。ZCode 更新后须新开会话使钩子目录生效。
+
+`remote_bash` 返回任务编号，不代表执行完毕。以 `observing: true` 为本次任务的接管回执，不能用某次全局 `remote_service` 的进程快照代替。主动通知另看 `wake`：
+
+| 回执 | 本轮怎么做 |
+|---|---|
+| `if_granted_idle` | ZCode 扩展需要授权和空闲会话。结束回合给扩展投递机会；此值不证明已授权。 |
+| `passive` | Codex 当前无可用主动通知，告知用户回原线程继续。 |
+| `opted_in` | 接管的服务已核对 Codex 授权和目标；实际投递前重新验证，不能当作送达回执。 |
+| `unconfirmed` | 未确认接管或通知资格；不假设会自动提醒。若任务已登记而服务暂未接管，ZCode 的 Stop、两端下次输入均可按原编号补接。 |
+
+`nextAction: "inspect_result"` 表示已有完成结果，核实终态和输出再确认；`already_handled` 不重复处理。`work_or_yield` 表示有独立工作就继续，否则报告进度、结束本轮，不用 sleep 保持回合。仅在直接依赖短任务或需要核对启动时，用原编号做一次 `remote_wait`（≤10 秒）。超时仅结束这次观察，不要连续 wait、改刷 status/pending 或重复提交命令。未授权通知时，下次回原会话查结果。
 
 `remote_output` 分别返回标准输出和错误流。默认优先读每条流的 `text`；二进制、非 UTF-8、字节切在字符中间或文本转义后超出回包预算时保留 Base64 `data`，空流可能省略。需要原始双流时传 `format: "base64"`。按各流 `nextOffset` 字节游标续读，不按字符数推进；`tail: true` 只取末尾。退出码以 `remote_status` 为准。
 
@@ -476,7 +487,7 @@ node build/cli/job.js cleanup --workspace <配置文件> --session manual-mainte
 npm.cmd run package:offline -- --output D:/Packages/ssh-mcp-windows-preview --market-output D:/Packages/zcode-preview
 ```
 
-一个构建生成包根 ZCode 市场、`codex-market` 本地市场、便携 Node、独立入口及生产依赖和 `MANIFEST.json`。`--market-output` 的另一个目录只保存同一 ZCode 插件的原生 ZIP 与在线市场候选清单，不是本地市场。离线验证与同版资产发布前不切换在线市场。发布前核对 package.json、package-lock.json、ZCode 清单和根市场条目；Codex 清单从 package.json 生成。以下检查取代旧发布技能和 v4 验收单的 ZCode 双 MCP 要求。各宿主隔离安装后核对插件清单、release.json 与握手版本、一个 MCP、一个 setup 技能、三个本端钩子及实际 tools/list：旧 20 项加 remote_setup，21 项唯一、参数与注解符合约定，完整数组各 ≤20,480 B。
+一个构建生成包根 ZCode 市场、`codex-market` 本地市场、便携 Node、独立入口及生产依赖和 `MANIFEST.json`。`--market-output` 的另一个目录只保存同一 ZCode 插件的原生 ZIP 与在线市场候选清单，不是本地市场。离线验证与同版资产发布前不切换在线市场。发布前核对 package.json、package-lock.json、ZCode 清单和根市场条目；Codex 清单从 package.json 生成。以下检查取代旧发布技能和 v4 验收单的 ZCode 双 MCP 要求。各宿主隔离安装后核对插件清单、release.json 与握手版本、一个 MCP、一个 setup 技能、本端钩子（ZCode 四个、Codex 三个）及实际 tools/list：旧 20 项加 remote_setup，21 项唯一、参数与注解符合约定，完整数组各 ≤20,480 B。
 
 找不到 ZCode 时，使用 `runtime/node.exe scripts/zcode-offline.mjs --desktop "D:/Apps/ZCode/ZCode.exe"` 预览，再加 `--install --launch` 确认安装并启动。若现有市场来源不同、插件被禁用或版本更高，请先核对原安装，脚本不会自动替换。Codex、AGY 或旧项目仍可用 `runtime/node.exe scripts/setup-workspace.mjs ... --apply` 生成路径。Linux 端需要已有 Python 3.6+。
 

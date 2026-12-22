@@ -37,6 +37,7 @@ it('timeout discourages polling without suggesting a repeat, promising a wake or
     assert.deepEqual(result.task, task);
     assert.equal(result.timedOut, true);
     assert.match(result.nextAction, /do not poll/i);
+    assert.match(result.nextAction, /sleep.*yield/i);
     assert.doesNotMatch(result.nextAction, /wake|notify|retry|repeat|remote_wait/i);
     assert.ok(bytes(result) <= 200);
   }

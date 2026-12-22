@@ -31,7 +31,7 @@ description: 准备并发布 ssh-mcp-server 仓库的新版本：版本号同步
 
 1. 在干净的 Windows x64 工作树安装锁定依赖（`npm ci`），运行 `npm.cmd run package:offline -- --output <仓库外目录>/ssh-mcp-<版本>-offline --market-output <仓库外目录>/zcode-<版本>`。两个目标目录须独立且不存在。脚本先编译独立入口，再生成预构建插件、原生 ZIP 和两套市场清单。
 2. 压缩离线目录为同名 zip，完整解压，保留点文件。用包内 `runtime/node.exe` 检查原版、setup 和工作区 MCP 版本及工具列表。
-3. 在独立的 Windows 用户环境用外层启动器实测本地市场添加、安装、重复启动、两项 MCP、三个钩子、setup 技能与扩展。确认不依赖 npm、Git 或系统 Node。按验收清单另记桌面授权和唤醒结果。
+3. 在独立的 Windows 用户环境用外层启动器实测本地市场添加、安装、重复启动、各端一个 MCP、一个 setup 技能；核对 ZCode 四个钩子（PreToolUse、Stop、UserPromptSubmit、SessionStart）及扩展，Codex 三个钩子（无 Stop）。确认不依赖 npm、Git 或系统 Node。按验收清单另记桌面授权和唤醒结果。
 4. 检查市场 ZIP 根直接含 `.zcode-plugin/plugin.json`，文件与本地 `plugins/ssh-mcp-server/` 相同，且不含 Node 或 node_modules。核对候选清单 URL、版本和 SHA-256；不可对市场 ZIP 二次压缩。
 
 ## 发布

@@ -130,6 +130,8 @@ export interface WaitServiceRegisterTaskResult {
   sessionId: string;
   status: "observing" | "already-observing" | "existing-event" | "acknowledged";
   observing: boolean;
+  /** Optional, point-in-time eligibility only, never a delivery receipt. */
+  codexWakeEligible?: boolean;
 }
 
 export interface WaitServiceStatus {

@@ -83,7 +83,7 @@ test('the prebuilt ZCode plugin is standalone, movable and needs neither npm nor
   const run = (args, options) => success(invoke(args, { cwd: f.plugin, env: f.env, ...options }));
   assert.equal(run(['build/index.js', '--version']).trim(), pkg.version);
   const hooks = (await readJson(join(f.plugin, 'hooks/hooks.json'))).hooks;
-  for (const key of ['Stop', 'UserPromptSubmit', 'SessionStart']) {
+  for (const key of ['PreToolUse', 'Stop', 'UserPromptSubmit', 'SessionStart']) {
     const hook = hooks[key][0].hooks[0];
     assert.equal(hook.command, 'node');
     const input = JSON.stringify({ hook_event_name: key, session_id: 'test', cwd: f.root });

@@ -9,7 +9,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 import { parseHookOutput, runHook, writeInbox } from './fixtures/plugin-hooks.mjs';
 import { CommandLineParser } from '../build/cli/command-line-parser.js';
-import { runPluginSessionStartInput, runStopHookInput, runUserPromptSubmitInput } from '../build/cli/plugin-hook.js';
+import { runPreToolUseInput, runPluginSessionStartInput, runStopHookInput, runUserPromptSubmitInput } from '../build/cli/plugin-hook.js';
 
 const entry = fileURLToPath(new URL('../build/core/plugin-zcode.js', import.meta.url));
 const namespace = 'com.zcode/request-context';
@@ -181,6 +181,10 @@ it('ZCode checks the MCP root before reading SessionStart rules, prompting or re
   body(await call('remote_bindings', meta(a, session_id)));
   let opened = 0;
   const event = { session_id, cwd: b };
+  await runPreToolUseInput({ ...event, hook_event_name: 'PreToolUse',
+    tool_name: 'mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash', tool_input: { intent: 'x', command: 'true' } },
+    { env, ensureService: async () => { opened++; throw new Error('foreign work'); } });
+  assert.equal(opened, 0);
   const output = await runPluginSessionStartInput({ ...event, hook_event_name: 'SessionStart', source: 'startup' },
     { env, openRuntime: async () => { opened++; throw new Error('foreign rules'); } });
   assert.equal(opened, 0);

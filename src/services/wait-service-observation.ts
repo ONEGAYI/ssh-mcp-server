@@ -576,6 +576,22 @@ export class TaskObservationEngine {
     }
   }
 
+  /** The service (not the calling MCP) owns the delivery home. Never expose
+   * the grant or reuse this snapshot when actually sending a notification. */
+  async codexWakeEligible(config: WorkspaceConfig, registration: TaskObservationRegistration): Promise<boolean | undefined> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        this.codexWake.resolve(config, registration.origin, registration.sessionId).then(Boolean),
+        new Promise<undefined>(done => { timer = setTimeout(() => done(undefined), 200); }),
+      ]);
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async registerObservation(registrationInput: TaskObservationRegistration): Promise<WaitServiceRegisterTaskResult> {
     const registration = parseTaskObservationRegistration(registrationInput);
     if (!registration) throw new WaitServiceError("SERVICE_INVALID_PARAMS", "Invalid task observation registration");

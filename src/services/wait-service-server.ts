@@ -945,7 +945,7 @@ export class WaitService {
         // Production requests have no external authorizer: validate ownership
         // against the binding profile, task record and existing registration
         // before any inbox/observer state is touched.
-        await this.validateRegistrationOwnership(registration);
+        const runtime = await this.validateRegistrationOwnership(registration);
         await this.assertRegistrationConflictFree(registration);
         try {
           await writeTaskObservationRegistration(registration, { stateDir: this.paths.stateDir });
@@ -955,7 +955,11 @@ export class WaitService {
             `Could not write task observation registration: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
-        result = await this.observer.registerObservation(registration);
+        const handoff = await this.observer.registerObservation(registration);
+        if (clientType === "mcp" && registration.origin?.host === "codex" && handoff.observing) {
+          handoff.codexWakeEligible = await this.observer.codexWakeEligible(runtime.config, registration);
+        }
+        result = handoff;
         this.touchActivity();
         this.notifyWorkChanged();
       } else if (envelope.request.method === "startTask") {

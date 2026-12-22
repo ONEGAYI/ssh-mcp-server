@@ -30,7 +30,7 @@ async function setup(t) {
   const market = { name, source: { source: 'directory', path: dir } };
   const installed = { id, name, enabled: true, version, rootPath: plugin, skillCount: 1,
     mcpServerNames: ['plugin:' + name + ':ssh-mcp-workspace'],
-    hookDetails: ['Stop', 'UserPromptSubmit', 'SessionStart'].map(event => ({ event, runnable: true })),
+    hookDetails: ['PreToolUse', 'Stop', 'UserPromptSubmit', 'SessionStart'].map(event => ({ event, runnable: true })),
     diagnostics: [] };
   const state = join(dir, 'state.json');
   await writeFile(join(dir, 'resources/glm/zcode.cjs'), [
@@ -88,6 +88,7 @@ test('offline installer refuses conflicts, disabled plugins, downgrades and inco
     [[market], [{ ...installed, mcpServerNames: [] }]],
     [[market], [{ ...installed, mcpServerNames: [...installed.mcpServerNames, 'plugin:' + name + ':ssh-mcp-setup'] }]],
     [[market], [{ ...installed, hookDetails: [] }]],
+    [[market], [{ ...installed, hookDetails: installed.hookDetails.filter(h => h.event !== 'PreToolUse') }]],
     [[market], [{ ...installed, rootPath: tmpdir() }]],
   ]) {
     const result = await run(markets, plugins);

@@ -1,6 +1,7 @@
 // Run only via python -I -B scripts/probes/v5-queue.py service after npm run build.
 // Synthetic remote, real task lifecycle and CLI. Refuse to exercise an existing profile.
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { realpath, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -77,8 +78,15 @@ try {
       _meta: { threadId: sessionId, callId: tool_use_id, 'x-codex-turn-metadata': { turn_id, thread_id: sessionId } } });
     assert.ok(!reply.isError);
     const task = JSON.parse(reply.content[0].text);
-    assert.equal(task.sessionId, sessionId);
-    assert.ok(['observing', 'already-observing', 'existing-event'].includes(task.registration.service?.status));
+    assert.equal(task.sessionId, undefined);
+    if (task.observing) {
+      assert.equal(task.wake, 'opted_in');
+      assert.equal(task.nextAction, 'work_or_yield');
+    } else {
+      assert.ok(existsSync(complete), 'first two commands must already be observed');
+      assert.equal(task.registration.service.status, 'existing-event');
+      assert.equal(task.nextAction, 'inspect_result');
+    }
   }
   await task();
   await task();

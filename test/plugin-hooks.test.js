@@ -55,6 +55,41 @@ function assertQuietNonBlocking(run, label = 'stop') {
   return output;
 }
 
+it('PreToolUse warms only this plugin command for a valid unambiguous project and never dispatches SSH', async () => {
+  await withRoot('preflight', async ({ root, env, stateDir }) => {
+    const event = { cwd: root, session_id: 'own', hook_event_name: 'PreToolUse',
+      tool_name: 'mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash', tool_input: { command: 'do-not-echo', intent: 'test' } };
+    function run(input) {
+      const reply = runHook('pre-tool-use', { input, env, timeoutMs: 5000 });
+      assertQuietNonBlocking(reply, 'PreToolUse');
+      assert.doesNotMatch(reply.stderr, /do-not-echo/);
+    }
+    run(event);
+    await writeSshConfig(root);
+    await writeProfile(root, '.ssh-mcp-workspace.a.json', { workspaceId: 'one' });
+    for (const patch of [
+      { tool_name: 'remote_bash' }, { tool_name: 'mcp__ssh_mcp_workspace__remote_bash' },
+      { tool_name: event.tool_name + '_other' }, { tool_name: event.tool_name.replace('bash', 'read') },
+      { session_id: '' }, { tool_input: null }, { tool_input: { ...event.tool_input, binding: 'missing' } },
+      { hook_event_name: 'PostToolUse' },
+    ]) run({ ...event, ...patch });
+    await writeProfile(root, '.ssh-mcp-workspace.b.json', { workspaceId: 'two' });
+    run(event);
+    assert.equal((await getWaitServiceStatus({ stateDir })).running, false);
+    const selected = { ...event.tool_input, binding: 'one' };
+    run({ ...event, tool_input: selected });
+    const first = await getWaitServiceStatus({ stateDir });
+    assert.equal(first.running, true);
+    assert.equal(first.service.observedTasks, 0);
+    assert.equal(await exists(join(root, 'state')), false, 'no job or transfer state');
+    run({ cwd: root, sessionId: 'own', hookEventName: 'PreToolUse', toolName: event.tool_name, toolInput: selected });
+    assert.equal((await getWaitServiceStatus({ stateDir })).service.serviceId, first.service.serviceId);
+    await stopService(stateDir);
+    run({ cwd: root, sessionId: 'own', hookEventName: 'PreToolUse', toolName: event.tool_name, toolInput: selected });
+    assert.equal((await getWaitServiceStatus({ stateDir })).running, true);
+  });
+});
+
 it('exits quickly without creating service state when there is no pending work', async () => {
   await withRoot('stop-idle', async ({ root, env, home, stateDir }) => {
     await writeSshConfig(root);

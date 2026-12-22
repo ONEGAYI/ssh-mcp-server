@@ -30,7 +30,7 @@
 - 需求、术语和调查记录统一放在 `docs/design/`；已确认且难以逆转的架构决策放在 `docs/adr/`，按需创建。
 - 未确认的建议必须标明待定；客户端支持、远端环境未经实测不得写成既成事实。
 - **分发纪律**：对外分发一律使用 `scripts/package-offline.mjs` 生成的离线目录包（外层含 Node 与生产依赖，ZCode 插件内联 JS 依赖、不带 Node）。在线插件市场只使用该脚本从同一成品生成的原生 ZIP，离线验收和对应资产发布前不切换市场；不提供轻量分发包（package-dist 已于 2026-09-14 移除）。每次版本发布（`gh release create`）必须附带对应版本的离线包资产：先 `npm run build`，再打包输出到 `ssh-mcp-<版本>-offline` 目录并压缩为同名 zip 上传 Release（先例：v2.0.1、v2.1.0）；只发 CHANGELOG 不附包不算发布完成。版本号须在 `package.json`、`package-lock.json`、`.zcode-plugin/plugin.json`、`marketplace.json` 四处同步递增；完整发布流程与插件渠道说明见 `.agents/skills/release/SKILL.md`（维护者向）。
-- **v5 本地集成检查**：V5-17 起默认生成两个本地市场，取代旧发布技能与 v4 验收清单中的 ZCode 双 MCP 检查。包根装 ZCode，`codex-market/` 装 Codex；各端隔离安装，核对一个 `ssh-mcp-workspace`、一个 setup 技能、三个本端钩子，ZCode 另验扩展。实际 tools/list 为旧 20 项加 remote_setup，名称唯一、注解与约束齐全，完整数组各 ≤20,480 B。保留四个旧入口的独立握手与 sessionId 契约。Codex 插件清单从 package.json 生成，不另设版本源；核对两端清单、release.json 与握手版本。升级回退先排空、停写、备份；不得用旧快照覆盖新增任务。详见 `docs/design/usage.md` 离线交付。仅本地构建，不代表已发布或人工验收。
+- **v5 本地集成检查**：V5-17 起默认生成两个本地市场，取代旧发布技能与 v4 验收清单中的 ZCode 双 MCP 检查。包根装 ZCode，`codex-market/` 装 Codex；各端隔离安装，核对一个 `ssh-mcp-workspace`、一个 setup 技能、本端钩子（ZCode 四个、Codex 三个），ZCode 另验扩展。实际 tools/list 为旧 20 项加 remote_setup，名称唯一、注解与约束齐全，完整数组各 ≤20,480 B。保留四个旧入口的独立握手与 sessionId 契约。Codex 插件清单从 package.json 生成，不另设版本源；核对两端清单、release.json 与握手版本。升级回退先排空、停写、备份；不得用旧快照覆盖新增任务。详见 `docs/design/usage.md` 离线交付。仅本地构建，不代表已发布或人工验收。
 - 功能实施遵守测试先行。用户已授权创建个人 fork 并推送，变更通过 fork 内的 PR 审阅；未授权直接合并或向上游提交 PR。
 - `AGENTS.md` 为通用规则入口；`CLAUDE.md` 仅导入并附加专属规则。
 
@@ -67,10 +67,11 @@
 - `src/services/session-context.ts`：可选的远端根规则与技能目录读取、宿主筛选和注入预算。
 - `docs/design/session-start-context.md`：ZCode/Codex/AGY 会话注入、每绑定开关与验收边界。
 - `docs/design/agy-adapter.md`：AGY 宿主适配、工作区插件隔离、`PreInvocation` 防刷屏与全局插件安装器设计。
-- `src/cli/plugin-hook.ts` / `hooks/` / `extension/`：ZCode 插件级 Stop/UserPromptSubmit/SessionStart hook 实现与稳定包装器、扩展入口与唤醒引擎；`extension/index.js` 是跟踪包装入口，`build/extension/main.js` 由 setup 技能构建。
+- `src/cli/plugin-hook.ts` / `hooks/` / `extension/`：ZCode 插件级 PreToolUse/Stop/UserPromptSubmit/SessionStart hook 实现与稳定包装器、扩展入口与唤醒引擎；`extension/index.js` 是跟踪包装入口，`build/extension/main.js` 由 setup 技能构建。
 - `src/core/plugin-zcode.ts` / `src/core/codex-server.ts`：各端单注册入口，通过 `plugin-candidate.ts` 共用 setup 和工作区工具；`plugin-workspace-server.ts` 保留旧 ZCode 入口和工作区工具注册。旧 `--workspace` 供项目模式 Codex、AGY 和旧项目。
 - `src/services/wait-service-*.ts`：共享等待服务协议/服务端/客户端/管理、任务观察、完成事件账本与投递状态机、传输托管；状态目录默认 `~/.ssh-mcp-agent/service/`。`src/cli/service-host.ts` 是服务宿主入口。
 - `src/services/codex-identity.ts` / `codex-migration.ts`：Codex 调用配对、成功探测和旧项目逐绑定迁移。
+- `src/services/plugin-preflight.ts`：ZCode 和 Codex 的 PreToolUse 共用本地绑定选择和共享服务预启动；Codex 的身份配对保留在 `src/cli/codex-pretool.ts`。
 - `src/cli/codex-wake.ts`：本机用户逐绑定授权、查询和关闭实验提醒。
 - `src/services/local-state-index.ts`：任务摘要与完成事件的进程内只读索引；按文件版本复用解析结果，限制并发读取。回归见 `test/wait-service-index.test.js`。
 - `src/services/plugin-bindings.ts` / `src/services/workspace-setup.ts`：插件绑定发现与会话归属解析、ZCode/Codex/AGY 项目接入及 `migrate_zcode` 迁移预览/应用。
