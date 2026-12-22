@@ -4,7 +4,7 @@
 
 ## [5.1.1] - 2026-12-22
 
-ZCode 和 Codex 在执行远端命令前按需启动共享等待服务。任务是否已接管，看本次回执的 `observing`；能否主动提醒，另看 `wake`。[PR #110](https://github.com/ONEGAYI/ssh-mcp-server/pull/110)
+ZCode 和 Codex 在执行远端命令前按需启动共享等待服务。任务是否已接管，看本次回执的 `observing`；能否主动提醒，另看 `wake`。[PR #110](https://github.com/ONEGAYI/ssh-mcp-server/pull/110) · [发布准备 #111](https://github.com/ONEGAYI/ssh-mcp-server/pull/111) · [下载 v5.1.1 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.1)
 
 ### Bug 修复
 
