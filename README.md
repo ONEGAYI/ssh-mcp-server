@@ -16,7 +16,7 @@
 1. **启动**：将本地双宿主包完整解压到固定目录（例如 `D:/Tools/ssh-mcp`），保存工作并完全退出 ZCode（含托盘），双击 `ZCode-Offline.cmd`。核对目录和版本后输入 `y`。安装器会核对来源、注册、缓存和实际工具目录。没有系统 Node 时，以后也从这里启动。
 2. **接入项目**：插件仅注册 `ssh-mcp-workspace`。在项目对话中调用 `remote_setup`（或先让 setup 技能引导）；它只在项目根生成 `.ssh-mcp-workspace.json` / `.ssh-mcp-workspace.<名称>.json` 与连接配置，**不向项目 `.zcode/config.json` 写 hook/MCP 条目**，不需要 ZCode 工作区 hook 信任；全新项目不会创建 `.zcode` 目录。
 3. **日常命令**：用 `remote_bash`（第一参数 `intent`，第二参数 `command`）发起远端命令，它登记并启动持久任务后立即返回 `jobId`，不占用主回合，也不需要原生后台 Bash 挂等待器。共享等待服务持续观察任务，完成结果先积攒，扩展只在原会话空闲时主动提醒；读取 `remote_output`/`remote_status` 并处理结果后用 `remote_ack` 确认（多项用 `jobIds` 批量）。启动后不要循环等待；有其他工作就继续，结果就绪再核对。
-4. **授权与服务**：插件清单声明 `sessions.write` 扩展授权；首次使用按 ZCode 提示授权，拒绝时完成事件仍保留在账本，由恢复提示与 `remote_pending` 接管。共享等待服务按需由插件 `Stop`/`UserPromptSubmit` hook 或 CLI 脱离启动，状态目录为 `~/.ssh-mcp-agent/service/`，空闲 5 分钟自动退出；用 `ssh-mcp-job service status|list|stop|reap` 排查或管理，MCP 的 `remote_service` 只读。
+4. **授权与服务**：插件清单声明 `sessions.write` 扩展授权；首次使用按 ZCode 提示授权，拒绝时完成事件仍保留在账本，由恢复提示与 `remote_pending` 接管。`PreToolUse` 在 `remote_bash` 前按需拉起共享等待服务；`Stop` 与 `UserPromptSubmit` 在有待办时补接，状态目录为 `~/.ssh-mcp-agent/service/`，空闲 5 分钟自动退出；用 `ssh-mcp-job service status|list|stop|reap` 排查或管理，MCP 的 `remote_service` 只读。
 5. **会话恢复**：`UserPromptSubmit` 插件 hook 离线提供绑定和本会话的待办、完成事件、传输及必要的故障提示，不连 SSH；`SessionStart` 远端规则/技能注入沿用每绑定 `sessionStart` 开关，默认关闭。会话去激活后共享服务继续观察；冷会话唤醒是否拉起新轮仍待 ZCode 4.2.1 实测。
 6. **旧项目迁移**：若项目 `.zcode/config.json` 仍有旧 setup 写入的 `ssh-workspace-*` MCP 与 `recovery.js`/`session-start.js` hook，先调用 `remote_setup action="migrate_zcode"` 获取预览，再用返回的 `revision` 确认清理；只移除归属旧条目，保留空节点、外来/Codex/AGY 条目、旧 profile、任务/传输状态与 SSH 配置。手动入口见 `node scripts/setup-workspace.mjs --zcode-migration --local-root <项目绝对路径>`（加 `--revision <rev> [--apply]` 确认执行）。
 7. **传输**：`remote_upload` / `remote_download` 由共享等待服务托管，不触发任务唤醒。在原会话用发起传输的工具查 `status`，处理终态结果后再 `ack`。
@@ -282,7 +282,9 @@ ZCode / Codex 插件的 `remote_search`（搜内容）与 `remote_find`（找文
 
 ### 后台构建与完成回传
 
-Codex 插件用 `remote_bash` 立即取得 jobId，按[实验通知与被动恢复](docs/design/usage.md#codex-wake)处理结果。
+两个插件都在命令执行前用 `PreToolUse` 按需启动服务。以本次 `remote_bash` 的 `observing` 判断任务是否已被接管，不用启动前的服务状态猜测。收到 `nextAction: "work_or_yield"`，有独立工作就继续，否则汇报进度并结束回合，不用 `sleep` 或循环查状态。
+
+ZCode 要在扩展获授权且会话空闲后才能主动提醒。Codex 仍默认被动恢复；`wake: "opted_in"` 表示此刻确认有授权，投递前还会复核。见[实验通知与被动恢复](docs/design/usage.md#codex-wake)。
 
 ZCode 插件模式：
 
@@ -354,7 +356,7 @@ CLI 等待时不逐块输出进度，断线后自动退避重试。项目模式 
 
 1. 停止提交新任务，记录原 `jobId` 和 `transferId`，处理待确认结果。用原版 `node build/cli/job.js service stop --drain` 排空，`service status` 核实退出。若返回 `SERVICE_VERSION_BUSY`，等待排空，不强停。退出共用状态目录的所有宿主（含托盘）、MCP、CLI、传输驱动和服务，禁止两代混写。
 2. 备份旧包、项目配置、连接库、绑定状态目录、`~/.ssh-mcp-agent/service/`（或自定义状态根）及 Codex 家目录中的迁移备份，保护访问权限。保留远端状态。新包完整解压至原安装路径，不叠加覆盖。
-3. 从原安装来源同步更新两个宿主中已安装的插件、服务和 CLI。ZCode 离线用包根启动器，Codex 用 `codex-market`，不要重复添加同名市场。遇到禁用、同版本缓存不符或不同来源时停下核对，不手改缓存。核对版本、每端一个 MCP、21 个工具、一个 setup 技能和三个本端钩子。
+3. 从原安装来源同步更新两个宿主中已安装的插件、服务和 CLI。ZCode 离线用包根启动器，Codex 用 `codex-market`，不要重复添加同名市场。遇到禁用、同版本缓存不符或不同来源时停下核对，不手改缓存。核对版本、每端一个 MCP、21 个工具、一个 setup 技能。新会话中 ZCode 应有四个钩子（含 `PreToolUse`、`Stop`），Codex 三个（含 `PreToolUse`，无 `Stop`）。
 4. **升级已有 AGY 项目**：对每个绑定调用 `remote_setup` 的 `inspect`，再用 `update` 传回相同的完整 `clients` 和当前 `revision`。也可在新离线包根目录运行 `runtime/node.exe scripts/setup-workspace.mjs --workspace "<绑定配置绝对路径>"` 预览，加 `--apply` 刷新注册。无需改名或搬迁目录。原来过长的插件名会缩短，若有自定义工具引用请同步更新。
 5. 重启客户端/MCP，在原对话中继续跟进任务；旧版项目钩子/项目 MCP 若仍在，按宿主流程确认或迁移。
 

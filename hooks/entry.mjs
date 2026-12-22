@@ -9,7 +9,7 @@ import { access } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 const subcommand = process.argv[2] ?? "";
-if (subcommand !== "stop" && subcommand !== "user-prompt-submit" && subcommand !== "session-start") {
+if (subcommand !== "pre-tool-use" && subcommand !== "stop" && subcommand !== "user-prompt-submit" && subcommand !== "session-start") {
   process.exit(0);
 }
 

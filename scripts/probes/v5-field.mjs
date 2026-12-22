@@ -182,7 +182,15 @@ async function check(root, pack, remote, config) {
           turn_id, tool_use_id, session_id, cwd, tool_input: input };
         run(node, [join(plugin, 'build/cli/codex-pretool.js')], { cwd, env, input: JSON.stringify(hook) });
         _meta = { threadId: session_id, callId: tool_use_id, 'x-codex-turn-metadata': { turn_id, thread_id: session_id } };
+      } else if (name === 'remote_bash') {
+        const { hooks } = JSON.parse(await readFile(join(plugin, 'hooks/hooks.json')));
+        const [{ matcher, hooks: [pre] }] = hooks.PreToolUse;
+        const tool_name = 'mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash';
+        assert.match(tool_name, new RegExp(matcher));
+        const event = { hook_event_name: 'PreToolUse', session_id, cwd, tool_name, tool_input: input };
+        run(node, pre.args.map(arg => arg.replace('${ZCODE_PLUGIN_ROOT}', plugin)), { cwd, env, input: JSON.stringify(event) });
       }
+      if (name === 'remote_bash') assert.equal(service('status').running, true, host + ' preflight');
       const result = await client.callTool({ name, arguments: input, _meta });
       const data = JSON.parse(result.content[0].text);
       assert.equal(Boolean(result.isError), expectedError, [host, name, data.code, data.message].join(' '));
@@ -192,12 +200,12 @@ async function check(root, pack, remote, config) {
   }
   try {
     assert.equal(service('status').running, false);
-    function checkColdStart(tool) {
+    function checkColdStart(host, tool) {
       const status = service('status');
-      assert.equal(status.running, true, 'Codex did not start the service for ' + tool);
+      assert.equal(status.running, true, host + ' did not start the service for ' + tool);
       assert.equal(status.service.stateDir, env.SSH_MCP_SERVICE_STATE_DIR);
       pids.add(status.service.pid);
-      console.log('Cold start from Codex', tool, 'without CLI ensure');
+      console.log('Cold start from', host, tool, 'without CLI ensure');
     }
     const hosts = { zcode: await connect('zcode'), codex: await connect('codex') };
     for (const [host, bindingName] of [['zcode', 'a'], ['codex', 'b']]) {
@@ -242,8 +250,7 @@ async function check(root, pack, remote, config) {
       console.log('Codex legacy preview, apply, SSH write/read, rollback: 5 files unchanged');
       return;
     }
-    // Codex has no Stop hook: first command (or upload in disconnect mode)
-    // must activate observation without another prompt. ZCode then shares it.
+    // Each host must handle a cold command without a Stop hook or a second prompt.
     for (const host of ['codex', 'zcode']) {
       const other = hosts[host === 'codex' ? 'zcode' : 'codex'];
       const call = (name, args = {}) => hosts[host].call(name, { binding: 'a', ...args });
@@ -262,11 +269,17 @@ async function check(root, pack, remote, config) {
         console.log(host, 'read, protected edit, binding selection OK');
 
         for (const batch of [1, 2, 3]) {
-          const cold = host === 'codex' && batch === 1;
+          const cold = batch === 1;
+          // The first host has already consumed every task and transfer.
+          if (cold && host === 'zcode') service('stop');
           if (cold) assert.equal(service('status').running, false);
-          const { jobId } = await call('remote_bash', { intent: 'field check', command: command(batch) });
+          const receipt = await call('remote_bash', { intent: 'field check', command: command(batch) });
+          const { jobId } = receipt;
           assert.ok(jobId);
-          if (cold) checkColdStart('remote_bash');
+          assert.equal(receipt.observing, true, JSON.stringify(receipt));
+          assert.equal(receipt.wake, host === 'zcode' ? 'if_granted_idle' : 'passive');
+          assert.equal(receipt.nextAction, 'work_or_yield');
+          if (cold) checkColdStart(host, 'remote_bash');
           if (batch === 1) {
             await hosts[host].close();
             hosts[host] = await connect(host);
@@ -279,13 +292,13 @@ async function check(root, pack, remote, config) {
           let task;
           for (let i = 0; i < 30; i++) {
             task = (await call('remote_pending')).tasks.find(t => t.jobId === jobId);
-            if (task?.eventId) break;
+            if (task?.state) break; // Only a ledger event adds state to the pending row.
             await sleep(500);
           }
-          assert.ok(task?.eventId, 'service event missing: ' + task?.state);
+          assert.equal(task?.state, batch === 3 ? 'cancelled' : 'exited', 'service event missing or unexpected');
           const output = await call('remote_output', { jobId });
           assert.equal(output.state, batch === 3 ? 'cancelled' : 'exited');
-          if (batch !== 3) assert.equal(Buffer.from(output.stdout.data, 'base64').toString(), 'field-' + batch);
+          if (batch !== 3) assert.equal(output.stdout.text, 'field-' + batch);
           assert.equal((await call('remote_ack', { jobId })).acknowledged, true);
           assert.deepEqual((await call('remote_pending')).tasks, []);
           console.log(host, 'batch', batch, output.state, 'event, scope, output, ack, pending=0');
@@ -300,7 +313,7 @@ async function check(root, pack, remote, config) {
         if (cold) assert.equal(service('status').running, false);
         const { transferId } = await call(tool, { action: 'start', localPath, path: host + '.bin', create: true });
         assert.ok(transferId);
-        if (cold) checkColdStart(tool);
+        if (cold) checkColdStart(host, tool);
         await hosts[host].close();
         hosts[host] = await connect(host);
         assert.equal((await call('remote_transfer_pending')).transfers[0]?.transferId, transferId);

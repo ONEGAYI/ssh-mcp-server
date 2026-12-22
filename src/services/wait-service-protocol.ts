@@ -39,6 +39,7 @@ export const WAIT_SERVICE_TRANSFER_METHODS = [
   "transferStart", "transferWait", "transferStatus", "transferResume",
   "transferCancel", "transferAck", "transferRegister",
 ] as const;
+export const MCP_REGISTER_TASK_TIMEOUT_MS = 1500;
 export const MAX_DELIVERY_EVENT_IDS = 50;
 export const DEFAULT_TASK_INTENT = "CLI task";
 export const MAX_TASK_DISPLAY_BYTES = 65536;
@@ -130,6 +131,8 @@ export interface WaitServiceRegisterTaskResult {
   sessionId: string;
   status: "observing" | "already-observing" | "existing-event" | "acknowledged";
   observing: boolean;
+  /** Optional, point-in-time eligibility only, never a delivery receipt. */
+  codexWakeEligible?: boolean;
 }
 
 export interface WaitServiceStatus {

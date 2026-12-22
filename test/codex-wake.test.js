@@ -73,6 +73,20 @@ function run(...args) {
   return { ...JSON.parse(result.stdout), exit: result.status };
 }
 
+test('service distinguishes a missing grant from an unreadable grant store without enabling delivery', async t => {
+  const { home, codexHome, created: { profilePath } } = await fixture(t);
+  const { resolveCodexWakeTarget } = await import('../build/services/codex-wake.js');
+  const { TaskObservationEngine } = await import('../build/services/wait-service-observation.js');
+  const config = await loadWorkspaceConfig(profilePath);
+  const origin = await taskOriginFor(config, 'codex', codexHome);
+  const observer = new TaskObservationEngine({ stateDir: join(home, 'isolated-service') });
+  const probe = () => observer.codexWakeEligible(config, { origin, sessionId: thread }, Date.now() + 1500);
+  assert.equal(await probe(), false, 'no local grant');
+  await writeFile(join(home, '.ssh-mcp-codex-wake-v1'), 'not a grant directory');
+  assert.equal(await probe(), undefined, 'grant store cannot be verified');
+  assert.equal(await resolveCodexWakeTarget(config, origin, thread), undefined, 'fail closed at delivery');
+});
+
 test('CLI refuses piped confirmation, missing CLI and legacy bindings, with a recovery path', async t => {
   const { created: { profilePath }, codexHome } = await fixture(t);
   const args = ['--profile', profilePath];

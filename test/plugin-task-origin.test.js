@@ -98,6 +98,12 @@ it('both v5 directories discourage habitual waits and help distinguishes host wa
       assert.match(description('remote_wait'), /once.*blocking.*start.*10s/i);
       assert.match(description('remote_wait'), /never poll/i);
       assert.doesNotMatch(description('remote_bash'), /remote_wait/);
+      assert.match(description('remote_bash'), /yield.*sleep/i);
+      assert.match(description('remote_bash'), host === 'codex' ? /passive/i : /idle/i);
+      if (host === 'codex') {
+        assert.doesNotMatch(description('remote_bash'), /only opted_in may notify/i);
+        assert.match(description('remote_bash'), /opted_in.*at (handoff|registration)/i);
+      }
       const { guide } = await call('remote_help');
       assert.match(guide, /remote_wait.*一次.*10 秒/);
       assert.match(guide, /不.*轮询/);
@@ -114,7 +120,8 @@ it('v5 starts report observation, not a wake promise, and legacy keeps the full 
       await service.start();
       for (const host of ['codex', 'zcode']) {
         const result = await start(await connect(host));
-        assert.deepEqual(result, { jobId: result.jobId, state: 'starting', binding: 'alpha', observing: true });
+        assert.deepEqual(result, { jobId: result.jobId, state: 'starting', binding: 'alpha', observing: true,
+          wake: host === 'codex' ? 'passive' : 'if_granted_idle', nextAction: 'work_or_yield' });
         assert.ok(Buffer.byteLength(JSON.stringify({ ...result, jobId: 'x'.repeat(36) })) <= 160);
       }
       const legacy = await start(await connect('legacy'));
@@ -129,11 +136,60 @@ it('v5 starts report observation, not a wake promise, and legacy keeps the full 
       assert.equal(done.observing, false);
       assert.equal(done.registration.service.status, 'existing-event');
       assert.match(done.warning, /remote_output/);
+      assert.equal(done.nextAction, 'inspect_result');
+      live.mock.mockImplementation(async () => ({ observing: false, status: 'acknowledged' }));
+      assert.equal((await start(call)).nextAction, 'already_handled');
       live.mock.mockImplementation(async () => { throw Object.assign(new Error('declined'), { code: 'REJECTED' }); });
       const rejected = await start(call);
       assert.equal(rejected.observing, false);
       assert.deepEqual(rejected.registration.service, { status: 'error', code: 'REJECTED', message: 'declined' });
       assert.match(rejected.warning, /remote_status.*do not restart/i);
+    } finally { await service.stop({ force: true }); }
+  });
+});
+
+it('Codex eligibility is scoped, time bounded, never a delivery promise or a leaked grant', async t => {
+  await fixture(t, async ({ connect, remote, stateDir }) => {
+    const calls = [];
+    const service = new WaitService({ stateDir, processStartTime: 'test:early-wake',
+      observation: observationOptions(runtimeFactory(remote).createRuntime, { codexWake: {
+        async resolve(config, origin, thread) {
+          calls.push([config.bindingName, origin.host, thread]);
+          if (thread === 'slow') return new Promise(() => {});
+          if (thread === 'error') throw new Error('private');
+          return thread === 'authorized' ? { executable: 'private', targetId: 'private', codexHome: 'private' } : undefined;
+        },
+      } }) });
+    try {
+      await service.start();
+      for (const [thread, expected] of [['authorized', 'opted_in'], ['other', 'passive'], ['error', 'unconfirmed'], ['slow', 'unconfirmed']]) {
+        const result = await start(await connect('codex', thread));
+        assert.equal(result.observing, true);
+        assert.equal(result.wake, expected);
+        assert.equal(result.nextAction, 'work_or_yield');
+        assert.doesNotMatch(JSON.stringify(result), /private/);
+      }
+      await start(await connect('zcode'));
+      assert.deepEqual(calls, ['authorized', 'other', 'error', 'slow'].map(id => ['alpha', 'codex', id]));
+    } finally { await service.stop({ force: true }); }
+  });
+});
+
+it('slow registration skips optional Codex eligibility rather than spending the task receipt deadline', async t => {
+  await fixture(t, async ({ connect, remote, stateDir }) => {
+    let elapsed = 0, probes = 0;
+    const service = new WaitService({ stateDir, processStartTime: 'test:slow-registration',
+      clock: { now: () => Date.now() + elapsed, setTimeout, clearTimeout },
+      authorizeScope: () => { elapsed += 1330; }, // 170 ms left of the MCP's 1500 ms budget
+      observation: observationOptions(runtimeFactory(remote).createRuntime, { codexWake: {
+        async resolve() { probes++; return new Promise(() => {}); },
+      } }) });
+    try {
+      await service.start();
+      const result = await start(await connect('codex'));
+      assert.equal(result.observing, true);
+      assert.equal(result.wake, 'unconfirmed');
+      assert.equal(probes, 0);
     } finally { await service.stop({ force: true }); }
   });
 });
@@ -155,14 +211,18 @@ it('candidate remote_bash writes the trusted host to both task and inbox without
   await fixture(t, async ({ connect, record, remote, stateDir }) => {
     for (const host of ['codex', 'zcode']) {
       const call = await connect(host);
-      const { jobId, registration, observing, warning } = await start(call);
+      const { jobId, registration, observing, warning, wake, nextAction } = await start(call);
+      assert.equal(wake, 'unconfirmed');
+      assert.equal(nextAction, 'work_or_yield');
+      assert.match(warning, host === 'zcode' ? /Stop.*handoff/ : /next prompt/);
+      assert.match(warning, /do not poll/i);
       assert.equal(observing, false);
       assert.equal(registration.status, 'recorded');
       assert.equal(registration.service.status, 'unavailable');
       assert.ok(registration.service.code);
       assert.equal(registration.path, undefined);
       assert.equal(registration.registrationId, undefined);
-      assert.match(warning, /remote_status.*do not restart/i);
+      assert.match(warning, /later.*remote_status.*do not restart/i);
       assert.doesNotMatch(warning, /wake|remote_wait/);
       const task = await record(jobId);
       assert.equal(task.origin?.host, host);

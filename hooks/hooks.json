@@ -1,5 +1,18 @@
 {
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash$",
+        "hooks": [
+          {
+            "type": "process",
+            "command": "node",
+            "args": ["${ZCODE_PLUGIN_ROOT}/hooks/entry.mjs", "pre-tool-use"],
+            "timeoutMs": 5000
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

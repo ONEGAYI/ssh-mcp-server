@@ -10,7 +10,7 @@
 
 ## ZCode：去掉重复的项目级接入
 
-先确认插件已启用，`remote_setup`、`remote_bindings` 和三个插件钩子均可用，且 `remote_bindings` 能发现目标。项目仍依赖旧接入时，不要先删配置。旧版 setup 写入的 `ssh-workspace-*` 服务或 `recovery.js`、`session-start.js` 钩子可能重复执行。
+先确认插件已启用，`remote_setup`、`remote_bindings` 和四个插件钩子（含 `PreToolUse`、`Stop`）均可用，且 `remote_bindings` 能发现目标。项目仍依赖旧接入时，不要先删配置。旧版 setup 写入的 `ssh-workspace-*` 服务或 `recovery.js`、`session-start.js` 钩子可能重复执行。
 
 1. 调 `remote_setup({"action":"migrate_zcode","localRoot":"D:/RemoteWork/chip"})`。不带 revision 只预览项目 `.zcode/config.json`，不写文件、不连 SSH。
 2. 分别说明 `wouldRemove`、`conflicts`、`kept`。没有可移除项就结束；不要根据同名前缀自行判定归属。

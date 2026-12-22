@@ -9,7 +9,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 import { parseHookOutput, runHook, writeInbox } from './fixtures/plugin-hooks.mjs';
 import { CommandLineParser } from '../build/cli/command-line-parser.js';
-import { runPluginSessionStartInput, runStopHookInput, runUserPromptSubmitInput } from '../build/cli/plugin-hook.js';
+import { runPreToolUseInput, runPluginSessionStartInput, runStopHookInput, runUserPromptSubmitInput } from '../build/cli/plugin-hook.js';
 
 const entry = fileURLToPath(new URL('../build/core/plugin-zcode.js', import.meta.url));
 const namespace = 'com.zcode/request-context';
@@ -181,6 +181,10 @@ it('ZCode checks the MCP root before reading SessionStart rules, prompting or re
   body(await call('remote_bindings', meta(a, session_id)));
   let opened = 0;
   const event = { session_id, cwd: b };
+  await runPreToolUseInput({ ...event, hook_event_name: 'PreToolUse',
+    tool_name: 'mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash', tool_input: { intent: 'x', command: 'true' } },
+    { env, ensureService: async () => { opened++; throw new Error('foreign work'); } });
+  assert.equal(opened, 0);
   const output = await runPluginSessionStartInput({ ...event, hook_event_name: 'SessionStart', source: 'startup' },
     { env, openRuntime: async () => { opened++; throw new Error('foreign rules'); } });
   assert.equal(opened, 0);
@@ -204,6 +208,31 @@ it('a bound ZCode hook can establish ownership before MCP; empty projects are sk
   await bind(b, 'beta', ['zcode']);
   body(await call('remote_bindings', meta(b, 'hook-first')), 'WORKSPACE_MISMATCH');
   body(await call('remote_bindings', meta(a, 'hook-first')));
+});
+
+it('ZCode preflight claims only a selected project and concurrent hooks cannot warm two roots', async t => {
+  const { call, a, b, bind, env } = await fixture(t);
+  await bind(b, 'beta', ['zcode']);
+  const warmed = [];
+  const preflight = (cwd, session_id, binding) => runPreToolUseInput({
+    cwd, session_id, hook_event_name: 'PreToolUse',
+    tool_name: 'mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash',
+    tool_input: { binding, intent: 'probe', command: 'true' },
+  }, { env, ensureService: async () => { warmed.push(cwd); } });
+
+  await preflight(a, 'not-selected', 'missing');
+  body(await call('remote_bindings', meta(b, 'not-selected')));
+  assert.deepEqual(warmed, []);
+  await preflight(a, 'preflight-first', 'alpha');
+  assert.deepEqual(warmed, [a]);
+  body(await call('remote_bindings', meta(b, 'preflight-first')), 'WORKSPACE_MISMATCH');
+  body(await call('remote_bindings', meta(a, 'preflight-first')));
+
+  warmed.length = 0;
+  await Promise.all([preflight(a, 'hook-race'), preflight(b, 'hook-race')]);
+  assert.equal(warmed.length, 1);
+  body(await call('remote_bindings', meta(warmed[0], 'hook-race')));
+  body(await call('remote_bindings', meta(warmed[0] === a ? b : a, 'hook-race')), 'WORKSPACE_MISMATCH');
 });
 
 it('concurrent first use of a ZCode session cannot pin both directories', async t => {

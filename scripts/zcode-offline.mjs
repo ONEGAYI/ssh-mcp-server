@@ -76,7 +76,7 @@ async function checkRegistration(item, version) {
   const ready = item?.enabled && item.version === version && item.rootPath && item.skillCount === 1 &&
     !item.diagnostics?.length &&
     item.mcpServerNames?.length === 1 && item.mcpServerNames[0] === 'plugin:' + name + ':ssh-mcp-workspace' &&
-    ['Stop', 'UserPromptSubmit', 'SessionStart'].every(e => item.hookDetails?.some(h => h.event === e && h.runnable));
+    ['PreToolUse', 'Stop', 'UserPromptSubmit', 'SessionStart'].every(e => item.hookDetails?.some(h => h.event === e && h.runnable));
   if (!ready) throw Error('插件注册不完整，请在 ZCode 中检查版本、启用状态和诊断。');
   // A previous source install or a different local build can share this
   // version. Never silently accept stale code or edit the host's cache.
@@ -89,7 +89,7 @@ async function checkRegistration(item, version) {
     }
   }
   await checkTools(item.rootPath, version);
-  console.log('已确认 SSH MCP Server ' + version + '：一个 MCP、21 个工具、三个钩子、setup 技能。\n缓存：' + item.rootPath);
+  console.log('已确认 SSH MCP Server ' + version + '：一个 MCP、21 个工具、四个钩子、setup 技能。\n缓存：' + item.rootPath);
 }
 
 async function main() {

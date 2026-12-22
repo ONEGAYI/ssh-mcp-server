@@ -15,3 +15,12 @@
 - search：v5 remote_search 和 remote_find 使用已有 respectGitignore，单次显式 true/false > 显式绑定 policy.search.respectGitignore > 未设置默认 true；false 全量仍守 .git、路径、隐藏项及扫描预算。尊重项目 .gitignore 而非硬编码排除 node_modules；保留旧入口未设置时原行为。核对从子目录搜索、嵌套规则、后端回退及分页。测试含忽略和未忽略的依赖目录、显式反转两种方向，检查真实策略传递。
 - 集成：协调者负责 src/core/workspace-tools.ts 的接线、搜索与输出说明/参数、集成测试、文档。tasks 在 src/core/task-view.ts 导出 taskView(name: string, value: unknown): unknown；payload 在 src/core/payload-view.ts 导出 payloadView(name: string, value: unknown, input: Record<string, any>): unknown。非负责工具原样透传；协调者只在 v5（显式 hostSession=true）序列化前接两视图。tasks 直接在 plugin-workspace-server.ts 处理 v5 bash；bindings 由协调者接线。输出可传 format: "auto" | "base64"，仅 v5 公开，未传视为 auto。
 - 验收：工具名称 21 项不变，tools/list 每宿主不超过 20,480 B，相关 Node / Python 测试与独立审查。先测后改，长命令首轮记日志和退出码，不以本机验证替代桌面与 CentOS 7 验收。
+
+## 后续验证：在命令前接管（2026-12-22）
+
+现场反馈：看到全局服务未运行时，模型改用 Shell sleep 维持回合，既延后 ZCode 的 Stop 补接，也可能让会话一直无法进入空闲。改为两端插件在 PreToolUse 按绑定预启动，任务仍由 MCP 登记、派发一次。接管与通知分开报告，[回执与恢复方式](usage.md#后台任务)以单任务为准。
+
+- **ZCode**：本机随附 CLI 0.18.4 的 app-server（desktop surface）对接回环模型，在隔离用户安装测试插件。先用模拟 MCP 确认工具名为 `mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash`，精确匹配钩子触发且进程在宿主退出后存活。再用本分支打包的插件、回环 SSH 和非 root WSL 执行器实测：发送前服务未运行，首次 SSH 请求时已在线，模型收到 `observing=true`、`wake=if_granted_idle`、`nextAction=work_or_yield`。退出 app-server 后仍为同一服务进程，完成账本记录退出码 0。
+- **Codex**：沿用单个 PreToolUse 配对并按需启动。服务端在验证任务归属并接管后才检查通知资格。登记预算为 1,500 ms，剩余不超过 300 ms 时跳过检查；否则最多用 200 ms 检查，给回执预留 100 ms。跳过或超时均返回 `wake=unconfirmed`，超时不改变已接管事实。检查结果只用于提示，不能作为投递授权。隔离 CLI 0.179.0 的本地模拟模型与合成远端探针验证了授权回执、两批入队（2+1）及重启恢复。
+- **复测入口**：Windows 构建后运行 `node scripts/probes/v5-field.mjs`，用包内钩子和 MCP 在两端各自冷启动，核对接管、同会话取回、跨宿主隔离、取消、确认及传输。此探针构造宿主事件，不替代上面的实际 ZCode 调用。Codex 队列使用 `python -I -B scripts/probes/v5-queue.py service`。两端隔离安装核对 ZCode 四钩子、Codex 三钩子，工具各 21 个，分别为 19,394 B 和 19,471 B。
+- **现场待验**：新开会话后执行长任务，观察真实模型是否让出回合、扩展授权与空闲投递是否正常，未授权时能否从原会话恢复。目标 CentOS 7 和真实桌面通知仍需人工验收。

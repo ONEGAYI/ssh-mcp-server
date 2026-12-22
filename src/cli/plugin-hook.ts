@@ -9,6 +9,7 @@
  */
 import { isAbsolute, join, resolve } from "node:path";
 import { pinZcodeProject, zcodeProject } from "../services/zcode-identity.js";
+import { prewarmForBinding } from "../services/plugin-preflight.js";
 import { codexHookIdentity } from "../services/codex-identity.js";
 import { canWakeZcode, identityStateDirectory, type WorkspaceConfig } from "../config/workspace.js";
 import {
@@ -49,7 +50,7 @@ import { SERVER_CONFIG } from "../config/server.js";
 import { formatSessionStartOutput, sessionStartContext } from "../services/session-context.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
 
-export const PLUGIN_HOOK_SUBCOMMANDS = ["stop", "user-prompt-submit", "session-start"] as const;
+export const PLUGIN_HOOK_SUBCOMMANDS = ["pre-tool-use", "stop", "user-prompt-submit", "session-start"] as const;
 export type PluginHookSubcommand = (typeof PLUGIN_HOOK_SUBCOMMANDS)[number];
 
 export const MAX_HOOK_INPUT_BYTES = 1024 * 1024;
@@ -210,6 +211,20 @@ function parseJsonRecord(text: string | undefined): JsonRecord | undefined {
     return isRecord(value) ? value : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** ZCode plugin MCP name observed on the host's PreToolUse wire. The
+ * manifest matcher is a filter, not a substitute for checking the event. */
+export async function runPreToolUseInput(raw: JsonRecord, deps: PluginHookDeps = {}): Promise<void> {
+  if (deps.host === "codex" || !isRecord(raw)
+      || pickHookString(raw, "tool_name", "toolName") !== "mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash") return;
+  const args = raw.tool_input ?? raw.toolInput;
+  if (!isRecord(args) || typeof args.intent !== "string" || !args.intent.trim() || args.intent.length > 500
+      || typeof args.command !== "string" || !args.command.trim()) return;
+  const input = await parseHookInput(raw, "PreToolUse", deps);
+  if (input) {
+    await prewarmForBinding({ host: "zcode", cwd: input.cwd, sessionId: input.sessionId }, args.binding, deps);
   }
 }
 
@@ -503,7 +518,7 @@ function buildUserPromptContext(
   if (done.length || pending.length) {
     lines.push("按原 binding 和 jobId 用 remote_status 核对一次终态、退出码和日志截断情况；按需用 remote_output 读日志，处理完终态结果后再 remote_ack（可批量 jobIds）。");
     if (pending.length) {
-      lines.push(host === "zcode" ? "ZCode 主动提醒需授权且会话空闲。" : "Codex 默认在下次输入时恢复。");
+      lines.push(host === "zcode" ? "ZCode 主动提醒需授权且会话空闲。无其他工作就结束本轮，Stop 可补接，不要 sleep 等待。" : "Codex 默认在原线程下次输入时恢复。无其他工作就汇报进度并结束本轮，不要 sleep 等待。");
     }
   }
   if (transfers.length) {
@@ -738,7 +753,10 @@ async function handleStop(): Promise<string> {
 export async function runPluginHook(subcommand: string, host: Host = "zcode"): Promise<void> {
   if (!isPluginHookSubcommand(subcommand)) return;
   let output = "{}\n";
-  if (subcommand === "stop" && host === "zcode") output = await handleStop();
+  if (subcommand === "pre-tool-use" && host === "zcode") {
+    const input = parseJsonRecord(await readHookInputText());
+    if (input) await runPreToolUseInput(input);
+  } else if (subcommand === "stop" && host === "zcode") output = await handleStop();
   else if (subcommand === "user-prompt-submit") output = await handleUserPromptSubmit(host);
   else if (subcommand === "session-start") output = await handleSessionStart(host);
   await writeStdout(output);

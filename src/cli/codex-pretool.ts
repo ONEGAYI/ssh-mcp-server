@@ -1,6 +1,5 @@
 import { codexHookIdentity, registerCodexCall } from "../services/codex-identity.js";
-import { discoverHookBindings, selectWorkspaceBinding } from "../services/plugin-bindings.js";
-import { ensureWaitService } from "../services/wait-service-admin.js";
+import { prewarmForBinding } from "../services/plugin-preflight.js";
 
 // Codex has no Stop hook. Start the detached host here, not in the MCP's
 // Windows process job. Only inspect the local profile; no SSH in this hook.
@@ -12,19 +11,10 @@ async function prepareService(event: NonNullable<Awaited<ReturnType<typeof regis
   const transfer = tool === "mcp__ssh_mcp_workspace__remote_upload" || tool === "mcp__ssh_mcp_workspace__remote_download";
   if (tool !== "mcp__ssh_mcp_workspace__remote_bash" &&
       !(transfer && (action === undefined || action === "start" || action === "resume" || action === "status" || action === "cancel"))) return;
-  try {
-    const { cwd } = await codexHookIdentity(event);
-    const { discovery } = await discoverHookBindings(cwd, "codex");
-    selectWorkspaceBinding(discovery, binding);
-  } catch {
-    // No binding, conflicting pin or ambiguous selector: let the MCP report it.
-    return;
+  const identity = await codexHookIdentity(event).catch(() => undefined);
+  if (identity && await prewarmForBinding({ host: "codex", cwd: identity.cwd }, binding) === "unavailable") {
+    process.stderr.write("SSH MCP: background service unavailable. Use the tool receipt; resume on the next prompt, do not poll.\n");
   }
-  // The 5s hook budget includes identity checks and the first connection,
-  // hello and status request, which run before the service startup deadline.
-  await ensureWaitService({ connectTimeoutMs: 150, requestTimeoutMs: 300, startTimeoutMs: 3000 }).catch(() => {
-    process.stderr.write("SSH MCP: background service unavailable. Check service status and use remote_pending.\n");
-  });
 }
 
 // Never echo hook input: it may contain a command, file text or connection settings.
