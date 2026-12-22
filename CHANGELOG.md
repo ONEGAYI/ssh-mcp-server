@@ -4,7 +4,7 @@
 
 ## [5.1.2] - 2026-12-22
 
-ZCode 和 Codex 的 `remote_bash` 启动失败时，现在能看到卡在哪一步、命令是否已派发，以及能否重试。[修复与审查 #113](https://github.com/ONEGAYI/ssh-mcp-server/pull/113)
+ZCode 和 Codex 的 `remote_bash` 启动失败时，现在能看到卡在哪一步、命令是否已派发，以及能否重试。[修复与审查 #113](https://github.com/ONEGAYI/ssh-mcp-server/pull/113) · [发布准备 #114](https://github.com/ONEGAYI/ssh-mcp-server/pull/114) · [下载 v5.1.2 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.2)
 
 ### Bug 修复
 
