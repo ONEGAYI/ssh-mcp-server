@@ -51,6 +51,8 @@ export type TaskStartStage = "ssh_connect" | "helper_install" | "task_register" 
 
 export interface TaskStartOptions {
   onStage?: (stage: TaskStartStage) => void;
+  /** Notify the pool before any local recovery writes can stall. */
+  onStartFailure?: (cause: unknown) => void;
   signal?: AbortSignal;
   onDispatch?: (jobId: string) => void;
 }
@@ -237,6 +239,7 @@ export class TaskService {
       });
       await atomicJson(join(directory, "started.json"), { confirmed: true });
     } catch (cause) {
+      options.onStartFailure?.(cause);
       // Before the transport writes stdin, neither cancellation nor a failed
       // SSH connection authorizes a future observer to start the command.
       if (signal && !dispatched) {

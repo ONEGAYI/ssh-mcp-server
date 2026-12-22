@@ -401,7 +401,7 @@ export class SSHConnectionManager {
         }
       });
 
-      client.on("error", (err: Error) => {
+      client.on("error", (err: Error & { level?: string }) => {
         this.connected.set(key, false);
         if (this.clients.get(key) === client || this.shellStreams.has(key)) {
           this.invalidateConnection(key);
@@ -410,7 +410,7 @@ export class SSHConnectionManager {
           new ToolError(
             "SSH_CONNECTION_FAILED",
             `SSH connection [${key}] failed: ${err.message}`,
-            true,
+            err.level !== "client-authentication",
           ),
         );
       });

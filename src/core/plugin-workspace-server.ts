@@ -46,6 +46,7 @@ import { startReceipt } from "./task-view.js";
 import { payloadView } from "./payload-view.js";
 
 export const TASK_GUIDE = `observing=true 表示服务已接管任务，不代表通知已送达。work_or_yield：继续独立工作，没事可做就汇报进度并结束本轮。不要用 sleep、循环命令或反复查服务状态等待。仅在下一步必须等结果或需核对启动回执时，用原 jobId 调用 remote_wait 一次（最多 10 秒）。超时就停止等待，不轮询，也不改刷 remote_status 或 remote_pending。没有其他工作时汇报进度，稍后在原会话继续。
+启动异常按 nextAction 处理：只有 retry_once 可按需重试一次；stop 停止，check_connection 先核对连接，check_status 只用原 jobId 查 remote_status，禁止重发。
 用 remote_output / remote_status 核对结果，处理后再 remote_ack（同绑定多项用 jobIds）。日志默认返回 text，非 UTF-8 或跨字符分块保留 Base64 data，按各流 nextOffset 续读。
 remote_find / remote_search 默认按 .gitignore 过滤；单次 respectGitignore=false 可搜全量（仍排除 .git），覆盖绑定策略。检查 reason 和 nextCursor。`;
 
@@ -105,11 +106,11 @@ interface Launch {
 }
 
 function runtimeFailure(error: unknown) {
-  const fault = error as { code?: string; cause?: { code?: string } } | undefined;
+  type Fault = { code?: string; retriable?: boolean; cause?: Fault };
+  const fault = error as Fault | undefined;
   // TaskService wraps errors at the dispatch boundary to preserve replay safety.
-  const code = fault?.cause?.code ?? fault?.code ?? "";
-  return /^(SSH_CONNECTION_|COMMAND_(EXECUTION_ERROR|TIMEOUT|STATE_UNKNOWN)|HELPER_|INVALID_HELPER_RESPONSE)/.test(code)
-    ? code : undefined;
+  return [fault, fault?.cause].find(item =>
+    /^(SSH_CONNECTION_|COMMAND_(EXECUTION_ERROR|TIMEOUT|STATE_UNKNOWN)|HELPER_|INVALID_HELPER_RESPONSE)/.test(item?.code ?? ""));
 }
 
 function launchFailure(error: unknown, stage: LaunchStage, interruption?: Interruption) {
@@ -117,18 +118,21 @@ function launchFailure(error: unknown, stage: LaunchStage, interruption?: Interr
   const transport = runtimeFailure(error);
   const sent = fault.code === "START_UNCONFIRMED";
   if (!sent && fault.code !== "START_NOT_SENT" && !transport) return toolFailure(error);
-  const reason = interruption ?? (transport?.endsWith("_TIMEOUT") ? "timeout" : "failure");
-  const retry = !sent && reason !== "cancelled" && (reason === "timeout"
-    || transport === "SSH_CONNECTION_FAILED" || transport === "COMMAND_EXECUTION_ERROR"
-    || transport === "COMMAND_STATE_UNKNOWN");
+  const reason = interruption ?? (transport?.code?.endsWith("_TIMEOUT") ? "timeout" : "failure");
+  const retry = !sent && reason !== "cancelled" && transport?.retriable !== false
+    && (reason === "timeout" || transport?.retriable === true);
   const nextAction = sent ? "check_status" : reason === "cancelled" ? "stop" : retry ? "retry_once" : "check_connection";
   const message = sent
     ? "Check remote_status with the original jobId. Do not rerun the command."
     : reason === "cancelled" ? "Cancelled before dispatch. Do not retry."
     : retry ? "Command not started. Retry remote_bash once if still needed; do not loop."
     : "Command not started. Check the binding and remote_workspace before retrying.";
-  return { ...toolSuccess({ ...fault, stage, reason, retriable: retry, nextAction,
-    message: interruption ? message : `${fault.message} ${message}` }), isError: true as const };
+  const code = !sent && reason === "timeout" ? "START_NOT_SENT" : fault.code;
+  return { ...toolSuccess({
+    ...fault, code, stage, reason, retriable: retry, nextAction,
+    ...(transport?.code && code !== transport.code && { transportCode: transport.code }),
+    message: interruption ? message : `${fault.message} ${message}`,
+  }), isError: true as const };
 }
 
 // Unlike the wait service, a shared MCP may never reach global quiescence.
@@ -304,7 +308,8 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         signal: launch.signal,
         onStage: stage => { launch.stage = stage; },
         onDispatch: id => { launch.dispatched = id; },
-      }).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent, {}, context.origin));
+        onStartFailure: error => { if (runtimeFailure(error)) context.retire?.(); },
+      }).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent, { pluginReceipt: hostSession }, context.origin));
       launch.stage = "handoff";
       let registration: Record<string, unknown>;
       let warning: string | undefined;

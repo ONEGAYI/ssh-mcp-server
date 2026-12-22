@@ -141,7 +141,8 @@ for (const host of ['zcode', 'codex']) {
       });
       const args = { intent: 'probe', command: 'true' };
       for (failAt of ['task_register', 'task_start']) {
-        const e = await call('remote_bash', args, failAt === 'task_start' ? 'START_NOT_SENT' : 'COMMAND_TIMEOUT');
+        const e = await call('remote_bash', args, 'START_NOT_SENT');
+        assert.equal(e.transportCode, 'COMMAND_TIMEOUT');
         assert.equal(e.stage, failAt);
         assert.equal(e.reason, 'timeout');
         assert.equal(e.nextAction, 'retry_once');
@@ -229,6 +230,70 @@ it('launch: distinguish SSH setup from helper deployment inside the same 25s bud
   }, { useClient: true });
 });
 
+it('launch review: retire failed SSH immediately even while a late rejection is being persisted', async t => {
+  const { TaskService } = await import('../build/services/task-service.js');
+  const inside = Promise.withResolvers(), resume = Promise.withResolvers();
+  const save = TaskService.prototype.saveRejection;
+  t.mock.method(TaskService.prototype, 'saveRejection', async function(...args) {
+    inside.resolve();
+    await resume.promise;
+    return save.apply(this, args);
+  });
+  await fixture(t, async ({ connect, remote }) => {
+    const clients = [];
+    t.mock.method(RemoteAgentClient.prototype, 'call', async function(action, request, opts) {
+      if (action === 'task_register') clients.push(this);
+      if (action === 'task_start' && clients.length === 1) {
+        opts.beforeSend();
+        throw Object.assign(new Error('lost after dispatch'), { code: 'COMMAND_TIMEOUT' });
+      }
+      return remote.call(action, request, opts);
+    });
+    const call = await connect('codex');
+    const first = call('remote_bash', { command: 'true', intent: 'first' }, 'START_UNCONFIRMED');
+    try {
+      await inside.promise;
+      await start(call);
+      assert.notEqual(clients[0], clients[1]);
+    } finally {
+      resume.resolve();
+      await first;
+    }
+  }, { useClient: true });
+});
+
+it('launch review: permanent SSH failures are not retryable, including wrapped failures', async t => {
+  await fixture(t, async ({ connect, remote }) => {
+    const call = await connect('zcode');
+    const send = remote.call;
+    for (const phase of ['task_register', 'task_start']) {
+      remote.call = async (action, request, opts) => {
+        if (action === phase) throw Object.assign(new Error('bad proxy'), { code: 'SSH_CONNECTION_FAILED', retriable: false });
+        return send(action, request, opts);
+      };
+      const e = await call('remote_bash', { intent: 'test', command: 'true' },
+        phase === 'task_start' ? 'START_NOT_SENT' : 'SSH_CONNECTION_FAILED');
+      assert.equal(e.retriable, false);
+      assert.equal(e.nextAction, 'check_connection');
+    }
+  });
+});
+
+it('launch review: authentication rejection requires checking the connection, not retrying', async t => {
+  const { SSHConnectionManager } = await import('../build/services/ssh-connection-manager.js');
+  const { EventEmitter } = await import('node:events');
+  t.mock.method(SSHConnectionManager.prototype, 'createClient', () => Object.assign(new EventEmitter(), {
+    connect() { this.emit('error', Object.assign(new Error('auth'), { level: 'client-authentication' })); },
+  }));
+  await fixture(t, async ({ connect }) => {
+    const call = await connect('codex');
+    const e = await call('remote_bash', { intent: 'test', command: 'pwd' }, 'SSH_CONNECTION_FAILED');
+    assert.equal(e.stage, 'ssh_connect');
+    assert.equal(e.nextAction, 'check_connection');
+    assert.equal(e.retriable, false);
+  }, { useClient: true });
+});
+
 it('both v5 directories discourage habitual waits and help distinguishes host wake availability', async t => {
   await fixture(t, async ({ connect }) => {
     for (const host of ['codex', 'zcode']) {
@@ -247,6 +312,7 @@ it('both v5 directories discourage habitual waits and help distinguishes host wa
       const { guide } = await call('remote_help');
       assert.match(guide, /remote_wait.*一次.*10 秒/);
       assert.match(guide, /不.*轮询/);
+      assert.match(guide, /retry_once.*一次.*check_status.*remote_status/);
       assert.match(guide, host === 'codex' ? /默认.*被动/ : /授权.*空闲/);
     }
   });
@@ -441,7 +507,8 @@ it('lost start receipt survives plugin exit; a late service reconciles the same 
     const { jobId } = error;
     const [inbox] = (await readTaskObservations({ stateDir })).registrations;
     assert.deepEqual(inbox.origin, (await record(jobId)).origin);
-    assert.match(error.message, /remote_wait/);
+    assert.doesNotMatch(error.message, /remote_wait/);
+    assert.match(error.message, /remote_status.*do not rerun/i);
     assert.equal(error.nextAction, 'check_status');
     assert.equal(error.retriable, false);
     const service = new WaitService({ stateDir, processStartTime: 'test:plugin-start',

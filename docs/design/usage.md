@@ -364,7 +364,7 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 | `check_status` | 已派发，结果未知。只用原 `jobId` 查 `remote_status`，不要重新执行或改用 SSH CLI 重发。 |
 | `check_connection` | 未派发。核对绑定，使用 `remote_workspace` 检查远端通路，修复后再决定是否重试。 |
 
-`START_NOT_SENT` 表示未派发，`START_UNCONFIRMED` 表示已派发但前台没有拿到完整回执。`reason` 区分超时（`timeout`）、宿主取消（`cancelled`）和其他错误（`failure`）。`stage` 指明截止或失败时正在进行的步骤：`discovery` 发现绑定、`ssh_connect` 建连、`helper_install` 部署执行器、`task_register` 登记、`task_record` 本地保存、`task_start` 派发、`handoff` 交接观察。宿主取消后若没有收到回执，先查原会话的 `remote_pending`。
+`START_NOT_SENT` 表示未派发，`START_UNCONFIRMED` 表示已派发但前台没有拿到完整回执。底层 SSH 或执行器交换先超时时，`transportCode` 保留底层错误码。`reason` 区分超时（`timeout`）、宿主取消（`cancelled`）和其他错误（`failure`）。`stage` 指明截止或失败时正在进行的步骤：`discovery` 发现绑定、`ssh_connect` 建连、`helper_install` 部署执行器、`task_register` 登记、`task_record` 本地保存、`task_start` 派发、`handoff` 交接观察。宿主取消后若没有收到回执，先查原会话的 `remote_pending`。
 
 `remote_bash` 返回任务编号，不代表执行完毕。以 `observing: true` 为本次任务的接管回执，不能用某次全局 `remote_service` 的进程快照代替。主动通知另看 `wake`：
 
