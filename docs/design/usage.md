@@ -355,6 +355,17 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 
 两个插件都在 `remote_bash` 之前通过 `PreToolUse` 按需启动本机共享服务，不发 SSH 或执行命令。ZCode 精确匹配本插件的命令入口，选中有效绑定后先确认会话归属，再启动服务。同一会话不能切换项目，换项目请新开会话。Codex 沿用原钩子做身份配对和传输预启动。服务空闲退出后，不需要手工拉起。ZCode 更新后须新开会话使钩子目录生效。
 
+两端插件的 `remote_bash` 从发现绑定起最多等 25 秒；这不限制远端命令运行时长。启动异常时先看 `nextAction`，不要因为 `remote_bindings` 能列出本地配置就判定 SSH 已连通。
+
+| 恢复动作 | 怎么做 |
+|---|---|
+| `retry_once` | 已确认这次没有发送启动请求。仍需执行时可用原参数重试一次；再次失败就停止，保留阶段和错误码。 |
+| `stop` | 宿主已取消且尚未派发，不自动重试。 |
+| `check_status` | 已派发，结果未知。只用原 `jobId` 查 `remote_status`，不要重新执行或改用 SSH CLI 重发。 |
+| `check_connection` | 未派发。核对绑定，使用 `remote_workspace` 检查远端通路，修复后再决定是否重试。 |
+
+`START_NOT_SENT` 表示未派发，`START_UNCONFIRMED` 表示已派发但前台没有拿到完整回执。`reason` 区分超时（`timeout`）、宿主取消（`cancelled`）和其他错误（`failure`）。`stage` 指明截止或失败时正在进行的步骤：`discovery` 发现绑定、`ssh_connect` 建连、`helper_install` 部署执行器、`task_register` 登记、`task_record` 本地保存、`task_start` 派发、`handoff` 交接观察。宿主取消后若没有收到回执，先查原会话的 `remote_pending`。
+
 `remote_bash` 返回任务编号，不代表执行完毕。以 `observing: true` 为本次任务的接管回执，不能用某次全局 `remote_service` 的进程快照代替。主动通知另看 `wake`：
 
 | 回执 | 本轮怎么做 |
@@ -387,7 +398,6 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 #### ZCode 插件
 
 - 直接调用 `remote_bash`（第一参数 `intent`，第二参数 `command`），登记并启动持久任务后立即返回 `jobId` 与 `state=starting`；主回合不被等待占用，不需要 ZCode 原生后台 Shell，也不需要 `ssh-mcp-job run` 等待器。未能正常登记时，按返回的警告和原 `jobId` 恢复。
-- 启动调用最多等 25 秒，不限制任务运行时长。`START_NOT_SENT` 表示未发送启动请求；`START_UNCONFIRMED` 表示已发送但尚未核实，请用原 `jobId` 查 `remote_status`，不要重新运行命令。若宿主取消后没有收到编号，先查原会话的 `remote_pending`。
 - 若客户端异常退出后，任务一直为 `prepared`，先确认原任务是否仍需要执行。若要放弃，用原 `jobId` 调用 `remote_cancel`，核实状态变为 `cancelled` 后再 `remote_ack`。取消不会启动命令。
 - 升级或回退前请停止共用同一状态目录的旧 MCP、CLI 和等待服务，再统一更新。旧版本不识别禁止补发启动请求的 `dispatchGuarded` 标记。
 - `remote_wait` 不取日志正文。需要查看输出时用 `remote_output`，从你上次实际读取的位置继续；等待结束不等于日志已读。

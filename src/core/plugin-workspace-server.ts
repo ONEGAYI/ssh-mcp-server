@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { SERVER_CONFIG } from "../config/server.js";
-import type { TaskStartOptions } from "../services/task-service.js";
+import type { TaskStartStage } from "../services/task-service.js";
 import { createConfiguredWorkspaceRuntime } from "../services/workspace-runtime.js";
 import { FileService } from "../services/file-service.js";
 import { sameOrigin, type TaskOrigin } from "../services/task-origin.js";
@@ -33,6 +33,7 @@ import { MCP_REGISTER_TASK_TIMEOUT_MS } from "../services/wait-service-protocol.
 import {
   createWorkspaceContext,
   registerWorkspaceToolset,
+  serializeToolError,
   toolFailure,
   toolSuccess,
   type ToolRegistrar,
@@ -93,6 +94,43 @@ type Generation = {
   active: number;
 };
 
+type LaunchStage = "discovery" | TaskStartStage | "handoff";
+type Interruption = "timeout" | "cancelled";
+
+interface Launch {
+  signal: AbortSignal;
+  stage: LaunchStage;
+  lease?: WorkspaceToolContext;
+  dispatched?: string;
+}
+
+function runtimeFailure(error: unknown) {
+  const fault = error as { code?: string; cause?: { code?: string } } | undefined;
+  // TaskService wraps errors at the dispatch boundary to preserve replay safety.
+  const code = fault?.cause?.code ?? fault?.code ?? "";
+  return /^(SSH_CONNECTION_|COMMAND_(EXECUTION_ERROR|TIMEOUT|STATE_UNKNOWN)|HELPER_|INVALID_HELPER_RESPONSE)/.test(code)
+    ? code : undefined;
+}
+
+function launchFailure(error: unknown, stage: LaunchStage, interruption?: Interruption) {
+  const fault = serializeToolError(error);
+  const transport = runtimeFailure(error);
+  const sent = fault.code === "START_UNCONFIRMED";
+  if (!sent && fault.code !== "START_NOT_SENT" && !transport) return toolFailure(error);
+  const reason = interruption ?? (transport?.endsWith("_TIMEOUT") ? "timeout" : "failure");
+  const retry = !sent && reason !== "cancelled" && (reason === "timeout"
+    || transport === "SSH_CONNECTION_FAILED" || transport === "COMMAND_EXECUTION_ERROR"
+    || transport === "COMMAND_STATE_UNKNOWN");
+  const nextAction = sent ? "check_status" : reason === "cancelled" ? "stop" : retry ? "retry_once" : "check_connection";
+  const message = sent
+    ? "Check remote_status with the original jobId. Do not rerun the command."
+    : reason === "cancelled" ? "Cancelled before dispatch. Do not retry."
+    : retry ? "Command not started. Retry remote_bash once if still needed; do not loop."
+    : "Command not started. Check the binding and remote_workspace before retrying.";
+  return { ...toolSuccess({ ...fault, stage, reason, retriable: retry, nextAction,
+    message: interruption ? message : `${fault.message} ${message}` }), isError: true as const };
+}
+
 // Unlike the wait service, a shared MCP may never reach global quiescence.
 // Lease each generation independently; retain only the eight most recently
 // used idle connections, never the threads or request objects.
@@ -134,16 +172,14 @@ class PluginRuntimePool {
     entry.active++;
     // Request-local cancellation and read grants never reach the cached transfer service.
     const files = origin ? new FileService(entry.context.runtime.remote, config, origin, signal) : entry.context.files;
-    return { ...entry.context, files, release: (error, maintenance) => this.release(entry, error, maintenance) };
+    return { ...entry.context, files, retire: () => this.retire(entry),
+      release: (error, maintenance) => this.release(entry, error, maintenance) };
   }
 
   private release(entry: Generation, error?: unknown, maintenance?: Promise<unknown>) {
     // Stop sharing a broken connection immediately. The outstanding lease
     // still protects it until all background maintenance has settled.
-    const code = (error as { code?: string })?.code ?? "";
-    if (/^(SSH_CONNECTION_|COMMAND_(EXECUTION_ERROR|TIMEOUT|STATE_UNKNOWN)|HELPER_|INVALID_HELPER_RESPONSE)/.test(code)) {
-      this.retire(entry);
-    }
+    if (runtimeFailure(error)) this.retire(entry);
     const finish = () => {
       if (--entry.active) return;
       if (this.current.get(entry.key) !== entry) return this.retire(entry);
@@ -243,13 +279,14 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     maxOutputBytes: z.number().int().positive().optional().describe("Remote output cap in bytes"),
     ...(!hostSession && { sessionId }),
   });
-  const startBash = async (input: Record<string, any>, extra: WorkspaceToolRequestExtra, start: TaskStartOptions) => {
-    let context: WorkspaceToolContext | undefined;
+  const startBash = async (input: Record<string, any>, extra: WorkspaceToolRequestExtra, launch: Launch) => {
+    let fault: unknown;
     try {
       const discovery = await discoverBindings(extra);
       const selected = selectWorkspaceBinding(discovery, input.binding);
       const ownerSession = resolveSessionId(input, extra);
-      context = await runtimeFor(selected);
+      const context = await runtimeFor(selected, launch.signal);
+      launch.lease = context;
       const cwd = input.cwd
         ? posix.resolve(context.runtime.config.remoteRoot, input.cwd)
         : context.runtime.config.remoteRoot;
@@ -263,7 +300,12 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         env: input.env ?? {},
         executionTimeoutMs: input.executionTimeoutMs,
         maxOutputBytes: input.maxOutputBytes,
-      }, start).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent, {}, context?.origin));
+      }, {
+        signal: launch.signal,
+        onStage: stage => { launch.stage = stage; },
+        onDispatch: id => { launch.dispatched = id; },
+      }).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent, {}, context.origin));
+      launch.stage = "handoff";
       let registration: Record<string, unknown>;
       let warning: string | undefined;
       let observing = false;
@@ -354,9 +396,10 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         message: "Task started. The shared wait service can resume observation from the inbox when available. Keep this jobId; do not restart. Check remote_pending, read remote_output/remote_status, then remote_ack. Use remote_wait only for a short observation (<=10s).",
       });
     } catch (error) {
-      return toolFailure(error, input);
+      fault = error;
+      return hostSession ? launchFailure(error, launch.stage) : toolFailure(error, input);
     } finally {
-      context?.release?.();
+      launch.lease?.release?.(fault);
     }
   };
 
@@ -370,18 +413,26 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     // and finishes recording any late startup receipt and inbox registration.
     const deadline = AbortSignal.timeout(25_000);
     const signal = extra?.signal ? AbortSignal.any([extra.signal, deadline]) : deadline;
-    let dispatched: string | undefined;
-    const stopped = () => toolFailure(dispatched
-      ? Object.assign(new RemoteAgentError("START_UNCONFIRMED",
-        "Launch sent; check remote_status with this jobId. Do not rerun the command."), { jobId: dispatched })
-      : new RemoteAgentError("START_NOT_SENT", "Request ended before task_start; no execution was requested"), input);
+    const launch: Launch = { signal, stage: "discovery" };
+    const stopped = () => {
+      const { stage, dispatched, lease } = launch;
+      const reason = deadline.aborted ? "timeout" : "cancelled";
+      // The slow request retains its lease for any late receipts. A subsequent
+      // launch must not wait on the same hung SSH session or installation.
+      if (reason === "timeout" && stage !== "handoff" && stage !== "task_record") lease?.retire?.();
+      const error = dispatched
+        ? Object.assign(new RemoteAgentError("START_UNCONFIRMED",
+          "Launch sent; check remote_status with this jobId. Do not rerun the command."), { jobId: dispatched })
+        : new RemoteAgentError("START_NOT_SENT", "Request ended before task_start; no execution was requested");
+      return hostSession ? launchFailure(error, stage, reason) : toolFailure(error, input);
+    };
     if (signal.aborted) return stopped();
     let stop!: () => void;
     const interrupted = new Promise<ReturnType<typeof stopped>>(resolve => { stop = () => resolve(stopped()); });
     signal.addEventListener("abort", stop, { once: true });
     try {
       return await Promise.race([
-        startBash(input, extra, { signal, onDispatch: id => { dispatched = id; } }),
+        startBash(input, extra, launch),
         interrupted,
       ]);
     } finally { signal.removeEventListener("abort", stop); }

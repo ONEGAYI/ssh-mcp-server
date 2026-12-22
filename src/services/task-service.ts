@@ -3,13 +3,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { identityStateDirectory } from "../config/workspace.js";
-import { RemoteAgentError } from "./remote-agent-client.js";
+import { RemoteAgentError, type ExchangePhase } from "./remote-agent-client.js";
 import { mapStateFiles, StateFileIndex } from "./local-state-index.js";
 import { boundedCommandPreview } from "./wait-service-events.js";
 
 interface RemoteCaller {
   call<T = Record<string, unknown>>(action: string, request: Record<string, unknown>,
-    options?: { beforeSend?: () => void }): Promise<T>;
+    options?: { beforeSend?: () => void; onPhase?: (phase: ExchangePhase) => void }): Promise<T>;
 }
 
 interface AckFailure {
@@ -47,7 +47,10 @@ export interface TaskRequest {
   maxOutputBytes?: number;
 }
 
+export type TaskStartStage = "ssh_connect" | "helper_install" | "task_register" | "task_record" | "task_start";
+
 export interface TaskStartOptions {
+  onStage?: (stage: TaskStartStage) => void;
   signal?: AbortSignal;
   onDispatch?: (jobId: string) => void;
 }
@@ -190,7 +193,11 @@ export class TaskService {
       throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Invalid task origin");
     }
     if (!request.sessionId || request.sessionId.includes("\0")) throw new RemoteAgentError("INVALID_SESSION", "A real owner session identifier is required");
-    const { signal } = options;
+    const { signal, onStage } = options;
+    const progress = (action: "task_register" | "task_start") => {
+      onStage?.(action);
+      return onStage && ((phase: ExchangePhase) => onStage(phase === "exchange" ? action : phase));
+    };
     const checkStart = () => {
       if (signal?.aborted) throw new RemoteAgentError("START_NOT_SENT", "Request ended before task_start; no execution was requested");
     };
@@ -202,11 +209,12 @@ export class TaskService {
     const registration = await this.remote.call<{ jobId: string }>("task_register", {
       protocol: 2, command: request.command, cwd: request.cwd, env: request.env ?? {},
       executionTimeoutMs: request.executionTimeoutMs, maxOutputBytes: request.maxOutputBytes,
-    }, { beforeSend: checkStart });
+    }, { beforeSend: checkStart, onPhase: progress("task_register") });
     checkStart();
     if (!registration?.jobId || typeof registration.jobId !== "string") {
       throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Registration did not return a task identifier");
     }
+    onStage?.("task_record");
     const record: TaskRecord = { ...request, env: request.env ?? {}, schemaVersion: request.origin ? 2 : 1, protocol: 2,
       jobId: registration.jobId, workspaceId: this.workspaceId, createdAt: new Date().toISOString() };
     const directory = this.taskPath(record.jobId);
@@ -220,6 +228,7 @@ export class TaskService {
     try {
       checkStart();
       await this.remote.call("task_start", { protocol: 2, jobId: record.jobId }, {
+        onPhase: progress("task_start"),
         beforeSend: () => {
           checkStart();
           dispatched = true;

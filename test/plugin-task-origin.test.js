@@ -19,7 +19,7 @@ import { readCompletionEvents } from '../build/services/wait-service-events.js';
 import { fakeRemote, observationOptions, parseToolResult, runtimeFactory, startLocalTask, taskFakePreload, waitUntil, withRoot, writeWorkspace }
   from './fixtures/wait-service-observation.mjs';
 
-async function fixture(t, run) {
+async function fixture(t, run, { useClient = false } = {}) {
   await withRoot('plugin-task', async ({ root, clients }) => {
     const stateDir = join(root, 'service');
     const home = join(root, 'home');
@@ -46,7 +46,7 @@ async function fixture(t, run) {
       }
       return send(action, request);
     };
-    t.mock.method(RemoteAgentClient.prototype, 'call', (...args) => remote.call(...args));
+    if (!useClient) t.mock.method(RemoteAgentClient.prototype, 'call', (...args) => remote.call(...args));
     const profile = { clients: ['zcode', 'codex'], codexIntegration: 'plugin', localStateDir: join(root, 'state') };
     const connect = async (host, sessionId = 'shared', workspaceRoot = root) => {
       const client = new Client({ name: 'test', version: '1' });
@@ -88,6 +88,146 @@ async function fixture(t, run) {
 
 const start = (call, command = 'sleep 60') => call('remote_bash', { intent: 'run', command });
 const ids = ({ tasks }) => tasks.map(task => task.jobId).sort();
+
+// Exercise the v5 MCP handlers with the real task protocol and no SSH credentials.
+// Advance only the plugin's foreground timer, not the SDK or the service.
+for (const host of ['zcode', 'codex']) {
+  it(host + ' launch: retire timed-out leases before late replies without replay', async t => {
+    await fixture(t, async ({ connect, remote }) => {
+      const call = await connect(host);
+      const clients = [];
+      let deadline;
+      const timeout = AbortSignal.timeout;
+      t.mock.method(AbortSignal, 'timeout', ms => ms === 25000
+        ? (deadline = new AbortController()).signal : timeout(ms));
+      const gate = Promise.withResolvers();
+      const send = remote.call;
+      t.mock.method(RemoteAgentClient.prototype, 'call', async function(action, request, options) {
+        if (action === 'task_register') {
+          clients.push(this);
+          if (clients.length === 1) {
+            deadline.abort();
+            await gate.promise;
+          }
+        }
+        return send(action, request, options);
+      });
+      try {
+        const fault = await call('remote_bash', { command: 'pwd', intent: 'probe' }, 'START_NOT_SENT');
+        assert.equal(fault.reason, 'timeout');
+        assert.equal(fault.stage, 'task_register');
+        assert.equal(fault.nextAction, 'retry_once');
+        assert.equal(fault.retriable, true);
+        assert.equal(fault.jobId, undefined);
+        const result = await start(call, 'pwd');
+        assert.ok(result.jobId);
+        assert.notEqual(clients[0], clients[1], 'fresh client before first request finishes');
+      } finally { gate.resolve(); }
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(remote.actions().filter(a => a === 'task_start').length, 1);
+    }, { useClient: true });
+  });
+
+  it(host + ' launch: raw and wrapped transport errors retire only the affected client', async t => {
+    await fixture(t, async ({ connect, remote }) => {
+      const call = await connect(host);
+      const clients = [];
+      let failAt;
+      const send = remote.call;
+      t.mock.method(RemoteAgentClient.prototype, 'call', async function(action, request, options) {
+        if (action === 'task_register') clients.push(this);
+        if (action === failAt) throw Object.assign(new Error('test'), { code: 'COMMAND_TIMEOUT' });
+        return send(action, request, options);
+      });
+      const args = { intent: 'probe', command: 'true' };
+      for (failAt of ['task_register', 'task_start']) {
+        const e = await call('remote_bash', args, failAt === 'task_start' ? 'START_NOT_SENT' : 'COMMAND_TIMEOUT');
+        assert.equal(e.stage, failAt);
+        assert.equal(e.reason, 'timeout');
+        assert.equal(e.nextAction, 'retry_once');
+        assert.equal(e.retriable, true);
+      }
+      failAt = undefined;
+      await start(call);
+      await start(call);
+      assert.equal(new Set(clients).size, 3);
+      assert.equal(clients[2], clients[3]);
+    }, { useClient: true });
+  });
+
+  it(host + ' launch: after dispatch always inspect the original job on timeout', async t => {
+    await fixture(t, async ({ connect, remote, stateDir }) => {
+      const call = await connect(host);
+      const timeout = AbortSignal.timeout;
+      let deadline;
+      t.mock.method(AbortSignal, 'timeout', ms => ms === 25000
+        ? (deadline = new AbortController()).signal : timeout(ms));
+      const send = remote.call;
+      remote.call = async (action, request, options) => {
+        const answer = await send(action, request, options);
+        if (action === 'task_start') deadline.abort();
+        return answer;
+      };
+      const e = await call('remote_bash', { command: 'pwd', intent: 'probe' }, 'START_UNCONFIRMED');
+      await waitUntil(async () => (await readTaskObservations({ stateDir })).registrations.length === 1);
+      assert.ok(e.jobId);
+      assert.equal(e.retriable, false);
+      assert.equal(e.stage, 'task_start');
+      assert.equal(e.reason, 'timeout');
+      assert.equal(e.nextAction, 'check_status');
+      assert.match(e.message, /remote_status.*do not rerun/i);
+      assert.deepEqual(remote.actions(), ['task_register', 'task_start']);
+    });
+  });
+}
+
+it('launch: host cancellation is not a timeout or an invitation to retry', async t => {
+  await fixture(t, async ({ root, remote }) => {
+    const controller = new AbortController();
+    let run;
+    const tools = registerPluginWorkspaceTools({ registerTool(name, _, handler) {
+      if (name === 'remote_bash') run = handler;
+    } }, { hostSession: true, discoverBindings: () => discoverWorkspaceBindings(root), resolveSessionId: () => 's' });
+    try {
+      remote.call = async () => { controller.abort(new DOMException('host', 'TimeoutError')); };
+      const e = parseToolResult(await run({ command: 'pwd', intent: 'probe' }, { signal: controller.signal }));
+      assert.equal(e.code, 'START_NOT_SENT');
+      assert.equal(e.reason, 'cancelled');
+      assert.equal(e.stage, 'task_register');
+      assert.equal(e.nextAction, 'stop');
+      assert.equal(e.retriable, false);
+    } finally { await tools.close(); }
+  });
+});
+
+it('launch: distinguish SSH setup from helper deployment inside the same 25s budget', async t => {
+  await fixture(t, async ({ connect }) => {
+    const { SSHConnectionManager } = await import('../build/services/ssh-connection-manager.js');
+    const timeout = AbortSignal.timeout;
+    let deadline, stage;
+    t.mock.method(AbortSignal, 'timeout', ms => ms === 25000
+      ? (deadline = new AbortController()).signal : timeout(ms));
+    t.mock.method(SSHConnectionManager.prototype, 'ensureConnected', async () => {
+      if (stage === 'ssh_connect') {
+        deadline.abort();
+        throw new Error('mock connect');
+      }
+      return { exec(cmd, opts, cb) {
+        deadline.abort();
+        cb(new Error('mock install'));
+      } };
+    });
+    for (const host of ['zcode', 'codex']) {
+      const call = await connect(host);
+      for (stage of ['ssh_connect', 'helper_install']) {
+        const fault = await call('remote_bash', { command: 'pwd', intent: 'probe' }, 'START_NOT_SENT');
+        assert.equal(fault.stage, stage);
+        assert.equal(fault.reason, 'timeout');
+        assert.equal(fault.nextAction, 'retry_once');
+      }
+    }
+  }, { useClient: true });
+});
 
 it('both v5 directories discourage habitual waits and help distinguishes host wake availability', async t => {
   await fixture(t, async ({ connect }) => {
@@ -302,6 +442,8 @@ it('lost start receipt survives plugin exit; a late service reconciles the same 
     const [inbox] = (await readTaskObservations({ stateDir })).registrations;
     assert.deepEqual(inbox.origin, (await record(jobId)).origin);
     assert.match(error.message, /remote_wait/);
+    assert.equal(error.nextAction, 'check_status');
+    assert.equal(error.retriable, false);
     const service = new WaitService({ stateDir, processStartTime: 'test:plugin-start',
       observation: observationOptions(runtimeFactory(remote).createRuntime) });
     try {

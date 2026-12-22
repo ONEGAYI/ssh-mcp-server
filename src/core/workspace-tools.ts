@@ -31,6 +31,8 @@ export interface WorkspaceToolContext {
   files: FileService;
   transfers: TransferService;
   maintain(): Promise<unknown>;
+  /** Stop new leases without cancelling work still using this runtime. */
+  retire?(): void;
   release?(error?: unknown, maintenance?: Promise<unknown>): void;
 }
 

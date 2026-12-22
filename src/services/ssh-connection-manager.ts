@@ -471,7 +471,7 @@ export class SSHConnectionManager {
     command: string,
     input: Buffer,
     name?: string,
-    options: { timeout?: number; beforeSend?: () => void } = {},
+    options: { timeout?: number; beforeSend?: () => void; onConnecting?: (active: boolean) => void } = {},
   ): Promise<{ stdout: string; stderr: string; exitCode: number; signal?: string }> {
     const result = await this.runInputExchange(command, input, name, options);
     return { ...result, stdout: result.stdout.toString("utf8") };
@@ -495,7 +495,7 @@ export class SSHConnectionManager {
     command: string,
     input: Buffer,
     name?: string,
-    options: { timeout?: number; beforeSend?: () => void } = {},
+    options: { timeout?: number; beforeSend?: () => void; onConnecting?: (active: boolean) => void } = {},
   ): Promise<{ stdout: Buffer; stderr: string; exitCode: number; signal?: string }> {
     const config = this.getConfig(name);
     if (this.getTransportMode(config) !== "exec") {
@@ -509,7 +509,10 @@ export class SSHConnectionManager {
     if (!Number.isSafeInteger(timeout) || timeout <= 0) {
       throw new ToolError("INVALID_TIMEOUT", "Command timeout must be a positive integer", false);
     }
+    const connecting = options.onConnecting && !this.hasUsableConnection(name || this.defaultName);
+    if (connecting) options.onConnecting?.(true);
     const client = await this.ensureConnected(name);
+    if (connecting) options.onConnecting?.(false);
     const finalCommand = config.commandTemplate ? applyCommandTemplate(config.commandTemplate, command) : command;
     return new Promise((resolve, reject) => {
       let channel: ClientChannel | undefined;
