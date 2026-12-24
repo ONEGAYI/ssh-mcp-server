@@ -29,7 +29,7 @@
 - [v5.1.1](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.1) 已发布（功能 PR #110、发布准备 #111）：双宿主在命令前预启动服务，区分任务接管和通知资格，ZCode 保留 Stop 兜底。Node 843 通过、24 跳过、1 项后台传输去重超时（原断言单项复测通过）；远端与测试输入未变，复用 v5.1.0 的 WSL Python 244 项通过记录。Windows x64 离线包、公开 ZIP、双端隔离安装与六入口握手已核验。真实桌面通知和 CentOS 7 仍待 #98 人工验收。
 - [v5.1.2](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.2) 已发布（修复 PR #113、发布准备 #114）：故障连接立即退出复用，按启动阶段区分超时、取消与安全恢复。Node 全量 857 通过、22 项环境跳过、0 失败；远端和测试输入未变，复用 WSL Python 244 项通过记录。双端打包插件回环 SSH 登记超时后，各自重试换连接且仅派发一次。Windows x64 离线包、公开 ZIP、双端隔离安装、六入口握手和 AGY 运行时通过。真实桌面与 CentOS 7 待 #98 人工验收。
 - [v5.1.3](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.3) 已发布（功能和审查修复 PR #116、发布准备 #117）：双端 `remote_bash quick=true` 可直接带回短命令结果，限时复用 SSH 通道内的 Python 执行器，精简热钩子与单条确认。日志按实测额度分块，追踪只在显式开启时写入 stderr。Node 876 通过、24 跳过、2 项时序失败（离线传输接管、Windows 维护锁原断言串行复测均通过）；WSL Python 261 项通过。Windows x64 离线包、公开原生 ZIP、双端隔离安装、六入口和 AGY 运行时通过。常驻钩子实验不在本版内；真实桌面与 CentOS 7 待 #98 人工验收。
-- v5.1.4 发布准备（功能和审查修复 PR #119）：双端插件默认在启动后观察最多 200 毫秒，`background: true` 直接后台。Windows x64 正式包复用常驻钩子，保留 Node 回退；预写登记与服务接管并行。双端打包插件在 WSL 回环下验证了冷启动、恢复、取消与确认。全量、安装和正式发布记录待补；真实桌面与 CentOS 7 待 #98 人工验收。
+- [v5.1.4](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.4) 已发布（功能和审查修复 PR #119、发布准备 #120）：双端命令默认尝试 200 毫秒首屏，`background: true` 直接后台。Windows x64 正式包启用原生热钩子与 Node 冷回退，登记与交接并行。Node 全量 889 通过、25 跳过、1 项 Codex 跨绑定回执超时（原断言单独复测通过），WSL Python 266 项通过。离线包、公开原生 ZIP、双端隔离安装、六入口及 WSL 任务恢复通过，正式包热态 18/20 低于 100 ms；真实桌面和 CentOS 7 仍待 #98 人工验收。
 - 保留边界：用户已人工验收通过（2026-09-14，覆盖 v2.0.0 全部功能）；审查记档项在 issues #23–#26 跟踪；远端 Windows 适配在 #4 跟踪；无 root 与旧 glibc 约束不变。
 - 需求、术语和调查记录统一放在 `docs/design/`；已确认且难以逆转的架构决策放在 `docs/adr/`，按需创建。
 - 未确认的建议必须标明待定；客户端支持、远端环境未经实测不得写成既成事实。
@@ -76,7 +76,7 @@
 - `src/services/wait-service-*.ts`：共享等待服务协议/服务端/客户端/管理、任务观察、完成事件账本与投递状态机、传输托管；状态目录默认 `~/.ssh-mcp-agent/service/`。`src/cli/service-host.ts` 是服务宿主入口。
 - `src/services/codex-identity.ts` / `windows-sid.ts` / `codex-migration.ts`：Codex 调用配对、Windows 进程 SID 查询、成功探测和旧项目逐绑定迁移。
 - `src/services/warm-preflight.ts` / `plugin-preflight.ts`：ZCode 和 Codex 的 PreToolUse 分别走已绑定热服务握手或本地绑定选择和服务预启动；Codex 的身份配对保留在 `src/cli/codex-pretool.ts`。
-- `hooks/launcher_windows.go` / `src/services/resident-hook.ts`：Windows x64 可选热钩子实验，复用现有 MCP 进程；默认构建不启用，边界和测量方法见 `docs/design/resident-hook.md`。
+- `hooks/launcher_windows.go` / `src/services/resident-hook.ts`：Windows x64 正式包的原生热钩子，复用现有 MCP 进程并保留 Node 冷回退；开发构建默认关闭，边界和测量方法见 `docs/design/resident-hook.md`。
 - `src/cli/codex-wake.ts`：本机用户逐绑定授权、查询和关闭实验提醒。
 - `src/services/task-channel.ts`：同一 SSH 连接内短时复用远端任务执行器，配合 `remote/agent.py` 的 `task_channel`；对照测量见 `docs/design/ssh-latency.md`。
 - `src/services/local-state-index.ts`：任务摘要与完成事件的进程内只读索引；按文件版本复用解析结果，限制并发读取。回归见 `test/wait-service-index.test.js`。

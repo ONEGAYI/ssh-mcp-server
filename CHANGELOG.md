@@ -4,7 +4,7 @@
 
 ## [5.1.4] - 2026-12-24
 
-Codex 和 ZCode 插件默认直接返回短命令结果，长任务可显式转到后台。[功能与审查修复 #119](https://github.com/ONEGAYI/ssh-mcp-server/pull/119)
+Codex 和 ZCode 插件默认直接返回短命令结果，长任务可显式转到后台。[功能与审查修复 #119](https://github.com/ONEGAYI/ssh-mcp-server/pull/119) · [发布准备 #120](https://github.com/ONEGAYI/ssh-mcp-server/pull/120) · [下载 v5.1.4 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.4)
 
 ### 使用方式
 
