@@ -20,7 +20,10 @@ export function assertPluginDirectory(tools, t, host) {
       expected.properties.action.enum.push('migrate_codex');
       expected.properties.migration = { type: 'string', enum: ['apply', 'rollback'] };
     }
-    if (previous.name === 'remote_bash') expected.properties.quick = { type: 'boolean' };
+    if (previous.name === 'remote_bash') {
+      expected.properties.quick = { type: 'boolean' };
+      expected.properties.background = { type: 'boolean' };
+    }
     if (previous.name === 'remote_workspace') expected.properties.verbose = { type: 'boolean' };
     if (previous.name === 'remote_output') {
       expected.properties.format = { type: 'string', enum: ['auto', 'base64'] };

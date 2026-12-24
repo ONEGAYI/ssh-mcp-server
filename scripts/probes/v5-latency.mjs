@@ -110,16 +110,19 @@ async function pair(settings, host, call, tasks, home, record) {
   }
 }
 
-export async function readCommand(call, command, row, quick, lateResult) {
-  const receipt = await call('bash', { command, intent: 'SSH latency probe', ...(quick && { quick: true }) }, row);
+export function probeMode(settings, properties) {
+  if (settings.events || settings.background) return properties.background ? { background: true } : {};
+  return settings.quick ? { quick: true } : {};
+}
+
+export async function readCommand(call, command, row, lateResult) {
+  const receipt = await call('bash', { command, intent: 'SSH latency probe' }, row);
   const received = performance.now();
   check(receipt.jobId, 'BAD_JOB');
-  if (quick) {
-    row.quickHit = receipt.state === 'exited';
-    if (row.quickHit) {
-      check(receipt.exitCode === 0 && !receipt.outputTruncated, 'COMMAND_FAILED');
-      return receipt;
-    }
+  row.quickHit = receipt.state === 'exited';
+  if (row.quickHit) {
+    check(receipt.exitCode === 0 && !receipt.outputTruncated, 'COMMAND_FAILED');
+    return receipt;
   }
   check(receipt.observing, 'HANDOFF_FAILED');
   const job = { jobId: receipt.jobId };
@@ -187,7 +190,10 @@ async function sampleHost(settings, host, command, script, expected, record) {
     await client.connect(wire);
     const startupMs = elapsed(boot);
     check(client.getServerVersion()?.version === settings.version, 'BUNDLE_MISMATCH');
+    const bash = (await client.listTools()).tools.find(t => t.name === 'remote_bash');
+    const mode = probeMode(settings, bash.inputSchema.properties);
     async function call(tool, input, row) {
+      if (tool === 'bash') input = { ...input, ...mode };
       const name = 'remote_' + tool;
       const ctx = { session_id, workspace_path: cwd };
       let _meta = { ...ctx, 'com.zcode/request-context': ctx };
@@ -228,7 +234,7 @@ async function sampleHost(settings, host, command, script, expected, record) {
       const row = { host, command, mode, hookMs: 0, ...(mode === 'cold' && { startupMs }) };
       const start = performance.now(), traceStart = traces.length;
       try {
-        const output = await readCommand(call, script, row, settings.quick,
+        const output = await readCommand(call, script, row,
           (jobId, received) => localEvent(home, tasks, jobId, start, received - row.bashMs, received));
         const job = { jobId: output.jobId };
         row.toOutputMs = elapsed(start);
@@ -255,9 +261,9 @@ async function sampleHost(settings, host, command, script, expected, record) {
 }
 
 async function main() {
-  const { values: opts } = parseArgs({ options: { events: { type: 'boolean' }, quick: { type: 'boolean' }, ...Object.fromEntries(
+  const { values: opts } = parseArgs({ options: { events: { type: 'boolean' }, background: { type: 'boolean' }, quick: { type: 'boolean' }, ...Object.fromEntries(
     ['bundle', 'workspace', 'ssh', 'ssh-config', 'list', 'rounds', 'completion'].map(key => [key, { type: 'string' }])) } });
-  check(!(opts.events && opts.quick), 'CHOOSE_EVENTS_OR_QUICK');
+  check(!((opts.events || opts.background) && opts.quick), 'INCOMPATIBLE_PROBE_MODES');
   if (opts.completion) {
     check(Object.keys(opts).length === 1, 'COMPLETION_ONLY');
     print(workerTiming(await read(opts.completion)));
@@ -283,10 +289,10 @@ async function main() {
   const root = zcode.remoteRoot;
   check(!/['\r\n]/.test(root), 'UNSUPPORTED_REMOTE_ROOT');
   const settings = { node, bundle, profile, Client, StdioClientTransport, version,
-    events: opts.events, quick: opts.quick, commands, controls: {}, workspaceApi };
+    events: opts.events, background: opts.background, quick: opts.quick, commands, controls: {}, workspaceApi };
   const samples = [];
   const record = row => { samples.push(row); print(row); };
-  print({ version, rounds, quick: !!opts.quick, unit: 'ms', order: 'cold then warm', startup: 'separate', hooks: 'included in total' });
+  print({ version, rounds, quick: !!opts.quick, background: !!(opts.background || opts.events), unit: 'ms', order: 'cold then warm', startup: 'separate', hooks: 'included in total' });
   try {
     for (let n = 0; n < rounds; n++) {
       for (const [command, script] of Object.entries(commands)) {

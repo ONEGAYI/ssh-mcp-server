@@ -89,7 +89,32 @@ async function fixture(t, run, { useClient = false } = {}) {
 const start = (call, command = 'sleep 60') => call('remote_bash', { intent: 'run', command });
 const ids = ({ tasks }) => tasks.map(task => task.jobId).sort();
 
-it('quick v5 commands return the first output page without extra SSH calls or implicit ack', async t => {
+it('v5 chooses the inline window by default and background wins over the legacy quick hint', async t => {
+  await fixture(t, async ({ connect, remote }) => {
+    for (const host of ['codex', 'zcode', 'legacy']) {
+      const call = await connect(host);
+      const schema = (await call.client.listTools()).tools.find(tool => tool.name === 'remote_bash').inputSchema;
+      assert.equal('background' in schema.properties, host !== 'legacy');
+      const modes = host === 'legacy' ? [[{}, false]] : [
+        [{}, true], [{ background: true }, false], [{ background: false }, true],
+        [{ quick: true }, true], [{ quick: false }, false],
+        [{ background: true, quick: true }, false], [{ background: false, quick: false }, true],
+      ];
+      for (const [mode, inline] of modes) {
+        const offset = remote.calls.length;
+        const receipt = await call('remote_bash', { intent: 'run', command: 'sleep 60', executionTimeoutMs: 90000, ...mode });
+        const sent = remote.calls.slice(offset).filter(c => c.action !== 'maintenance');
+        assert.deepEqual(sent.map(c => c.action), ['task_register', 'task_start']);
+        assert.equal(sent[0].request.executionTimeoutMs, 90000);
+        assert.equal(sent[0].request.background, undefined);
+        assert.deepEqual(sent[1].request, { protocol: 2, jobId: receipt.jobId, ...(inline && { quick: true }) });
+        assert.equal(receipt.state, 'starting');
+      }
+    }
+  });
+});
+
+it('automatic v5 commands return the first output page without extra SSH calls or implicit ack', async t => {
   await fixture(t, async ({ connect, remote, record }) => {
     const send = remote.call;
     const chunk = (data, totalBytes) => {
@@ -109,7 +134,7 @@ it('quick v5 commands return the first output page without extra SSH calls or im
     for (const host of ['codex', 'zcode']) {
       const call = await connect(host);
       const index = remote.calls.length;
-      const result = await call('remote_bash', { intent: 'run', command: 'exit 7', quick: true });
+      const result = await call('remote_bash', { intent: 'run', command: 'exit 7' });
       const { jobId } = result;
       assert.match(result.warning, /handoff unconfirmed.*remote_ack/);
       assert.deepEqual(result, { jobId, state: 'exited', exitCode: 7, binding: 'alpha', warning: result.warning,
@@ -242,9 +267,9 @@ it('acknowledgement timeout retires the failed connection but reports an unknown
 it('quick misses keep the ordinary handoff, including a mismatched output and a slow command', async t => {
   await fixture(t, async ({ connect, remote }) => {
     const call = await connect('codex');
-    const plain = await start(call);
+    const args = { intent: 'run', command: 'sleep 60' };
+    const plain = await call('remote_bash', { ...args, background: true });
     assert.equal('quick' in remote.calls[1].request, false);
-    const args = { intent: 'run', command: 'sleep 60', quick: true };
     const slow = await call('remote_bash', args);
     assert.deepEqual(slow, { ...plain, jobId: slow.jobId });
     const send = remote.call;
@@ -552,7 +577,8 @@ it('both v5 directories discourage habitual waits and help distinguishes host wa
       const description = name => tools.find(tool => tool.name === name).description;
       assert.match(description('remote_wait'), /once.*blocking.*start.*10s/i);
       assert.match(description('remote_wait'), /never poll/i);
-      assert.match(description('remote_bash'), /quick.*remote_ack/);
+      assert.match(description('remote_bash'), /200 ?ms.*background=true.*remote_ack/i);
+      assert.doesNotMatch(description('remote_bash'), /quick=true/);
       assert.doesNotMatch(description('remote_bash'), /remote_wait/);
       assert.match(description('remote_bash'), /yield.*sleep/i);
       assert.match(description('remote_bash'), host === 'codex' ? /passive/i : /idle/i);
@@ -561,6 +587,8 @@ it('both v5 directories discourage habitual waits and help distinguishes host wa
         assert.match(description('remote_bash'), /opted_in.*at (handoff|registration)/i);
       }
       const { guide } = await call('remote_help');
+      assert.match(guide, /200 毫秒.*background=true/);
+      assert.doesNotMatch(guide, /quick=true|默认登记并启动持久远端任务后立即返回/);
       assert.match(guide, /remote_wait.*一次.*10 秒/);
       assert.match(guide, /不.*轮询/);
       assert.match(guide, /retry_once.*一次.*check_status.*remote_status/);

@@ -66,7 +66,7 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
 } {
   const toolNames = new Set<string>();
   let relay: Promise<undefined | (() => Promise<void>)> | undefined;
-  const bash = "Start a persistent command. Use quick=true for short commands. If exited, use inline output (remote_output for hasMore), then remote_ack after handling. "
+  const bash = "Persistent command. Default: up to 200 ms for inline results after launch, then background. Use background=true for long work. If exited, read inline output (remote_output for hasMore), then remote_ack after handling. "
     + "Otherwise keep jobId; observing=true means background tracking. Work or yield (end turn); never sleep, poll or restart an uncertain launch. "
     + (options.host === "zcode"
       ? "Stop can retry handoff. An authorized extension can notify the idle session."
