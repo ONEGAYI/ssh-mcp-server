@@ -4,7 +4,7 @@
 
 ## [5.1.5] - 2026-12-24
 
-Codex 和 ZCode 默认等候命令首屏最多 10 秒，省去短任务额外的等待和取日志调用。两个插件都可通过内置 `setup` 技能用自然语言管理设置。[功能与审查修复 #122](https://github.com/ONEGAYI/ssh-mcp-server/pull/122)
+Codex 和 ZCode 默认等候命令首屏最多 10 秒，省去短任务额外的等待和取日志调用。两个插件都可通过内置 `setup` 技能用自然语言管理设置。[功能与审查修复 #122](https://github.com/ONEGAYI/ssh-mcp-server/pull/122) · [发布准备 #123](https://github.com/ONEGAYI/ssh-mcp-server/pull/123) · [下载 v5.1.5 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.5)
 
 ### 直接告诉 Agent 要做什么
 
