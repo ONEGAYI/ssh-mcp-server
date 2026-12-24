@@ -575,6 +575,28 @@ class RemoteReclaimTest(unittest.TestCase):
 
     # --- task log quota --------------------------------------------------------
 
+    def test_short_combined_log_budget_rechecks_before_crossing_block_and_truncates_at_quota(self):
+        self.state.mkdir()
+        job, result = self.run_task('printf ok; printf err >&2')
+        self.assertEqual(result['exitCode'], 0)
+        self.assertFalse(result['outputTruncated'])
+        self.assertEqual((self.job_dir(job) / 'stdout').read_bytes(), b'ok')
+        self.assertEqual((self.job_dir(job) / 'stderr').read_bytes(), b'err')
+        window = self.state / 'ledger' / 'log-window.json'
+        self.assertEqual(json.loads(window.read_text())['remaining'], 1024 * 1024 - 4096)
+        # The first grant covers only 4 KiB, across both streams. Force
+        # the next block to hit a newly tightened limit while the job runs.
+        policy = self.state / 'ledger' / 'policy.json'
+        command = "printf first; sleep .2; printf '{\"spaceLimitBytes\":1}' > '{}'; head -c 8192 /dev/zero >&2".replace("'{}'", "'" + str(policy) + "'")
+        job, result = self.run_task(command)
+        self.assertEqual(result['reason'], 'STORAGE_LIMIT')
+        self.assertEqual(result['exitCode'], 0)
+        self.assertTrue(result['outputTruncated'])
+        self.assertLessEqual((self.job_dir(job) / 'stderr').stat().st_size, 4096)
+        job, result = self.run_task('echo blocked')
+        self.assertEqual(result['reason'], 'STORAGE_LIMIT')
+        self.assertEqual((self.job_dir(job) / 'stdout').stat().st_size, 0)
+
     def test_task_log_writes_stop_at_the_workspace_quota(self):
         usage = self.call('resource_usage', {})['result']
         limit = usage['usedBytes'] + 1024 * 1024

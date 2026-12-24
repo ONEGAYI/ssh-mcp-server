@@ -27,7 +27,7 @@ export function createConfiguredWorkspaceRuntime(config: WorkspaceConfig, option
   const ssh = options.isolated ? SSHConnectionManager.createIsolated() : SSHConnectionManager.getInstance();
   ssh.setConfig(config.sshConfigs, config.connectionName);
   const remote = new RemoteAgentClient(ssh, config);
-  const tasks = new TaskService({ call<T>(action: string, request: Record<string, unknown>, options?: { beforeSend?: () => void; onPhase?: (phase: ExchangePhase) => void }) {
+  const tasks = new TaskService({ call<T>(action: string, request: Record<string, unknown>, options?: { beforeSend?: () => void; onPhase?: (phase: ExchangePhase) => void; taskSession?: boolean }) {
     // Both entries carry a command: task_register (v2 creation) and the legacy
     // start replay (validation only; creation is refused remotely).
     if (action === "task_register" || action === "start") ssh.assertCommandAllowed(request.command as string, config.connectionName);

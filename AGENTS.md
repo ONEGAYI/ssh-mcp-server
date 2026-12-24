@@ -69,12 +69,13 @@
 - `src/services/session-context.ts`：可选的远端根规则与技能目录读取、宿主筛选和注入预算。
 - `docs/design/session-start-context.md`：ZCode/Codex/AGY 会话注入、每绑定开关与验收边界。
 - `docs/design/agy-adapter.md`：AGY 宿主适配、工作区插件隔离、`PreInvocation` 防刷屏与全局插件安装器设计。
-- `src/cli/plugin-hook.ts` / `hooks/` / `extension/`：ZCode 插件级 PreToolUse/Stop/UserPromptSubmit/SessionStart hook 实现与稳定包装器、扩展入口与唤醒引擎；`extension/index.js` 是跟踪包装入口，`build/extension/main.js` 由 setup 技能构建。
+- `src/cli/zcode-pretool.ts` / `src/cli/plugin-hook.ts` / `hooks/` / `extension/`：ZCode 轻量 PreToolUse 入口、Stop/UserPromptSubmit/SessionStart 与稳定包装器、扩展入口与唤醒引擎；`extension/index.js` 是跟踪包装入口，`build/extension/main.js` 由 setup 技能构建。
 - `src/core/plugin-zcode.ts` / `src/core/codex-server.ts`：各端单注册入口，通过 `plugin-candidate.ts` 共用 setup 和工作区工具；`plugin-workspace-server.ts` 保留旧 ZCode 入口和工作区工具注册。旧 `--workspace` 供项目模式 Codex、AGY 和旧项目。
 - `src/services/wait-service-*.ts`：共享等待服务协议/服务端/客户端/管理、任务观察、完成事件账本与投递状态机、传输托管；状态目录默认 `~/.ssh-mcp-agent/service/`。`src/cli/service-host.ts` 是服务宿主入口。
-- `src/services/codex-identity.ts` / `codex-migration.ts`：Codex 调用配对、成功探测和旧项目逐绑定迁移。
-- `src/services/plugin-preflight.ts`：ZCode 和 Codex 的 PreToolUse 共用本地绑定选择和共享服务预启动；Codex 的身份配对保留在 `src/cli/codex-pretool.ts`。
+- `src/services/codex-identity.ts` / `windows-sid.ts` / `codex-migration.ts`：Codex 调用配对、Windows 进程 SID 查询、成功探测和旧项目逐绑定迁移。
+- `src/services/warm-preflight.ts` / `plugin-preflight.ts`：ZCode 和 Codex 的 PreToolUse 分别走已绑定热服务握手或本地绑定选择和服务预启动；Codex 的身份配对保留在 `src/cli/codex-pretool.ts`。
 - `src/cli/codex-wake.ts`：本机用户逐绑定授权、查询和关闭实验提醒。
+- `src/services/task-channel.ts`：同一 SSH 连接内短时复用远端任务执行器，配合 `remote/agent.py` 的 `task_channel`；对照测量见 `docs/design/ssh-latency.md`。
 - `src/services/local-state-index.ts`：任务摘要与完成事件的进程内只读索引；按文件版本复用解析结果，限制并发读取。回归见 `test/wait-service-index.test.js`。
 - `src/services/plugin-bindings.ts` / `src/services/workspace-setup.ts`：插件绑定发现与会话归属解析、ZCode/Codex/AGY 项目接入及 `migrate_zcode` 迁移预览/应用。
 - `src/cli/transfer-worker.ts`：旧版独立本机传输驱动入口，仅兼容既有旧记录；当前任务与传输驱动由共享等待服务托管，不再由 MCP/CLI 派生，不是人工 CLI 入口。
@@ -85,6 +86,7 @@
 - `remote/`：Python 3.6 标准库执行器、持久任务、受保护文件操作与有界搜索。
 - `test/` / `scripts/`：上游测试和构建脚本。
 - `scripts/probes/`：ZCode 后台/恢复与 Linux 存活探针；可接正式工作区验证真实任务恢复，不是产品执行器。
+- `scripts/probes/v5-latency.mjs`：本地终态文件时长读取、SSH 直连及双宿主冷暖与并发时延对照；用法见 `scripts/probes/README.md`。`src/services/performance-trace.ts` 仅在显式开启时向 stderr 写分段计时。
 - `scripts/setup-workspace.mjs`：合并生成项目级接入配置（ZCode 只生成绑定/连接配置，Codex/AGY 保持原接入）及 `--zcode-migration` 旧 ZCode 条目预览/按 revision 清理；`--codex-migration` 预览、迁移或回退单个旧 Codex 绑定。
 - `scripts/install-agy-plugin.mjs`：将自包含 AGY 全局插件（含生产依赖与 `build/`）安装到 `~/.gemini/config/plugins/ssh-mcp-server/`。
 - `scripts/package-offline.mjs`：生成 ZCode 和 Codex 两个本地市场、便携 Node、独立入口、生产依赖及 SHA-256 清单；可另存同一插件的市场 ZIP 与候选清单。

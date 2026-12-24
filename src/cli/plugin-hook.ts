@@ -7,9 +7,10 @@
  * service and plugin MCP/extension artifacts, which can be updated and picked
  * up on their next invocation.
  */
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { pinZcodeProject, zcodeProject } from "../services/zcode-identity.js";
-import { prewarmForBinding } from "../services/plugin-preflight.js";
+import { isRecord, parseJsonRecord, parseZcodeInput, readHookInputText, runPreToolUseInput, writeStdout } from "./zcode-pretool.js";
+export { MAX_HOOK_INPUT_BYTES, runPreToolUseInput, writeStdout } from "./zcode-pretool.js";
 import { codexHookIdentity } from "../services/codex-identity.js";
 import { canWakeZcode, identityStateDirectory, type WorkspaceConfig } from "../config/workspace.js";
 import {
@@ -53,7 +54,6 @@ import { RemoteAgentError } from "../services/remote-agent-client.js";
 export const PLUGIN_HOOK_SUBCOMMANDS = ["pre-tool-use", "stop", "user-prompt-submit", "session-start"] as const;
 export type PluginHookSubcommand = (typeof PLUGIN_HOOK_SUBCOMMANDS)[number];
 
-export const MAX_HOOK_INPUT_BYTES = 1024 * 1024;
 export const MAX_USER_PROMPT_CONTEXT_BYTES = 8192;
 export const MAX_CONTEXT_ITEMS = 10;
 export const MAX_CONTEXT_COMMAND_PREVIEW_CHARS = 200;
@@ -118,30 +118,6 @@ export function isPluginHookSubcommand(value: string): value is PluginHookSubcom
   return (PLUGIN_HOOK_SUBCOMMANDS as readonly string[]).includes(value);
 }
 
-/** Flush the hook protocol line before the wrapper calls process.exit(0). */
-export function writeStdout(text: string): Promise<void> {
-  return new Promise(resolveWrite => {
-    if (!text) {
-      resolveWrite();
-      return;
-    }
-    process.stdout.write(text, () => resolveWrite());
-  });
-}
-
-function isRecord(value: unknown): value is JsonRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** ZCode sends both underscore and camelCase fields; snake_case wins when both exist. */
-function pickHookString(record: JsonRecord, snake: string, camel: string): string | undefined {
-  const direct = record[snake];
-  if (typeof direct === "string" && direct.length > 0) return direct;
-  const alias = record[camel];
-  if (typeof alias === "string" && alias.length > 0) return alias;
-  return undefined;
-}
-
 async function parseHookInput(raw: unknown, expected: string, deps: PluginHookDeps): Promise<ParsedHookInput | undefined> {
   if (!isRecord(raw)) return undefined;
   if (deps.host === "codex") {
@@ -153,19 +129,7 @@ async function parseHookInput(raw: unknown, expected: string, deps: PluginHookDe
       return undefined;
     }
   }
-  const eventName = pickHookString(raw, "hook_event_name", "hookEventName");
-  const sessionId = pickHookString(raw, "session_id", "sessionId");
-  if (eventName !== expected || !sessionId?.trim() || sessionId.length > 256 || sessionId.includes("\0")) return undefined;
-  if (typeof raw.cwd !== "string" || !isAbsolute(raw.cwd)) return undefined;
-  try {
-    // Even local discovery reads profiles and connection libraries. Check
-    // existing ownership first without creating pins for unbound projects.
-    const project = await zcodeProject(raw.cwd);
-    await pinZcodeProject(sessionId, project, deps.env, "check");
-    return { host: "zcode", sessionId, cwd: project.root, raw };
-  } catch {
-    return undefined;
-  }
+  return parseZcodeInput(raw, expected, deps);
 }
 
 /** Do not pin unrelated projects. Once bound, every hook must agree with
@@ -186,46 +150,6 @@ function sameLocalPath(left: string, right: string): boolean {
   const a = resolve(left);
   const b = resolve(right);
   return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-async function readHookInputText(): Promise<string | undefined> {
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  try {
-    for await (const chunk of process.stdin) {
-      const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      bytes += data.length;
-      if (bytes > MAX_HOOK_INPUT_BYTES) return undefined;
-      chunks.push(data);
-    }
-  } catch {
-    return undefined;
-  }
-  return Buffer.concat(chunks).toString("utf8");
-}
-
-function parseJsonRecord(text: string | undefined): JsonRecord | undefined {
-  if (text === undefined) return undefined;
-  try {
-    const value = JSON.parse(text);
-    return isRecord(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/** ZCode plugin MCP name observed on the host's PreToolUse wire. The
- * manifest matcher is a filter, not a substitute for checking the event. */
-export async function runPreToolUseInput(raw: JsonRecord, deps: PluginHookDeps = {}): Promise<void> {
-  if (deps.host === "codex" || !isRecord(raw)
-      || pickHookString(raw, "tool_name", "toolName") !== "mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash") return;
-  const args = raw.tool_input ?? raw.toolInput;
-  if (!isRecord(args) || typeof args.intent !== "string" || !args.intent.trim() || args.intent.length > 500
-      || typeof args.command !== "string" || !args.command.trim()) return;
-  const input = await parseHookInput(raw, "PreToolUse", deps);
-  if (input) {
-    await prewarmForBinding({ host: "zcode", cwd: input.cwd, sessionId: input.sessionId }, args.binding, deps);
-  }
 }
 
 /**

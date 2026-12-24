@@ -5,11 +5,12 @@ import { isAbsolute, join } from "node:path";
 import { identityStateDirectory } from "../config/workspace.js";
 import { RemoteAgentError, type ExchangePhase } from "./remote-agent-client.js";
 import { mapStateFiles, StateFileIndex } from "./local-state-index.js";
+import { traceStage, traceWorker } from "./performance-trace.js";
 import { boundedCommandPreview } from "./wait-service-events.js";
 
 interface RemoteCaller {
   call<T = Record<string, unknown>>(action: string, request: Record<string, unknown>,
-    options?: { beforeSend?: () => void; onPhase?: (phase: ExchangePhase) => void }): Promise<T>;
+    options?: { beforeSend?: () => void; onPhase?: (phase: ExchangePhase) => void; taskSession?: boolean }): Promise<T>;
 }
 
 interface AckFailure {
@@ -55,6 +56,8 @@ export interface TaskStartOptions {
   onStartFailure?: (cause: unknown) => void;
   signal?: AbortSignal;
   onDispatch?: (jobId: string) => void;
+  /** Opt in to a bounded first page on the initial dispatch, never on replay. */
+  onQuickResult?: (result: RemoteTask) => void;
 }
 
 export interface TaskRecord extends TaskRequest {
@@ -211,7 +214,7 @@ export class TaskService {
     const registration = await this.remote.call<{ jobId: string }>("task_register", {
       protocol: 2, command: request.command, cwd: request.cwd, env: request.env ?? {},
       executionTimeoutMs: request.executionTimeoutMs, maxOutputBytes: request.maxOutputBytes,
-    }, { beforeSend: checkStart, onPhase: progress("task_register") });
+    }, { beforeSend: checkStart, onPhase: progress("task_register"), taskSession: !!options.onQuickResult });
     checkStart();
     if (!registration?.jobId || typeof registration.jobId !== "string") {
       throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Registration did not return a task identifier");
@@ -229,8 +232,10 @@ export class TaskService {
     let dispatched = false;
     try {
       checkStart();
-      await this.remote.call("task_start", { protocol: 2, jobId: record.jobId }, {
-        onPhase: progress("task_start"),
+      const started = await this.remote.call<RemoteTask>("task_start", {
+        protocol: 2, jobId: record.jobId, ...(options.onQuickResult && { quick: true }),
+      }, {
+        onPhase: progress("task_start"), taskSession: !!options.onQuickResult,
         beforeSend: () => {
           checkStart();
           dispatched = true;
@@ -238,6 +243,10 @@ export class TaskService {
         },
       });
       await atomicJson(join(directory, "started.json"), { confirmed: true });
+      if (options.onQuickResult && started?.jobId === record.jobId && started.state === "exited") {
+        traceWorker(started);
+        options.onQuickResult(started);
+      }
     } catch (cause) {
       options.onStartFailure?.(cause);
       // Before the transport writes stdin, neither cancellation nor a failed
@@ -399,7 +408,8 @@ export class TaskService {
 
   /** One SSH dispatch. Only validated, owned registrations may leave the client. */
   async acknowledgeBatch(jobIds: string[], sessionId: string, signal: AbortSignal,
-    eligible?: (record: TaskRecord) => boolean, origin?: TaskOrigin, legacyZcode?: LegacyZcodeCheck) {
+    eligible?: (record: TaskRecord) => boolean, origin?: TaskOrigin, legacyZcode?: LegacyZcodeCheck,
+    onExchangeFailure?: (error: unknown) => void) {
     const ids = [...new Set(jobIds)];
     // Absent = not yet dispatched. Unknown = sent but no durable local receipt.
     const outcomes = new Map<string, true | AckFailure>();
@@ -445,12 +455,14 @@ export class TaskService {
       let rows: AckRow[];
       try {
         rows = await this.remote.call<AckRow[]>("ack_batch", { jobIds: remoteIds }, {
+          taskSession: !!origin && remoteIds.length === 1,
           beforeSend: () => {
             signal.throwIfAborted();
             remoteIds.forEach(markSent);
           },
         });
       } catch (error) {
+        onExchangeFailure?.(error);
         // A lost response after stdin was sent cannot prove failure.
         for (const id of remoteIds) if (!outcomes.has(id) && !signal.aborted) fail(id, error);
         return;
@@ -500,7 +512,7 @@ export class TaskService {
     signal?: AbortSignal;
   } = {}): Promise<{ task: RemoteTask; timedOut: boolean; stdoutOffset: number; stderrOffset: number }> {
     throwIfWaitAborted(options.signal);
-    await this.record(jobId);
+    const record = await this.record(jobId);
     if (options.waitTimeoutMs !== undefined && (!Number.isSafeInteger(options.waitTimeoutMs) || options.waitTimeoutMs < 0)) {
       throw new RemoteAgentError("INVALID_TIMEOUT", "Wait timeout must be a nonnegative integer");
     }
@@ -508,6 +520,7 @@ export class TaskService {
     let stdoutOffset = 0, stderrOffset = 0;
     let last: RemoteTask = { jobId, state: "unknown" };
     let retryDelay = 500;
+    let firstSnapshot = options.snapshotOnly === true;
     let reconciled = false;
     let delivered = 0;
     const displayBytes = options.displayBytes ?? 65536;
@@ -537,14 +550,17 @@ export class TaskService {
           }
           let moreOutput = false;
           if (options.snapshotOnly) {
+            traceStage("snapshot");
             const snapshot = await guarded(observedBefore(this.remote.call<{
               task: RemoteTask; stdoutOffset: number; stderrOffset: number;
             }>("wait_snapshot", { jobId }), deadline));
+            traceStage("result");
             if (snapshot === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
             if (!snapshot?.task || ![snapshot.stdoutOffset, snapshot.stderrOffset].every(n => Number.isSafeInteger(n) && n >= 0)) {
               throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Invalid wait snapshot");
             }
             if (snapshot.task.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote task identity mismatch");
+            traceWorker(snapshot.task);
             ({ stdoutOffset, stderrOffset } = snapshot);
             last = { jobId, state: snapshot.task.state };
             if (TERMINAL.has(last.state) || last.state === "unknown") {
@@ -576,13 +592,19 @@ export class TaskService {
           }
           if (Date.now() >= deadline) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
           if (moreOutput) continue;
-          retryDelay = 500;
+          // A warm snapshot can narrowly precede the final state write. Do not
+          // shorten subsequent checks, CLI streaming, or transport backoff.
+          const age = firstSnapshot ? Date.now() - Date.parse(record.createdAt) : Infinity;
+          retryDelay = age >= 0 && age < 1000 && (last.state === "running" || last.state === "starting") ? 50 : 500;
+          firstSnapshot = false;
         } catch (error) {
+          firstSnapshot = false;
           if (!(error as { retriable?: boolean })?.retriable) throw error;
           last = { jobId, state: "unknown", reason: "CONNECTION_UNAVAILABLE" };
           if (Date.now() >= deadline) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
-          retryDelay = Math.min(retryDelay * 2, 8000);
+          retryDelay = Math.min(Math.max(500, retryDelay) * 2, 8000);
         }
+        if (options.snapshotOnly) traceStage("pause");
         await abortableDelay(Math.min(retryDelay, Math.max(0, deadline - Date.now())), signal);
       }
     } finally {

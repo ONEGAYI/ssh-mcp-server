@@ -61,6 +61,149 @@ class RemoteLedgerTest(unittest.TestCase):
 
     # --- space ledger: reservations and quota ----------------------------------
 
+    def test_state_measurement_uses_directory_entries_without_reopening_each_path(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        nested = self.state / 'jobs' / 'one' / 'ledger'
+        nested.mkdir(parents=True)
+        (nested / 'state.json').write_bytes(b'abc')
+        (self.state / 'stdout').write_bytes(b'xyz12')
+        (self.state / 'ledger').mkdir()
+        (self.state / 'ledger' / 'ignore').write_bytes(b'ignored')
+        (self.work / 'outside').write_bytes(b'not workspace state')
+        (self.state / 'link').symlink_to(self.work, target_is_directory=True)
+        (self.state / 'alias').symlink_to(self.state / 'stdout')
+        os.mkfifo(str(self.state / 'pipe'))
+        with mock.patch.object(os, 'lstat', wraps=os.lstat) as lstat, \
+                mock.patch.object(os, 'stat', wraps=os.stat) as stat:
+            self.assertEqual(ledger.measure_state_bytes(self.state), 8)
+        # The path was already enumerated. Do not repeat a path-based lstat
+        # for every historical file under the cross-process ledger lock.
+        measured = {str(args[0]) for args, _ in lstat.call_args_list + stat.call_args_list}
+        self.assertNotIn(str(nested / 'state.json'), measured)
+        self.assertNotIn(str(self.state / 'stdout'), measured)
+
+    def test_only_slow_wide_state_walks_use_four_bounded_lanes_and_count_every_file_once(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        for i in range(80):
+            directory = self.state / 'jobs' / str(i)
+            directory.mkdir(parents=True)
+            (directory / 'stdout').write_bytes(b'x' * (i + 1))
+        (self.state / 'ledger').mkdir()
+        (self.state / 'ledger' / 'ignore').write_bytes(b'not-measured')
+        (self.state / 'jobs' / 'link').symlink_to(self.state, target_is_directory=True)
+        expected = sum(range(1, 81))
+        with mock.patch.object(ledger, 'time') as clock, \
+                mock.patch('concurrent.futures.ThreadPoolExecutor', wraps=ThreadPoolExecutor) as pool:
+            clock.monotonic.side_effect = [1, 1.0001]
+            self.assertEqual(ledger.measure_state_bytes(self.state), expected)
+            pool.assert_not_called()
+            clock.monotonic.side_effect = [1, 1.08]
+            self.assertEqual(ledger.measure_state_bytes(self.state), expected)
+            pool.assert_called_once_with(max_workers=4)
+            # A process/thread limit must not grant free space or reuse stale sizes.
+            (self.state / 'jobs' / '4' / 'stderr').write_bytes(b'new')
+            pool.side_effect = RuntimeError('cannot start thread')
+            clock.monotonic.side_effect = [1, 1.08]
+            self.assertEqual(ledger.measure_state_bytes(self.state), expected + 3)
+
+    def test_log_window_requires_measurement_on_upgrade_and_is_revoked_at_limit(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        self.state.mkdir()
+        limit = ledger.DEFAULT_SPACE_LIMIT_BYTES
+        with mock.patch.object(ledger, 'measure_state_bytes', return_value=limit) as walk:
+            self.assertEqual(ledger.log_allowance(self.state, True), 0)
+            walk.return_value = 0
+            self.assertEqual(ledger.log_allowance(self.state, True), 4096)
+            walk.return_value = limit
+            self.assertEqual(ledger.usage(self.state)['usedBytes'], limit)
+            self.assertEqual(ledger.log_allowance(self.state, True), 0)
+
+    def test_log_writers_cannot_claim_the_same_final_bytes(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        self.set_limit(7)
+        for name in ('one', 'two'):
+            (self.state / 'jobs' / name).mkdir(parents=True)
+        def grant(name):
+            return ledger.log_allowance(self.state, True, name, 0)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sizes = list(pool.map(grant, ['one', 'two']))
+        self.assertEqual(sorted(sizes), [0, 7])
+        job = ['one', 'two'][sizes.index(7)]
+        (self.state / 'jobs' / job / 'stdout').write_bytes(b'12345')
+        summary = ledger.usage(self.state)
+        self.assertEqual(summary['usedBytes'], 7)
+        self.assertEqual(summary['reservedBytes'], 2)
+
+    def test_log_measurement_uses_the_same_size_for_usage_and_unspent_credit(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        self.set_limit(11)
+        job = self.state / 'jobs' / 'one'
+        job.mkdir(parents=True)
+        self.assertEqual(ledger.log_allowance(self.state, True, 'one', 0), 11)
+        walk = ledger.measure_state_bytes
+
+        def append_before_walk(*args, **kwargs):
+            (job / 'stdout').write_bytes(b'12345678')
+            return walk(*args, **kwargs)
+
+        with mock.patch.object(ledger, 'measure_state_bytes', append_before_walk):
+            usage = ledger.usage(self.state)
+        self.assertEqual(usage['usedBytes'], 11)
+        self.assertEqual(usage['reservedBytes'], 3)
+
+    def test_short_logs_share_one_bounded_window_after_one_initial_scan(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        self.state.mkdir()
+        with mock.patch.object(ledger, 'measure_state_bytes', return_value=0) as walk:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                sizes = list(pool.map(lambda _: ledger.log_allowance(self.state, True), range(8)))
+            self.assertEqual(sizes, [4096] * 8)
+            self.assertEqual(walk.call_count, 1)
+            window = self.state / 'ledger' / 'log-window.json'
+            self.assertEqual(json.loads(window.read_text())['remaining'], 1024 * 1024 - 8 * 4096)
+            # One whole block left across *all* workers, not one per process.
+            window.write_text('{"remaining":4096,"grants":{}}')
+            walk.return_value = ledger.DEFAULT_SPACE_LIMIT_BYTES + 1
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                sizes = list(pool.map(lambda _: ledger.log_allowance(self.state, True), range(2)))
+            self.assertEqual(sorted(sizes), [0, 4096])
+            self.assertEqual(walk.call_count, 2)
+            self.assertEqual(ledger.log_allowance(self.state, True), 0)
+            # Recovery after cleanup requires a new measurement; no cached denial.
+            walk.return_value = 0
+            self.assertEqual(ledger.log_allowance(self.state, True), 4096)
+            self.assertEqual(walk.call_count, 4)
+            window.write_text('{"remaining":9999999999}')
+            self.assertEqual(ledger.log_allowance(self.state, True), 4096)
+            self.assertEqual(walk.call_count, 5)
+
+    def test_short_logs_respect_explicit_limits_reservations_and_exact_large_blocks(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        self.state.mkdir()
+        with mock.patch.object(ledger, 'measure_state_bytes', return_value=0) as walk:
+            self.assertEqual(ledger.log_allowance(self.state, True), 4096)
+            self.assertEqual(ledger.log_allowance(self.state, False), 1024 * 1024)
+            self.assertEqual(walk.call_count, 2)
+            self.set_limit(7)
+            self.assertEqual(ledger.log_allowance(self.state, True), 7)
+            walk.return_value = 7
+            self.assertEqual(ledger.log_allowance(self.state, True), 0)
+            self.set_limit(ledger.DEFAULT_SPACE_LIMIT_BYTES)
+            self.assertEqual(ledger.log_allowance(self.state, True), 1024 * 1024)
+            self.assertEqual(walk.call_count, 5)
+            (self.state / 'ledger' / 'policy.json').unlink()
+            data = ledger.empty_ledger()
+            data['reservations']['test'] = {'bytes': ledger.DEFAULT_SPACE_LIMIT_BYTES}
+            ledger.save(self.state, data)
+            self.assertEqual(ledger.log_allowance(self.state, True), 0)
+
     def test_concurrent_reservations_never_exceed_the_workspace_limit(self):
         self.set_limit(8192)
         with ThreadPoolExecutor(max_workers=4) as pool:

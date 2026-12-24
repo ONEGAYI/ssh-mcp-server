@@ -30,7 +30,7 @@ export async function buildZcodePlugin(output) {
     await copy('plugin-skills/setup/references/' + topic + '.md');
   }
   return buildPluginRuntime(output, manifest, [
-    'core/plugin-workspace-server', 'core/plugin-zcode', 'extension/main', 'cli/plugin-hook',
+    'core/plugin-workspace-server', 'core/plugin-zcode', 'extension/main', 'cli/plugin-hook', 'cli/zcode-pretool',
     'services/codex-migration',
   ]);
 }

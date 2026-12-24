@@ -77,7 +77,7 @@ async function peer(pack, remote) {
         const commandTemplate = info.command.replaceAll(state + suffix.slice(0, -1), state);
         const scoped = state + suffix.slice(0, -1);
         const action = commandTemplate.startsWith(prefix)
-          ? /^'(handshake|maintenance|task_register|task_start|status|wait_snapshot|output|cancel|ack|file_[a-z_]+|transfer_[a-z_]+|resource_[a-z_]+)'$/.exec(commandTemplate.slice(prefix.length))?.[1]
+          ? /^'(handshake|maintenance|task_register|task_start|status|wait_snapshot|output|cancel|ack|ack_batch|file_[a-z_]+|transfer_[a-z_]+|resource_[a-z_]+)'$/.exec(commandTemplate.slice(prefix.length))?.[1]
           : null;
         if (!action && commandTemplate !== installer) return reject();
         const channel = accept(), chunks = [];
@@ -97,6 +97,10 @@ async function peer(pack, remote) {
                 console.log('Disconnect SSH at offset', request.offset, action);
                 client.end();
                 return;
+              }
+              if (action === 'ack_batch') {
+                assert.ok(Array.isArray(request.jobIds) && request.jobIds.length === 1);
+                assert.match(request.jobIds[0], /^[a-f0-9-]{36}$/);
               }
               if (action === 'task_register') {
                 assert.ok([command(1), command(2), command(3)].includes(request.command));

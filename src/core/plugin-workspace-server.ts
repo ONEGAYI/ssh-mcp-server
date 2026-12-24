@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { SERVER_CONFIG } from "../config/server.js";
+import { launchTrace } from "../services/performance-trace.js";
 import type { TaskStartStage } from "../services/task-service.js";
 import { createConfiguredWorkspaceRuntime } from "../services/workspace-runtime.js";
 import { FileService } from "../services/file-service.js";
@@ -43,9 +44,10 @@ import {
 } from "./workspace-tools.js";
 
 import { startReceipt } from "./task-view.js";
-import { payloadView } from "./payload-view.js";
+import { payloadView, quickReceipt } from "./payload-view.js";
 
-export const TASK_GUIDE = `observing=true 表示服务已接管任务，不代表通知已送达。work_or_yield：继续独立工作，没事可做就汇报进度并结束本轮。不要用 sleep、循环命令或反复查服务状态等待。仅在下一步必须等结果或需核对启动回执时，用原 jobId 调用 remote_wait 一次（最多 10 秒）。超时就停止等待，不轮询，也不改刷 remote_status 或 remote_pending。没有其他工作时汇报进度，稍后在原会话继续。
+export const TASK_GUIDE = `短命令用 remote_bash quick=true；若已 exited，直接处理退出码和输出，某流 hasMore=true 才用 remote_output 按 nextOffset 续读，处理后 remote_ack。若仍是 starting，沿用原 jobId，不重发。
+observing=true 表示服务已接管任务，不代表通知已送达。work_or_yield：继续独立工作，没事可做就汇报进度并结束本轮。不要用 sleep、循环命令或反复查服务状态等待。仅在下一步必须等结果或需核对启动回执时，用原 jobId 调用 remote_wait 一次（最多 10 秒）。超时就停止等待，不轮询，也不改刷 remote_status 或 remote_pending。没有其他工作时汇报进度，稍后在原会话继续。
 启动异常按 nextAction 处理：只有 retry_once 可按需重试一次；stop 停止，check_connection 先核对连接，check_status 只用原 jobId 查 remote_status，禁止重发。
 用 remote_output / remote_status 核对结果，处理后再 remote_ack（同绑定多项用 jobIds）。日志默认返回 text，非 UTF-8 或跨字符分块保留 Base64 data，按各流 nextOffset 续读。
 remote_find / remote_search 默认按 .gitignore 过滤；单次 respectGitignore=false 可搜全量（仍排除 .git），覆盖绑定策略。检查 reason 和 nextCursor。`;
@@ -62,7 +64,7 @@ function zcodeGuide(hostSession: boolean) {
 
 - 绑定：用 remote_bindings 查看当前工作区可见的绑定、默认选择与摘要。只有一个有效绑定时自动选中；存在多个绑定时必须用 binding（绑定名或 workspaceId）指定目标，工具会列出可用绑定并拒绝静默择一。需要绑定选择的工具都接受可选 binding 参数。
 - 会话：由请求元数据（_meta.session_id）确定会话身份；${hostSession ? "不要传 sessionId，缺少身份时请更新宿主或在目标项目新开会话" : "仅缺少元数据时才显式传 sessionId"}。子代理使用当前 session_id。不要猜测或借用其他会话的标识。
-- 远端命令：统一用 remote_bash，第一参数 intent 简述本次命令目的，第二参数 command 是远端 shell 命令。remote_bash 登记并启动持久远端任务后立即返回 jobId，不在主回合等待完成。
+- 远端命令：统一用 remote_bash，第一参数 intent 简述本次命令目的，第二参数 command 是远端 shell 命令。remote_bash 默认登记并启动持久远端任务后立即返回 jobId，不在主回合等待完成。
 - 完成投递：${recovery}
 - 取消与恢复：remote_cancel 按 jobId 请求取消并核实状态；本机等待退出不是远端取消；unknown 状态不自动重跑；UserPromptSubmit 钩子离线注入恢复提示与待处理任务/事件/传输；继续对话时按原 jobId 或 transferId 查询，不要重复执行原命令或重新 start。
 - 服务状态：共享等待服务按需启动，空闲时可自动退出；remote_service 只读查询共享等待服务。action=status 返回服务运行状态；action=list 按当前绑定与会话范围列出服务观察中的任务摘要。启动/停止/清理服务只通过 CLI ssh-mcp-job service（ensure/status/list/stop/reap）；MCP 工具不提供写操作。
@@ -177,6 +179,7 @@ class PluginRuntimePool {
     // Request-local cancellation and read grants never reach the cached transfer service.
     const files = origin ? new FileService(entry.context.runtime.remote, config, origin, signal) : entry.context.files;
     return { ...entry.context, files, retire: () => this.retire(entry),
+      onExchangeFailure: error => { if (runtimeFailure(error)) this.retire(entry); },
       release: (error, maintenance) => this.release(entry, error, maintenance) };
   }
 
@@ -281,7 +284,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     env: z.record(z.string(), z.string()).optional().describe("Extra environment variables"),
     executionTimeoutMs: z.number().int().positive().optional().describe("Remote execution timeout in milliseconds"),
     maxOutputBytes: z.number().int().positive().optional().describe("Remote output cap in bytes"),
-    ...(!hostSession && { sessionId }),
+    ...(hostSession ? { quick: z.boolean().optional() } : { sessionId }),
   });
   const startBash = async (input: Record<string, any>, extra: WorkspaceToolRequestExtra, launch: Launch) => {
     let fault: unknown;
@@ -295,6 +298,8 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         ? posix.resolve(context.runtime.config.remoteRoot, input.cwd)
         : context.runtime.config.remoteRoot;
       const runtime = context.runtime;
+      const trace = launchTrace();
+      let quickResult: unknown;
       const record = await runtime.start({
         origin: context.origin,
         wakeEligible: context.origin?.host !== "codex",
@@ -306,11 +311,13 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         maxOutputBytes: input.maxOutputBytes,
       }, {
         signal: launch.signal,
-        onStage: stage => { launch.stage = stage; },
+        onStage: stage => { launch.stage = stage; trace?.(stage); },
         onDispatch: id => { launch.dispatched = id; },
-        onStartFailure: error => { if (runtimeFailure(error)) context.retire?.(); },
+        onQuickResult: hostSession && input.quick === true ? result => { quickResult = result; } : undefined,
+        onStartFailure: context.onExchangeFailure,
       }).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent, { pluginReceipt: hostSession }, context.origin));
       launch.stage = "handoff";
+      trace?.("handoff");
       let registration: Record<string, unknown>;
       let warning: string | undefined;
       let observing = false;
@@ -386,8 +393,16 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         warning = `Task ${record.jobId} started, but its shared wait service observation registration was not written (${message}). The task is still available by jobId via remote_status/remote_output; do not assume the service is observing it.`;
       }
       if (hostSession) {
-        return toolSuccess(startReceipt(record.jobId, selected.binding, context.origin?.host,
-          observing, codexWakeEligible, registration));
+        const receipt = startReceipt(record.jobId, selected.binding, context.origin?.host,
+          observing, codexWakeEligible, registration);
+        const inline = quickReceipt(record.jobId, selected.binding, quickResult);
+        if (!inline || receipt.nextAction === "already_handled") return toolSuccess(receipt);
+        if (!observing && receipt.nextAction !== "inspect_result") {
+          inline.warning = registration.status === "failed"
+            ? "INBOX_WRITE_FAILED: keep jobId; no handoff. Handle output, then remote_ack. Do not restart."
+            : "Service handoff unconfirmed. Keep jobId, handle output, then remote_ack. Do not restart.";
+        }
+        return toolSuccess(inline);
       }
       return toolSuccess({
         jobId: record.jobId,

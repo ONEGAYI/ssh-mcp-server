@@ -1,5 +1,6 @@
 import { isTaskOrigin, type TaskOrigin } from "./task-origin.js";
-import type { Socket } from "node:net";
+import { isPlainObject } from "./wait-service-wire.js";
+export * from "./wait-service-wire.js";
 import { isAbsolute } from "node:path";
 import {
   WAIT_SERVICE_CLIENT_TYPES,
@@ -21,7 +22,6 @@ import {
 } from "./wait-service-events.js";
 import type { TransferOutcome } from "./transfer-service.js";
 
-export const WAIT_SERVICE_MAX_LINE_BYTES = 1024 * 1024;
 export const WAIT_SERVICE_METHODS = [
   "status", "list", "stop", "registerTask", "promptCovered",
   "listDeliverableEvents", "beginDelivery", "reportDelivery", "wakeProgress",
@@ -361,10 +361,6 @@ export type ParamsValidation =
     transferRegister?: WaitServiceTransferRegisterParams;
   }
   | { ok: false; error: WaitServiceRequestError };
-
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function helloError(
   code: string,
@@ -979,51 +975,4 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
     return { ok: true, stop };
   }
   return invalidParams("Unknown service method");
-}
-
-export interface WaitServiceLineHandlers {
-  onMessage(value: unknown): void;
-  onProtocolError(message: string): void;
-}
-
-/** JSON-line framing with a bounded buffer; protocol errors close the connection. */
-export function attachWaitServiceLineReader(socket: Socket, handlers: WaitServiceLineHandlers): void {
-  let buffer = "";
-  let stopped = false;
-  socket.setEncoding("utf8");
-  socket.on("data", (chunk: string) => {
-    if (stopped) return;
-    buffer += chunk;
-    for (;;) {
-      const at = buffer.indexOf("\n");
-      const frame = at < 0 ? buffer : buffer.slice(0, at + 1);
-      if (Buffer.byteLength(frame, "utf8") > WAIT_SERVICE_MAX_LINE_BYTES) {
-        stopped = true;
-        handlers.onProtocolError("Message exceeds the protocol line limit");
-        return;
-      }
-      if (at < 0) break;
-      const line = buffer.slice(0, at).replace(/\r$/, "");
-      buffer = buffer.slice(at + 1);
-      if (!line.trim()) {
-        stopped = true;
-        handlers.onProtocolError("Empty protocol line");
-        return;
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        stopped = true;
-        handlers.onProtocolError("Malformed JSON message");
-        return;
-      }
-      handlers.onMessage(parsed);
-      if (stopped) return;
-    }
-  });
-}
-
-export function encodeWaitServiceLine(value: unknown): string {
-  return JSON.stringify(value) + "\n";
 }

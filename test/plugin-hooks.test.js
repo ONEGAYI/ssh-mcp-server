@@ -55,6 +55,26 @@ function assertQuietNonBlocking(run, label = 'stop') {
   return output;
 }
 
+it('a warmed ZCode hook can skip discovery only after a real pin and a live service handshake', async () => {
+  await withRoot('pre-warmed', async ({ root, env, stateDir }) => {
+    const { runPreToolUseInput } = await import('../build/cli/plugin-hook.js');
+    await writeSshConfig(root);
+    await writeProfile(root);
+    await ensureWaitService({ env, stateDir });
+    const event = { cwd: root, session_id: 'own', hook_event_name: 'PreToolUse',
+      tool_name: 'mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash', tool_input: { command: 'true', intent: 'test' } };
+    let ensures = 0;
+    const invoke = () => runPreToolUseInput(event, { env, ensureService: async () => { ensures++; } });
+    await invoke();
+    assert.equal(ensures, 1, 'a running service is not authority to establish a new project pin');
+    await invoke();
+    assert.equal(ensures, 1, 'a warm pinned call should not load the cold path');
+    await stopService(stateDir);
+    await invoke();
+    assert.equal(ensures, 2, 'a stopped service needs the full discovery and ensure path');
+  });
+});
+
 it('PreToolUse warms only this plugin command for a valid unambiguous project and never dispatches SSH', async () => {
   await withRoot('preflight', async ({ root, env, stateDir }) => {
     const event = { cwd: root, session_id: 'own', hook_event_name: 'PreToolUse',

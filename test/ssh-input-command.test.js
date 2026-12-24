@@ -6,6 +6,25 @@ import { PassThrough } from 'node:stream';
 import { SSHConnectionManager } from '../build/services/ssh-connection-manager.js';
 import { RemoteAgentClient } from '../build/services/remote-agent-client.js';
 
+it('enables TCP_NODELAY for every new SSH exec client before the first helper exchange', async () => {
+  const { EventEmitter } = await import('node:events');
+  const manager = SSHConnectionManager.createIsolated();
+  manager.setConfig({ lab: { host: '127.0.0.1', port: 1, username: 'probe', password: 'fixture-only' } });
+  manager.scheduleStatusCollection = () => {};
+  const events = [];
+  manager.createClient = () => Object.assign(new EventEmitter(), {
+    connect() { events.push('connect'); queueMicrotask(() => this.emit('ready')); },
+    setNoDelay(enabled) { events.push(enabled); },
+    end() {},
+  });
+  for (let i = 0; i < 2; i++) {
+    await manager.connect('lab');
+    events.push('use');
+    manager.disconnect();
+  }
+  assert.deepEqual(events, ['connect', true, 'use', 'connect', true, 'use']);
+});
+
 it('sends helper input through stdin and returns separate streams without allocating a PTY', async () => {
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048,
     privateKeyEncoding: { type: 'pkcs1', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });

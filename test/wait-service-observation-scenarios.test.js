@@ -26,6 +26,30 @@ import {
   writeWorkspace,
 } from './fixtures/wait-service-observation.mjs';
 
+it('fresh running tasks get one early recheck, never a faster recurring poll', async () => {
+  await withRoot('quick-check', async ({ root }) => {
+    const { TaskObservationEngine } = await import('../build/services/wait-service-observation.js');
+    const profile = await writeWorkspace(root);
+    const remote = fakeRemote();
+    const { record } = await startLocalTask(profile, remote);
+    const registration = registrationFor(profile, record);
+    const now = Date.parse(record.createdAt) + 20;
+    const observer = new TaskObservationEngine({ stateDir: join(root, 'service'),
+      createRuntime: runtimeFactory(remote).createRuntime, clock: { now: () => now, setTimeout, clearTimeout } });
+    const entry = () => ({ registration, connection: 'unknown', retryDelayMs: 0 });
+    try {
+      const fresh = entry();
+      assert.equal((await observer.observeOnce(fresh)).nextDelayMs, 100);
+      assert.equal((await observer.observeOnce(fresh)).nextDelayMs, 1000);
+      assert.equal((await observer.observeOnce({ ...entry(), connection: 'unavailable' })).nextDelayMs, 1000);
+      const old = { ...registration, createdAt: new Date(now - 20000).toISOString() };
+      assert.equal((await observer.observeOnce({ ...entry(), registration: old })).nextDelayMs, 1000);
+      remote.setTask(record.jobId, { state: 'unknown' });
+      assert.equal((await observer.observeOnce(entry())).nextDelayMs, 1000);
+    } finally { await observer.stop(); }
+  });
+});
+
 it('emits cancelled terminal events and keeps malformed inbox, invalid profiles and missing task records visible without crashing', async () => {
   await withRoot('issues', async ({ root }) => {
     const profilePath = await writeWorkspace(root);
