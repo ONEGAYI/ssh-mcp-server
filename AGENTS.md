@@ -69,12 +69,13 @@
 - `src/services/session-context.ts`：可选的远端根规则与技能目录读取、宿主筛选和注入预算。
 - `docs/design/session-start-context.md`：ZCode/Codex/AGY 会话注入、每绑定开关与验收边界。
 - `docs/design/agy-adapter.md`：AGY 宿主适配、工作区插件隔离、`PreInvocation` 防刷屏与全局插件安装器设计。
-- `src/cli/plugin-hook.ts` / `hooks/` / `extension/`：ZCode 插件级 PreToolUse/Stop/UserPromptSubmit/SessionStart hook 实现与稳定包装器、扩展入口与唤醒引擎；`extension/index.js` 是跟踪包装入口，`build/extension/main.js` 由 setup 技能构建。
+- `src/cli/zcode-pretool.ts` / `src/cli/plugin-hook.ts` / `hooks/` / `extension/`：ZCode 轻量 PreToolUse 入口、Stop/UserPromptSubmit/SessionStart 与稳定包装器、扩展入口与唤醒引擎；`extension/index.js` 是跟踪包装入口，`build/extension/main.js` 由 setup 技能构建。
 - `src/core/plugin-zcode.ts` / `src/core/codex-server.ts`：各端单注册入口，通过 `plugin-candidate.ts` 共用 setup 和工作区工具；`plugin-workspace-server.ts` 保留旧 ZCode 入口和工作区工具注册。旧 `--workspace` 供项目模式 Codex、AGY 和旧项目。
 - `src/services/wait-service-*.ts`：共享等待服务协议/服务端/客户端/管理、任务观察、完成事件账本与投递状态机、传输托管；状态目录默认 `~/.ssh-mcp-agent/service/`。`src/cli/service-host.ts` 是服务宿主入口。
-- `src/services/codex-identity.ts` / `codex-migration.ts`：Codex 调用配对、成功探测和旧项目逐绑定迁移。
-- `src/services/plugin-preflight.ts`：ZCode 和 Codex 的 PreToolUse 共用本地绑定选择和共享服务预启动；Codex 的身份配对保留在 `src/cli/codex-pretool.ts`。
+- `src/services/codex-identity.ts` / `windows-sid.ts` / `codex-migration.ts`：Codex 调用配对、Windows 进程 SID 查询、成功探测和旧项目逐绑定迁移。
+- `src/services/warm-preflight.ts` / `plugin-preflight.ts`：ZCode 和 Codex 的 PreToolUse 分别走已绑定热服务握手或本地绑定选择和服务预启动；Codex 的身份配对保留在 `src/cli/codex-pretool.ts`。
 - `src/cli/codex-wake.ts`：本机用户逐绑定授权、查询和关闭实验提醒。
+- `src/services/task-channel.ts`：同一 SSH 连接内短时复用远端任务执行器，配合 `remote/agent.py` 的 `task_channel`；对照测量见 `docs/design/ssh-latency.md`。
 - `src/services/local-state-index.ts`：任务摘要与完成事件的进程内只读索引；按文件版本复用解析结果，限制并发读取。回归见 `test/wait-service-index.test.js`。
 - `src/services/plugin-bindings.ts` / `src/services/workspace-setup.ts`：插件绑定发现与会话归属解析、ZCode/Codex/AGY 项目接入及 `migrate_zcode` 迁移预览/应用。
 - `src/cli/transfer-worker.ts`：旧版独立本机传输驱动入口，仅兼容既有旧记录；当前任务与传输驱动由共享等待服务托管，不再由 MCP/CLI 派生，不是人工 CLI 入口。

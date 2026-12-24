@@ -5,28 +5,30 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { z } from "zod";
+import { z } from "zod/mini";
 import { RemoteAgentError } from "./remote-agent-client.js";
+import { windowsSid } from "./windows-sid.js";
 import { tryAcquireWindowsStateLock } from "./windows-state-lock.js";
 
 const TTL = 120_000;
 const MAX_PENDING = 512;
-const identifier = z.string().min(1).max(256).regex(/^[^\s\x00-\x1f]+$/);
+const identifier = z.string().check(z.minLength(1), z.maxLength(256), z.regex(/^[^\s\x00-\x1f]+$/));
 const absolute = (value: string) => isAbsolute(value)
   && (process.platform !== "win32" || /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(value));
-const hook = z.object({
+const fields = {
   hook_event_name: z.literal("PreToolUse"),
   session_id: identifier, turn_id: identifier, tool_use_id: identifier,
-  tool_name: z.string().max(128).regex(/^mcp__ssh_mcp_workspace__remote_[a-z_]+$/),
-  cwd: z.string().refine(absolute),
-});
+  tool_name: z.string().check(z.maxLength(128), z.regex(/^mcp__ssh_mcp_workspace__remote_[a-z_]+$/)),
+  cwd: z.string().check(z.refine(absolute)),
+};
+const hook = z.object(fields);
 const metadata = z.object({
   threadId: identifier, callId: identifier,
-  "x-codex-turn-metadata": z.object({ turn_id: identifier, thread_id: identifier.optional(), session_id: identifier.optional() }),
+  "x-codex-turn-metadata": z.object({ turn_id: identifier, thread_id: z.optional(identifier), session_id: z.optional(identifier) }),
 });
-const pending = z.array(hook.extend({
-  root: z.string().refine(absolute), directory: z.string(), issued: z.number().int(),
-}).strict()).max(MAX_PENDING);
+const pending = z.array(z.strictObject({
+  ...fields, root: fields.cwd, directory: z.string(), issued: z.int(),
+})).check(z.maxLength(MAX_PENDING));
 
 function digest(...parts: string[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -54,9 +56,6 @@ async function directory(path: string) {
   return { root, id: String(dev) + ":" + String(ino) };
 }
 
-// The Windows account SID is process-wide. Directory ownership, pins, ACLs
-// and call IDs are still checked under the current home on every operation.
-let processSid: string | undefined;
 async function privateDir(home: string, create = true) {
   let owner = String(process.getuid?.());
   const run = promisify(execFile);
@@ -65,12 +64,7 @@ async function privateDir(home: string, create = true) {
   if (system) {
     // Use the process token, not USERNAME or a project path. Partition users
     // even if a custom CODEX_HOME is shared.
-    if (!processSid) {
-      const user = await run(join(system, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], opts);
-      processSid = /"(S-[0-9-]+)"\s*$/.exec(user.stdout)?.[1];
-      if (!processSid) throw unavailable();
-    }
-    owner = processSid;
+    owner = await windowsSid();
   }
   const dir = join(home, "ssh-mcp-pretool-v1-" + owner);
   if (create) await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -175,13 +169,13 @@ function checkPin(prior: string, current: Awaited<ReturnType<typeof directory>>)
 /** SessionStart and Prompt may check an existing pin, but cannot establish
  * one or register/consume a tool call. No writes for unbound projects. */
 export async function codexHookIdentity(input: unknown, env?: NodeJS.ProcessEnv) {
-  const event = hook.pick({ session_id: true, cwd: true }).parse(input);
+  const event = z.pick(hook, { session_id: true, cwd: true }).parse(input);
   const home = await trustedCodexHome(env);
   const current = await directory(event.cwd);
   const pin = join(await privateDir(home, false), digest(event.session_id) + ".root");
   const prior = await read(pin);
   if (prior !== undefined) checkPin(prior, current);
-  return { cwd: current.root, home };
+  return { cwd: current.root, home, pinned: prior !== undefined };
 }
 
 export async function registerCodexCall(input: unknown) {

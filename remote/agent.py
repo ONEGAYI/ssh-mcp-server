@@ -197,7 +197,7 @@ def task_register(root, request):
         path.mkdir(mode=0o700)
     except FileExistsError:
         raise AgentError('REQUEST_CONFLICT', 'Task identifier was already assigned')
-    registration = dict(normalized, schemaVersion=1, requestHash=request_digest(normalized),
+    registration = dict(normalized, jobId=job_id, schemaVersion=1, requestHash=request_digest(normalized),
                         registeredAt=time.time())
     atomic_json(path / 'registration.json', registration)
     return {'jobId': job_id, 'state': 'prepared', 'registeredAt': registration['registeredAt']}
@@ -216,7 +216,41 @@ def _cancel_prepared_locked(root, path, job_id):
     return describe(root, job_id)
 
 
-def task_start(root, request):
+def fork_worker(root, job_id, log):
+    """Only the single-threaded SSH task channel takes this path."""
+    done, notify = os.pipe()
+    try:
+        pid = os.fork()
+    except BaseException:
+        os.close(done)
+        os.close(notify)
+        raise
+    if pid:
+        os.close(notify)
+        return os.fdopen(done, 'rb')
+    try:
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        os.setsid()
+        with open(os.devnull, 'rb') as empty:
+            os.dup2(empty.fileno(), 0)
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
+        # Do not inherit SSH, the job lock, or other references to the
+        # controller. The close-on-exec pipe signals exit without polling.
+        for entry in os.listdir('/proc/self/fd'):
+            fd = int(entry)
+            if fd > 2 and fd != notify:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass  # /proc's directory descriptor has already closed.
+        worker(root, job_id, channel=True)
+        os._exit(0)
+    except BaseException:
+        os._exit(1)
+
+
+def task_start(root, request, channel=False):
     require_protocol(request)
     job_id = request.get('jobId')
     path = job_path(root, job_id)
@@ -244,8 +278,13 @@ def task_start(root, request):
                          'requestHash': registration['requestHash']}
                 atomic_json(path / 'state.json', state)
                 with (path / 'launcher.log').open('ab') as log:
-                    subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root), '_worker', '--job-id', job_id],
-                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+                    if channel:
+                        # The channel ignores SIGCHLD; fork_worker resets it
+                        # before starting bash, including on crash recovery.
+                        fork_worker(root, job_id, log).close()
+                    else:
+                        subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root), '_worker', '--job-id', job_id],
+                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
             return describe(root, job_id)
         if (path / 'state.json').is_file():
             state = describe(root, job_id)
@@ -259,30 +298,45 @@ def task_start(root, request):
         normalized = {'jobId': job_id, 'command': registration['command'], 'cwd': registration['cwd'],
                       'env': registration['env'], 'executionTimeoutMs': registration['executionTimeoutMs'],
                       'maxOutputBytes': registration['maxOutputBytes']}
-        atomic_json(path / 'request.json', normalized)
+        if channel and registration.get('jobId') == job_id:
+            # The registration already contains the immutable request bytes.
+            # The following durable state commit also syncs this directory
+            # entry before a worker can exist. Preserve the copy on non-link FS.
+            try:
+                os.link(str(path / 'registration.json'), str(path / 'request.json'))
+            except FileExistsError:
+                raise
+            except OSError:
+                atomic_json(path / 'request.json', normalized)
+        else:
+            atomic_json(path / 'request.json', normalized)
         state = {'schemaVersion': 1, 'jobId': job_id, 'state': 'starting', 'createdAt': time.time(),
                  'requestHash': registration['requestHash']}
         atomic_json(path / 'state.json', state)
         quick = request.get('quick') is True
         with (path / 'launcher.log').open('ab') as log:
-            child = subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root), '_worker', '--job-id', job_id],
-                                     stdin=subprocess.PIPE if quick else subprocess.DEVNULL,
-                                     stdout=log, stderr=log, start_new_session=True, close_fds=True)
+            if channel:
+                done = fork_worker(root, job_id, log)
+            else:
+                child = subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root), '_worker', '--job-id', job_id],
+                                         stdin=subprocess.PIPE if quick else subprocess.DEVNULL,
+                                         stdout=log, stderr=log, start_new_session=True, close_fds=True)
+                done = child.stdin
         launched = describe(root, job_id)
 
     # Wait only for our own newly spawned worker, outside the launch lock.
     # This budget never changes the execution timeout or the detached session.
     if quick:
         try:
-            # The worker never reads stdin; bash still gets /dev/null. Linux
-            # signals POLLERR on our write end when the worker exits. Subscribe
-            # only to closure, not writability; no timed waitpid backoff.
-            with child.stdin:
+            # Closing either end signals POLLHUP or POLLERR. No timed
+            # waitpid backoff. Bash always sees /dev/null as stdin.
+            with done:
                 closed = select.poll()
-                closed.register(child.stdin, 0)
+                closed.register(done, 0)
                 if not closed.poll(200):
                     return launched
-            child.poll()
+            if not channel:
+                child.poll()
             state = describe(root, job_id)
             if state['state'] == 'exited':
                 return dict(state, output=output(root, {'jobId': job_id, 'maxBytes': 4096}))
@@ -310,7 +364,10 @@ def start(root, request):
         if path.exists():
             if not (path / 'request.json').is_file():
                 raise AgentError('START_STATE_UNKNOWN', 'Existing task has an incomplete startup record; do not rerun')
-            if read_json(path / 'request.json') != normalized:
+            saved = read_json(path / 'request.json')
+            if (path / 'registration.json').exists() and (path / 'request.json').samefile(path / 'registration.json'):
+                saved = {key: saved[key] for key in normalized}
+            if saved != normalized:
                 raise AgentError('REQUEST_CONFLICT', 'Task identifier was already used with different parameters')
             return describe(root, job_id)
         # Serialize the creation check with activation so both protocols can
@@ -332,7 +389,7 @@ def start(root, request):
         return describe(root, job_id)
 
 
-def worker(root, job_id):
+def worker(root, job_id, channel=False):
     path = job_path(root, job_id)
     # Never run a second worker for the same task, including after a crash.
     with (path / 'worker.claim').open('x') as claim:
@@ -340,7 +397,11 @@ def worker(root, job_id):
     request = read_json(path / 'request.json')
     state = read_json(path / 'state.json')
     state.update(state='running', startedAt=time.time(), workerPid=os.getpid(), workerIdentity=process_identity(os.getpid()))
-    atomic_json(path / 'state.json', state)
+    # Channel launches have a durable starting record and exclusive claim.
+    # Publish running once, with both identities, instead of syncing a
+    # worker-only snapshot immediately followed by the shell PID.
+    if not channel:
+        atomic_json(path / 'state.json', state)
     process = None
     try:
         with (path / 'stdout').open('wb', buffering=0) as stdout, (path / 'stderr').open('wb', buffering=0) as stderr:
@@ -540,7 +601,6 @@ def acknowledge(root, request):
 
 
 def acknowledge_batch(root, request):
-    from concurrent.futures import ThreadPoolExecutor
     ids = request.get('jobIds')
     if (not isinstance(ids, list) or not 1 <= len(ids) <= 50 or
             not all(isinstance(job, str) for job in ids) or len(set(ids)) != len(ids)):
@@ -553,6 +613,9 @@ def acknowledge_batch(root, request):
             return {'jobId': job_id, 'error': {'code': getattr(error, 'code', 'HELPER_ERROR'),
                                                'message': str(error)}}
 
+    if len(ids) == 1:
+        return [confirm(ids[0])]
+    from concurrent.futures import ThreadPoolExecutor
     # Independent directories and fsyncs; map preserves the request order.
     with ThreadPoolExecutor(max_workers=4) as pool:
         return list(pool.map(confirm, ids))
@@ -588,6 +651,45 @@ def cleanup(root, request):
     return {'purgedJobs': purged, 'retentionDays': days}
 
 
+def task_channel(root):
+    """Short-lived, one request at a time on an existing SSH exec channel."""
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # reap detached workers
+    original = root.stat()
+    floor = 0
+    while select.select([sys.stdin], [], [], 60)[0]:
+        line = sys.stdin.buffer.readline(1024 * 1024 + 1)
+        if not line.endswith(b'\n') or len(line) > 1024 * 1024:
+            return
+        seq, action, request = json.loads(line.decode('utf8'))
+        if type(seq) is not int or seq <= floor or not isinstance(request, dict):
+            return
+        floor = seq
+        try:
+            current = root.lstat()
+        except OSError:
+            current = None
+        if current is None or not os.path.samestat(original, current):
+            emit({'id': seq, 'ok': False, 'error': {
+                'code': 'INVALID_STATE_PATH', 'message': 'Task channel state root changed'}})
+            sys.stdout.flush()
+            return
+        try:
+            if action == 'task_register':
+                result = task_register(root, request)
+            elif action == 'task_start' and request.get('quick') is True:
+                result = task_start(root, request, channel=True)
+            elif action == 'ack_batch' and len(request.get('jobIds', [])) == 1:
+                result = acknowledge_batch(root, request)
+            else:
+                raise AgentError('UNSUPPORTED_ACTION', 'Not a task channel operation')
+            reply = {'id': seq, 'ok': True, 'result': result}
+        except Exception as error:
+            reply = {'id': seq, 'ok': False, 'error': {
+                'code': getattr(error, 'code', 'HELPER_ERROR'), 'message': str(error)}}
+        emit(reply)
+        sys.stdout.flush()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', required=True)
@@ -599,6 +701,9 @@ def main():
     if not root.is_absolute() or str(root) == '/' or root.is_symlink():
         raise AgentError('INVALID_STATE_PATH', 'State root must be a private absolute directory')
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.action == 'task_channel':
+        task_channel(root)
+        return
     if args.action == '_worker':
         worker(root, args.job_id)
         return

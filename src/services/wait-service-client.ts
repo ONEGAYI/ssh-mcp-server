@@ -8,10 +8,8 @@ import {
   waitServicePaths,
   type WaitServiceClientType,
 } from "./wait-service-common.js";
+import { attachWaitServiceLineReader, encodeWaitServiceLine, isPlainObject } from "./wait-service-wire.js";
 import {
-  attachWaitServiceLineReader,
-  encodeWaitServiceLine,
-  isPlainObject,
   type WaitServiceHello,
   type WaitServiceHelloOk,
   type WaitServiceDeliverableEventsResult,

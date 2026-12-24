@@ -243,6 +243,106 @@ class RemoteAgentTest(unittest.TestCase):
         observed.assert_called_once_with(target)
         self.assertEqual(json.loads(target.read_text()), {'a': 1, 'b': 2})
 
+    def test_channel_refuses_replaced_state_root(self):
+        root = self.root / 'state'
+        moved = self.root / 'prior'
+        with subprocess.Popen([sys.executable, str(HELPER), '--root', str(root), 'task_channel'],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            try:
+                for seq in (1, 2):
+                    line = [seq, 'task_register', {'protocol': 2, 'command': 'true', 'cwd': str(self.root)}]
+                    proc.stdin.write(json.dumps(line).encode() + b'\n')
+                    proc.stdin.flush()
+                    reply = json.loads(base64.b64decode(proc.stdout.readline().split()[1]))
+                    if seq == 1:
+                        self.assertTrue(reply['ok'])
+                        root.rename(moved)
+                        root.mkdir()
+                    else:
+                        self.assertFalse(reply['ok'])
+                        self.assertEqual(reply['error']['code'], 'INVALID_STATE_PATH')
+                        self.assertFalse((root / 'jobs').exists())
+            finally:
+                proc.stdin.close()
+                proc.wait(timeout=2)
+
+    def test_channel_reuses_the_immutable_registration_and_publishes_process_identity_once(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import agent
+        root = self.root / 'state'
+        root.mkdir()
+        req = {'protocol': 2, 'command': 'echo once >> count; sleep 1', 'cwd': str(self.root)}
+        job_id = agent.task_register(root, req)['jobId']
+        path = root / 'jobs' / job_id
+        original = agent.atomic_json
+
+        def observe(file, payload):
+            original(file, payload)
+            if payload.get('state') == 'running':
+                with (path / 'published').open('a') as f:
+                    f.write(str(payload.get('pid')) + '\n')
+
+        with mock.patch.object(agent, 'atomic_json', observe):
+            result = agent.task_start(root, {'protocol': 2, 'jobId': job_id, 'quick': True}, channel=True)
+        self.assertIn(result['state'], ('starting', 'running'))
+        running = agent.describe(root, job_id)
+        self.assertEqual(running['state'], 'running')
+        self.assertTrue(running['workerIdentity'])
+        self.assertTrue(running['processIdentity'])
+        try:
+            self.assertEqual(self.wait_exit(job_id)['exitCode'], 0)
+        finally:
+            os.waitpid(running['workerPid'], 0)
+        self.assertTrue((path / 'request.json').samefile(path / 'registration.json'))
+        self.assertEqual((path / 'published').read_text().splitlines(), [str(running['pid'])])
+        self.assertEqual(agent.start(root, dict(req, jobId=job_id))['state'], 'exited')
+        self.assertEqual((self.root / 'count').read_text(), 'once\n')
+
+    def test_channel_recovers_a_request_only_launch_with_a_working_child_wait(self):
+        req = {'protocol': 2, 'command': 'echo ok; exit 7', 'cwd': str(self.root)}
+        job_id = self.call('task_register', req)['result']['jobId']
+        job = self.root / 'state' / 'jobs' / job_id
+        (job / 'request.json').write_bytes((job / 'registration.json').read_bytes())
+        line = json.dumps([1, 'task_start', {'protocol': 2, 'jobId': job_id, 'quick': True}]) + '\n'
+        subprocess.run([sys.executable, str(HELPER), '--root', str(self.root / 'state'), 'task_channel'],
+                       input=line.encode(), stdout=subprocess.PIPE, timeout=3, check=True)
+        self.assertEqual(self.wait_exit(job_id)['exitCode'], 7)
+
+    def test_task_channel_uses_framed_requests_and_survives_a_refused_frame(self):
+        root = self.root / 'state'
+        with subprocess.Popen([sys.executable, str(HELPER), '--root', str(root), 'task_channel'],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            def send(seq, action, request):
+                import select
+                proc.stdin.write(json.dumps([seq, action, request]).encode() + b'\n')
+                proc.stdin.flush()
+                self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                line = proc.stdout.readline()
+                self.assertTrue(line.startswith(b'SSH_MCP_V1 '), line)
+                reply = json.loads(base64.b64decode(line.split()[1]))
+                self.assertEqual(reply['id'], seq)
+                return reply
+            try:
+                self.assertEqual(send(1, 'cleanup', {})['error']['code'], 'UNSUPPORTED_ACTION')
+                job = send(2, 'task_register', {'protocol': 2, 'command': 'echo once >> count; echo ok',
+                                                'cwd': str(self.root)})['result']['jobId']
+                ref = {'jobId': job, 'protocol': 2, 'quick': True}
+                first = send(3, 'task_start', ref)['result']
+                self.assertEqual(base64.b64decode(first['output']['stdout']['data']), b'ok\n')
+                self.assertEqual(send(4, 'task_start', ref)['result']['exitCode'], 0)
+                self.assertEqual((self.root / 'count').read_text(), 'once\n')
+                ack = send(5, 'ack_batch', {'jobIds': [job]})['result']
+                self.assertEqual(ack[0]['task']['jobId'], job)
+                slow = send(6, 'task_register', {'protocol': 2, 'command': 'sleep 1; echo done',
+                                                'cwd': str(self.root)})['result']['jobId']
+                receipt = send(7, 'task_start', dict(ref, jobId=slow))['result']
+                self.assertNotIn('output', receipt)
+            finally:
+                proc.stdin.close()
+                proc.wait(timeout=2)
+        self.assertEqual(self.wait_exit(slow)['exitCode'], 0)
+        self.assertEqual(base64.b64decode(self.call('output', {'jobId': slow})['result']['stdout']['data']), b'done\n')
+
     def test_quick_output_uses_existing_pages_and_never_restarts_or_acknowledges(self):
         job_id = self.call('task_register', {'protocol': 2, 'cwd': str(self.root),
                            'command': 'printf x >> count; printf "%05000d" 1; printf bad >&2; exit 7'})['result']['jobId']

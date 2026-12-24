@@ -10,7 +10,7 @@ import { boundedCommandPreview } from "./wait-service-events.js";
 
 interface RemoteCaller {
   call<T = Record<string, unknown>>(action: string, request: Record<string, unknown>,
-    options?: { beforeSend?: () => void; onPhase?: (phase: ExchangePhase) => void }): Promise<T>;
+    options?: { beforeSend?: () => void; onPhase?: (phase: ExchangePhase) => void; taskSession?: boolean }): Promise<T>;
 }
 
 interface AckFailure {
@@ -214,7 +214,7 @@ export class TaskService {
     const registration = await this.remote.call<{ jobId: string }>("task_register", {
       protocol: 2, command: request.command, cwd: request.cwd, env: request.env ?? {},
       executionTimeoutMs: request.executionTimeoutMs, maxOutputBytes: request.maxOutputBytes,
-    }, { beforeSend: checkStart, onPhase: progress("task_register") });
+    }, { beforeSend: checkStart, onPhase: progress("task_register"), taskSession: !!options.onQuickResult });
     checkStart();
     if (!registration?.jobId || typeof registration.jobId !== "string") {
       throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Registration did not return a task identifier");
@@ -235,7 +235,7 @@ export class TaskService {
       const started = await this.remote.call<RemoteTask>("task_start", {
         protocol: 2, jobId: record.jobId, ...(options.onQuickResult && { quick: true }),
       }, {
-        onPhase: progress("task_start"),
+        onPhase: progress("task_start"), taskSession: !!options.onQuickResult,
         beforeSend: () => {
           checkStart();
           dispatched = true;
@@ -454,6 +454,7 @@ export class TaskService {
       let rows: AckRow[];
       try {
         rows = await this.remote.call<AckRow[]>("ack_batch", { jobIds: remoteIds }, {
+          taskSession: !!origin && remoteIds.length === 1,
           beforeSend: () => {
             signal.throwIfAborted();
             remoteIds.forEach(markSent);

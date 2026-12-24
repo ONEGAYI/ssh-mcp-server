@@ -8,6 +8,7 @@ import {
 } from "../models/types.js";
 import { Logger } from "../utils/logger.js";
 import { collectSystemStatus } from "../utils/status-collector.js";
+import { TaskChannel, type TaskFrame } from "./task-channel.js";
 import { ToolError } from "../utils/tool-error.js";
 import fs from "fs";
 import path from "path";
@@ -195,6 +196,7 @@ function isAuthMethodAllowedByServer(
  */
 export class SSHConnectionManager {
   private static instance: SSHConnectionManager;
+  private taskChannels = new Map<string, TaskChannel>();
   private clients: Map<string, Client> = new Map();
   private configs: SshConnectionConfigMap = {};
   private connected: Map<string, boolean> = new Map();
@@ -473,7 +475,7 @@ export class SSHConnectionManager {
     command: string,
     input: Buffer,
     name?: string,
-    options: { timeout?: number; beforeSend?: () => void; onConnecting?: (active: boolean) => void } = {},
+    options: { timeout?: number; beforeSend?: () => void; onConnecting?: (active: boolean) => void; taskFrame?: TaskFrame } = {},
   ): Promise<{ stdout: string; stderr: string; exitCode: number; signal?: string }> {
     const result = await this.runInputExchange(command, input, name, options);
     return { ...result, stdout: result.stdout.toString("utf8") };
@@ -497,7 +499,7 @@ export class SSHConnectionManager {
     command: string,
     input: Buffer,
     name?: string,
-    options: { timeout?: number; beforeSend?: () => void; onConnecting?: (active: boolean) => void } = {},
+    options: { timeout?: number; beforeSend?: () => void; onConnecting?: (active: boolean) => void; taskFrame?: TaskFrame } = {},
   ): Promise<{ stdout: Buffer; stderr: string; exitCode: number; signal?: string }> {
     const config = this.getConfig(name);
     if (this.getTransportMode(config) !== "exec") {
@@ -515,6 +517,27 @@ export class SSHConnectionManager {
     if (connecting) options.onConnecting?.(true);
     const client = await this.ensureConnected(name);
     if (connecting) options.onConnecting?.(false);
+    const frame = options.taskFrame;
+    // Templates and command filters must always see the original per-action
+    // command. Large requests retain the existing unframed input contract.
+    if (frame && input.length <= 1024 * 1024 - 128 && !config.commandTemplate &&
+        !config.commandWhitelist?.length && !config.commandBlacklist?.length) {
+      this.assertCommandAllowed(frame.command, name);
+      const key = name || this.defaultName;
+      let channel = this.taskChannels.get(key);
+      if (channel && !channel.busy && (channel.expired || channel.client !== client || channel.command !== frame.command)) {
+        channel.close();
+        channel = undefined;
+      }
+      if (!channel && frame.action !== "ack_batch") {
+        const limit = this.getMaxOutputBytes(config);
+        channel = new TaskChannel(client, frame.command, Math.min(limit || 1024 * 1024, 1024 * 1024), () => {
+          if (this.taskChannels.get(key) === channel) this.taskChannels.delete(key);
+        });
+        this.taskChannels.set(key, channel);
+      }
+      if (channel && !channel.busy) return channel.exchange(frame.action, input, timeout, options.beforeSend);
+    }
     const finalCommand = config.commandTemplate ? applyCommandTemplate(config.commandTemplate, command) : command;
     return new Promise((resolve, reject) => {
       let channel: ClientChannel | undefined;
@@ -1116,6 +1139,7 @@ export class SSHConnectionManager {
    * Disconnect SSH connection
    */
   public disconnect(): void {
+    for (const channel of this.taskChannels.values()) channel.close();
     for (const timeoutId of this.pendingStatusCollections.values()) {
       clearTimeout(timeoutId);
     }
@@ -2634,6 +2658,7 @@ export class SSHConnectionManager {
   }
 
   private clearConnectionState(key: string): void {
+    this.taskChannels.get(key)?.close();
     const pendingStatusCollection = this.pendingStatusCollections.get(key);
     if (pendingStatusCollection) {
       clearTimeout(pendingStatusCollection);

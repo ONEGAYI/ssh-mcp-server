@@ -72,6 +72,7 @@ export async function pinZcodeProject(
     if (key !== project.key) {
       throw new RemoteAgentError("WORKSPACE_MISMATCH", "This session changed projects. Open a new conversation in the target project.");
     }
+    return true;
   } catch (error) {
     if (error instanceof RemoteAgentError) throw error;
     throw new RemoteAgentError("IDENTITY_UNAVAILABLE", "Cannot verify the ZCode session. Check private home permissions and retry.");

@@ -358,6 +358,8 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 - 返回 `state: "exited"`，直接看 `exitCode`、`stdout` 和 `stderr`，不再发起短观察。空流省略，文本与二进制规则同 `remote_output`，每个流最多带回 4096 字节。某流 `hasMore: true` 时才按该流 `nextOffset` 续读。例如标准输出未完且没有标准错误时可用 `remote_output({ "jobId": "...", "stdoutOffset": 4096 })`。`outputTruncated: true` 表示远端保存的日志本身不完整，检查 `reason`。处理后再 `remote_ack`，可合并多条确认。
 - 返回 `state: "starting"`，按后台任务处理。窗口结束不终止命令；不要为拿到快速结果再执行一次。长任务或不希望取回输出时省略 `quick`。旧入口不传此参数。
 
+快速模式自动复用当前 SSH 连接内的 Python 执行器，不额外监听端口。空闲 30 秒后本端释放通道，下次可能重新加载；已启动的后台命令不受影响。已有命令过滤、命令模板或并发占用时仍走单次执行。时间对照见[短命令延迟报告](ssh-latency.md)。
+
 若命令很短但一直显示 `running`，先用[延迟探针](../../scripts/probes/README.md)离线检查原任务的 `completion.json`。远端 worker 完成日志与配额处理后才会记录终态。`remote_wait` 直接查询远端，和共享服务写入本地事件不是同一条路径。
 
 两个插件都在 `remote_bash` 之前通过 `PreToolUse` 按需启动本机共享服务，不发 SSH 或执行命令。ZCode 精确匹配本插件的命令入口，选中有效绑定后先确认会话归属，再启动服务。同一会话不能切换项目，换项目请新开会话。Codex 沿用原钩子做身份配对和传输预启动。服务空闲退出后，不需要手工拉起。ZCode 更新后须新开会话使钩子目录生效。

@@ -1,4 +1,6 @@
-import { codexHookIdentity, registerCodexCall } from "../services/codex-identity.js";
+import type { registerCodexCall } from "../services/codex-identity.js";
+import { windowsSid } from "../services/windows-sid.js";
+import { serviceAlreadyWarm } from "../services/warm-preflight.js";
 
 // Codex has no Stop hook. Start the detached host here, not in the MCP's
 // Windows process job. Only inspect the local profile; no SSH in this hook.
@@ -10,8 +12,9 @@ async function prepareService(event: NonNullable<Awaited<ReturnType<typeof regis
   const transfer = tool === "mcp__ssh_mcp_workspace__remote_upload" || tool === "mcp__ssh_mcp_workspace__remote_download";
   if (tool !== "mcp__ssh_mcp_workspace__remote_bash" &&
       !(transfer && (action === undefined || action === "start" || action === "resume" || action === "status" || action === "cancel"))) return;
+  const { codexHookIdentity } = await import("../services/codex-identity.js");
   const identity = await codexHookIdentity(event).catch(() => undefined);
-  if (!identity) return;
+  if (!identity || (identity.pinned && await serviceAlreadyWarm())) return;
   const { prewarmForBinding } = await import("../services/plugin-preflight.js");
   if (await prewarmForBinding({ host: "codex", cwd: identity.cwd }, binding) === "unavailable") {
     process.stderr.write("SSH MCP: background service unavailable. Use the tool receipt; resume on the next prompt, do not poll.\n");
@@ -27,7 +30,13 @@ try {
     if (data.length > 8 * 1024 * 1024) throw new Error();
   }
   const input = JSON.parse(data);
-  const event = await registerCodexCall(input);
+  // Overlap the process-token query with loading the validators. The
+  // registration still checks every ID, pin and ACL before business I/O.
+  const [identity] = await Promise.all([
+    import("../services/codex-identity.js"),
+    process.platform === "win32" && input?.hook_event_name === "PreToolUse" ? windowsSid() : undefined,
+  ]);
+  const event = await identity.registerCodexCall(input);
   if (event) await prepareService(event, input.tool_input);
 } catch {
   // The MCP independently refuses to dispatch without a matching live record.

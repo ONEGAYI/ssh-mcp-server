@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { posix } from "node:path";
+import type { TaskFrame } from "./task-channel.js";
 
 export type ExchangePhase = "ssh_connect" | "helper_install" | "exchange";
 
 interface ExchangeOptions {
+  taskSession?: boolean;
   timeoutMs?: number;
   beforeSend?: () => void;
   signal?: AbortSignal;
@@ -12,7 +14,7 @@ interface ExchangeOptions {
 }
 
 export interface HelperTransport {
-  executeInputCommand(command: string, input: Buffer, name?: string, options?: { timeout?: number; beforeSend?: () => void; onConnecting?: (active: boolean) => void }):
+  executeInputCommand(command: string, input: Buffer, name?: string, options?: { timeout?: number; beforeSend?: () => void; onConnecting?: (active: boolean) => void; taskFrame?: TaskFrame }):
     Promise<{ stdout: string; stderr: string; exitCode: number; signal?: string }>;
   /** Optional binary twin whose stdout stays a Buffer (issue #14): download
    * fetches return raw block bytes that a UTF-8 decode would corrupt. */
@@ -136,8 +138,12 @@ export class RemoteAgentClient {
     // Installation is shared. Cancel only the pending exchange, never tear down
     // the connection or imply a write already dispatched has been rolled back.
     options.signal?.throwIfAborted();
-    const command = `${quoteShell(this.python)} ${quoteShell(target)} --root ${quoteShell(this.options.remoteStateDir)} ${quoteShell(action)}`;
+    const prefix = `${quoteShell(this.python)} ${quoteShell(target)} --root ${quoteShell(this.options.remoteStateDir)}`;
+    const command = `${prefix} ${quoteShell(action)}`;
     const response = await this.transport.executeInputCommand(command, input, this.options.connectionName, {
+      ...(options.taskSession && !this.options.helperSourcePath &&
+        (action === "task_register" || action === "task_start" || action === "ack_batch") &&
+        { taskFrame: { command: prefix + " 'task_channel'", action } }),
       ...(options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs }),
       ...(options.onPhase && { onConnecting: (active: boolean) => options.onPhase!(active ? "ssh_connect" : "exchange") }),
       ...(options.signal || options.beforeSend ? {

@@ -82,9 +82,12 @@ test('Codex reuses only the Windows process SID, not the project pin or director
   });
   const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
   const event = hook(root);
+  const initial = await Promise.all([codexHookIdentity(event), codexHookIdentity(event)]);
+  assert.ok(initial.every(i => !i.pinned));
   await registerCodexCall(event);
-  await codexHookIdentity(event);
+  assert.equal((await codexHookIdentity(event)).pinned, false);
   await claimCodexCall('remote_bindings', metadata(event));
+  assert.equal((await codexHookIdentity(event)).pinned, true);
   await assert.rejects(codexHookIdentity({ ...event, cwd: tmpdir() }), { code: 'CODEX_WORKSPACE_CONFLICT' });
   const commands = spawn.mock.calls.map(c => c.arguments[0].file.toLowerCase());
   assert.equal(commands.filter(p => p.endsWith('whoami.exe')).length, 1);
