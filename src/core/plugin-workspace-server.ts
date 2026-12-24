@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { SERVER_CONFIG } from "../config/server.js";
+import { readInlineWaitMs } from "../config/inline-wait.js";
 import { launchTrace, launchWallTrace } from "../services/performance-trace.js";
 import type { TaskRecord, TaskStartStage } from "../services/task-service.js";
 import { createConfiguredWorkspaceRuntime } from "../services/workspace-runtime.js";
@@ -46,7 +47,7 @@ import {
 import { startReceipt } from "./task-view.js";
 import { payloadView, quickReceipt } from "./payload-view.js";
 
-export const TASK_GUIDE = `remote_bash 默认在启动后最多等 200 毫秒，未完成就转后台。构建等长任务用 background=true 直接后台；若已 exited，直接处理退出码和输出，某流 hasMore=true 才用 remote_output 按 nextOffset 续读，处理后 remote_ack。若仍是 starting，沿用原 jobId，不重发。
+export const TASK_GUIDE = `remote_bash 启动后默认最多等 10 秒（全局 inlineWaitMs 可调），未完成就转后台。构建等长任务用 background=true 直接后台；若已 exited，直接处理退出码和输出，某流 hasMore=true 才用 remote_output 按 nextOffset 续读，处理后 remote_ack。若仍是 starting，沿用原 jobId，不重发。
 observing=true 表示服务已接管任务，不代表通知已送达。work_or_yield：继续独立工作，没事可做就汇报进度并结束本轮。不要用 sleep、循环命令或反复查服务状态等待。仅在下一步必须等结果或需核对启动回执时，用原 jobId 调用 remote_wait 一次（最多 10 秒）。超时就停止等待，不轮询，也不改刷 remote_status 或 remote_pending。没有其他工作时汇报进度，稍后在原会话继续。
 启动异常按 nextAction 处理：只有 retry_once 可按需重试一次；stop 停止，check_connection 先核对连接，check_status 只用原 jobId 查 remote_status，禁止重发。
 用 remote_output / remote_status 核对结果，处理后再 remote_ack（同绑定多项用 jobIds）。日志默认返回 text，非 UTF-8 或跨字符分块保留 Base64 data，按各流 nextOffset 续读。
@@ -100,8 +101,11 @@ type Generation = {
 type LaunchStage = "discovery" | TaskStartStage | "handoff";
 type Interruption = "timeout" | "cancelled";
 
+const LAUNCH_TIMEOUT_MS = 25_000;
+
 interface Launch {
   signal: AbortSignal;
+  deadlineMs: number;
   stage: LaunchStage;
   lease?: WorkspaceToolContext;
   dispatched?: string;
@@ -379,7 +383,14 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
       });
       let early: ReturnType<typeof handoff> | undefined;
       // v5.1.3 callers can still opt out via quick:false. The new flag takes precedence.
-      const requestPage = hostSession && !(input.background ?? (input.quick === false));
+      const background = input.background ?? (input.quick === false);
+      const waitMs = hostSession && !background ? await readInlineWaitMs() : 0;
+      const sshTimeoutMs = runtime.config.sshConfigs[runtime.config.connectionName].commandTimeoutMs;
+      // Cold SSH setup and registration consume the same 25 s budget. Leave
+      // room for the result and service handoff, also on a one-shot exchange.
+      const remainingWindow = () => Math.max(0, Math.floor(Math.min(waitMs,
+        launch.deadlineMs - performance.now() - MCP_REGISTER_TASK_TIMEOUT_MS - 500,
+        (sshTimeoutMs ?? Infinity) - 1000)));
       let quickResult: unknown;
       const record = await runtime.start({
         origin: context.origin,
@@ -394,8 +405,9 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         signal: launch.signal,
         onStage: stage => { launch.stage = stage; trace?.(stage); },
         onDispatch: id => { launch.dispatched = id; },
-        onConfirmed: requestPage ? record => { early = handoff(record); } : undefined,
-        onQuickResult: requestPage ? result => { quickResult = result; } : undefined,
+        inlineWaitBudget: remainingWindow,
+        onConfirmed: waitMs ? record => { early = handoff(record); } : undefined,
+        onQuickResult: waitMs ? result => { quickResult = result; } : undefined,
         onStartFailure: context.onExchangeFailure,
       }).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent, { pluginReceipt: hostSession }, context.origin));
       launch.stage = "handoff";
@@ -446,9 +458,10 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     // Bound the complete foreground call, including discovery, cold SSH setup
     // and service handoff. The original operation retains its runtime lease
     // and finishes recording any late startup receipt and inbox registration.
-    const deadline = AbortSignal.timeout(25_000);
+    const deadlineMs = performance.now() + LAUNCH_TIMEOUT_MS;
+    const deadline = AbortSignal.timeout(LAUNCH_TIMEOUT_MS);
     const signal = extra?.signal ? AbortSignal.any([extra.signal, deadline]) : deadline;
-    const launch: Launch = { signal, stage: "discovery" };
+    const launch: Launch = { signal, deadlineMs, stage: "discovery" };
     const stopped = () => {
       const { stage, dispatched, lease } = launch;
       const reason = deadline.aborted ? "timeout" : "cancelled";

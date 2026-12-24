@@ -26,7 +26,7 @@ export async function buildZcodePlugin(output) {
     'hooks/entry.mjs', 'extension/index.js', 'plugin-skills/setup/scripts/set-default-config.mjs',
     'plugin-skills/setup/scripts/manage-connections.mjs', 'plugin-skills/setup/SKILL.md',
     'scripts/setup-workspace.mjs']) await copy(path);
-  for (const topic of ['connections', 'workspace', 'advanced', 'session-context', 'migration', 'troubleshooting']) {
+  for (const topic of ['connections', 'workspace', 'advanced', 'session-context', 'settings', 'migration', 'troubleshooting']) {
     await copy('plugin-skills/setup/references/' + topic + '.md');
   }
   if (nativeHook) {

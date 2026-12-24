@@ -4,18 +4,28 @@
 
 这是 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 维护的 fork，基于 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server)。本文介绍本 fork 的离线包、ZCode 插件与 MCP 引导接入；上游 npm 发行版不代表包含这些新增能力。
 
+## 用自然语言改设置
+
+安装新版 Codex 或 ZCode 插件后，直接问 “**SSH MCP 有哪些设置**？”。内置 `setup` 技能会先列分类，不需要先连服务器。你可以接着说：
+
+- “我现在默认等多久才转后台？” → 查看当前值，不改配置。
+- “改成 5 秒。” → 修改本机两个插件共用的偏好，回读核对。下次调用生效。
+- “只把 lab 的搜索忽略规则恢复默认。” → 只移除 lab 的这一项覆盖，保留其他配置。
+
+换服务器、扩大访问范围、解绑和通知授权有单独的确认要求。见[配置范围与操作](docs/design/usage.md#settings-menu)。
+
 ## 选择插件
 
 > **从 v4 升级**：先处理在途任务和传输，退出宿主并停用共用状态的旧 MCP、CLI 和等待服务，备份状态后统一更新。旧 Codex 项目请先预览迁移；新插件不会自动删除项目配置。
 
 - **联网安装**：在 ZCode 添加 Git 市场 `https://github.com/ONEGAYI/ssh-mcp-server.git`，安装 `ssh-mcp-server`。已添加过该市场的用户直接刷新并更新。插件从 GitHub Release 下载，不含 Node，宿主需能执行 `node`。
-- **Windows x64 离线安装**：下载 [v5.1.2 完整离线包](https://github.com/ONEGAYI/ssh-mcp-server/releases/download/v5.1.2/ssh-mcp-5.1.2-offline.zip)，内含便携 Node，无需系统 Node、Git 或访问公网。
+- **Windows x64 离线安装**：从[最新正式版](https://github.com/ONEGAYI/ssh-mcp-server/releases/latest)下载 `ssh-mcp-<版本>-offline.zip`，内含便携 Node，无需系统 Node、Git 或访问公网。
 
 ### ZCode
 
 1. **启动**：将本地双宿主包完整解压到固定目录（例如 `D:/Tools/ssh-mcp`），保存工作并完全退出 ZCode（含托盘），双击 `ZCode-Offline.cmd`。核对目录和版本后输入 `y`。安装器会核对来源、注册、缓存和实际工具目录。没有系统 Node 时，以后也从这里启动。
 2. **接入项目**：插件仅注册 `ssh-mcp-workspace`。在项目对话中调用 `remote_setup`（或先让 setup 技能引导）；它只在项目根生成 `.ssh-mcp-workspace.json` / `.ssh-mcp-workspace.<名称>.json` 与连接配置，**不向项目 `.zcode/config.json` 写 hook/MCP 条目**，不需要 ZCode 工作区 hook 信任；全新项目不会创建 `.zcode` 目录。
-3. **日常命令**：用 `remote_bash`（第一参数 `intent`，第二参数 `command`）发起远端命令，默认启动后给命令 200 毫秒返回结果；未完成就以同一 `jobId` 继续运行。长任务传 `background: true`，不需要原生后台 Bash 挂等待器。共享等待服务持续观察任务，完成结果先积攒，扩展只在原会话空闲时主动提醒；读取 `remote_output`/`remote_status` 并处理结果后用 `remote_ack` 确认（多项用 `jobIds` 批量）。启动后不要循环等待；有其他工作就继续，结果就绪再核对。
+3. **日常命令**：用 `remote_bash`（第一参数 `intent`，第二参数 `command`）发起远端命令，默认在启动后最多等 10 秒直接返回结果；未完成就以同一 `jobId` 继续运行。长任务传 `background: true`，不需要原生后台 Bash 挂等待器。共享等待服务持续观察任务，完成结果先积攒，扩展只在原会话空闲时主动提醒；读取 `remote_output`/`remote_status` 并处理结果后用 `remote_ack` 确认（多项用 `jobIds` 批量）。启动后不要循环等待；有其他工作就继续，结果就绪再核对。
 4. **授权与服务**：插件清单声明 `sessions.write` 扩展授权；首次使用按 ZCode 提示授权，拒绝时完成事件仍保留在账本，由恢复提示与 `remote_pending` 接管。`PreToolUse` 在 `remote_bash` 前按需拉起共享等待服务；`Stop` 与 `UserPromptSubmit` 在有待办时补接，状态目录为 `~/.ssh-mcp-agent/service/`，空闲 5 分钟自动退出；用 `ssh-mcp-job service status|list|stop|reap` 排查或管理，MCP 的 `remote_service` 只读。
 5. **会话恢复**：`UserPromptSubmit` 插件 hook 离线提供绑定和本会话的待办、完成事件、传输及必要的故障提示，不连 SSH；`SessionStart` 远端规则/技能注入沿用每绑定 `sessionStart` 开关，默认关闭。会话去激活后共享服务继续观察；冷会话唤醒是否拉起新轮仍待 ZCode 4.2.1 实测。
 6. **旧项目迁移**：若项目 `.zcode/config.json` 仍有旧 setup 写入的 `ssh-workspace-*` MCP 与 `recovery.js`/`session-start.js` hook，先调用 `remote_setup action="migrate_zcode"` 获取预览，再用返回的 `revision` 确认清理；只移除归属旧条目，保留空节点、外来/Codex/AGY 条目、旧 profile、任务/传输状态与 SSH 配置。手动入口见 `node scripts/setup-workspace.mjs --zcode-migration --local-root <项目绝对路径>`（加 `--revision <rev> [--apply]` 确认执行）。
@@ -153,7 +163,7 @@ Linux 不需要安装 ZCode、Node.js 或手工部署本项目。首次远端操
 
 > 用 setup 帮我配置 SSH 远程开发。我还没有连接库，请帮我新建，以后其他项目也能复用。
 
-已有连接库时改成“用默认 SSH 连接库，列出服务器供我选择”。技能也可以管理多绑定、修改配额和搜索策略、开启远端规则与技能加载、迁移旧项目或排查连接。比如：“给这个项目再绑定一台仿真机，只给新绑定开启远端规则和技能。”
+已有连接库时改成“用默认 SSH 连接库，列出服务器供我选择”。技能也可以管理多绑定、修改本机配额和搜索策略、开启远端规则与技能加载、迁移旧项目或排查连接。比如：“给这个项目再绑定一台仿真机，只给新绑定开启远端规则和技能。”
 
 新建或管理连接库时，技能会先预览更改，再用本机脚本写入。默认记录只保存库路径。只用一次的私钥或 SSH agent 连接可以不建库。移除项目绑定不会删除外部连接库。
 
@@ -282,10 +292,18 @@ ZCode / Codex 插件的 `remote_search`（搜内容）与 `remote_find`（找文
 
 ### 短命令直接看结果
 
-在 Codex 和 ZCode 插件中，直接用 `remote_bash({ "intent": "查看当前目录", "command": "pwd" })`。不需要预测命令耗时；200 毫秒是启动后的等待窗口，不是命令执行时限。
+在 Codex 和 ZCode 插件中，直接用 `remote_bash({ "intent": "查看当前目录", "command": "pwd" })`。启动后默认最多等 10 秒。命令一结束就返回，不会固定等满 10 秒，也不会因为超过窗口而终止命令。
 
 - 返回 `exited`：直接看退出码和输出，空流省略。仅在 `hasMore: true` 时按该流的 `nextOffset` 续读。处理后再 `remote_ack`，不必先查状态。
 - 返回 `starting`：同一任务继续在后台运行，保留 `jobId`，不要重发。构建、长测试等用 `remote_bash({ "intent": "构建工程", "command": "make build", "background": true })` 跳过等待。
+
+**全局调整等待时间**：直接告诉 Agent“把 SSH MCP 默认等待时间改为 5 秒”，或在本机用户目录的 `~/.ssh-mcp-settings.json` 中设置 `inlineWaitMs`。例如希望最多等待 5 秒：
+
+```json
+{ "inlineWaitMs": 5000 }
+```
+
+Codex 和 ZCode 共用，下一次调用生效。可填 0 到 20000 的整数（毫秒），0 表示直接后台；删除该字段恢复默认 10000。详见[首屏等待窗口](docs/design/usage.md#inline-wait)。
 
 ### 后台构建与完成回传
 

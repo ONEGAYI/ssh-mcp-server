@@ -1,3 +1,4 @@
+import { validateSkill } from '../scripts/check-settings.mjs';
 import { assertPluginDirectory } from './fixtures/plugin-directory.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -5,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { unzipSync } from 'fflate';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -28,15 +29,27 @@ async function checkAgy(client, host, plugin, node, root, env) {
   await writeFile(sshConfigFile, JSON.stringify({ lab: { host: '127.0.0.1', port: 1, username: 'test', agent: 'mock' } }));
   const ctx = { session_id: 'fixture', workspace_path: cwd };
   const input = { clients: [host, 'agy'], sshConfigFile, remoteRoot: '/work', remoteStateDir: '/state' };
-  let meta = { ...ctx, 'com.zcode/request-context': ctx };
-  if (host === 'codex') {
-    const event = { hook_event_name: 'PreToolUse', tool_name: 'mcp__ssh_mcp_workspace__remote_setup',
-      tool_use_id: 'setup', session_id: 'fixture', turn_id: 'turn1', cwd, tool_input: input };
-    run(node, [join(plugin, 'build/cli/codex-pretool.js')], { cwd, env, input: JSON.stringify(event) });
-    meta = { threadId: 'fixture', callId: 'setup', 'x-codex-turn-metadata': { turn_id: 'turn1', thread_id: 'fixture' } };
+  let seq = 0;
+  async function setup(args) {
+    let meta = { ...ctx, 'com.zcode/request-context': ctx };
+    if (host === 'codex') {
+      const id = 'setup-' + ++seq;
+      const event = { hook_event_name: 'PreToolUse', tool_name: 'mcp__ssh_mcp_workspace__remote_setup',
+        tool_use_id: id, session_id: 'fixture', turn_id: 'turn1', cwd, tool_input: args };
+      run(node, [join(plugin, 'build/cli/codex-pretool.js')], { cwd, env, input: JSON.stringify(event) });
+      meta = { threadId: 'fixture', callId: id, 'x-codex-turn-metadata': { turn_id: 'turn1', thread_id: 'fixture' } };
+    }
+    const response = await client.callTool({ name: 'remote_setup', _meta: meta, arguments: args });
+    assert.ok(!response.isError, response.content[0].text);
+    return JSON.parse(response.content[0].text);
   }
-  const response = await client.callTool({ name: 'remote_setup', _meta: meta, arguments: input });
-  assert.equal(JSON.parse(response.content[0].text).status, 'configured', response.content[0].text);
+  assert.equal((await setup({ action: 'catalog' })).categories.length, 8);
+  const pref = await setup({ action: 'inspect_global' });
+  const changed = await setup({ action: 'update_global', revision: pref.revision, global: { inlineWaitMs: 5000 } });
+  assert.equal((await setup({ action: 'inspect_global' })).config.inlineWaitMs, 5000);
+  const restored = await setup({ action: 'reset_global', setting: 'inlineWaitMs', revision: changed.revision });
+  assert.equal(restored.config.inlineWaitMs, 10000);
+  assert.equal((await setup(input)).status, 'configured');
   const [agy] = await readdir(join(cwd, '.agents/plugins'));
   const dir = join(cwd, '.agents/plugins', agy);
   const workspace = (await json(join(dir, 'mcp_config.json'))).mcpServers.workspace;
@@ -104,6 +117,7 @@ test('default offline directory relocates with two distinct local markets and st
     assert.equal(paths.filter(p => p.endsWith('/SKILL.md')).length, 1);
     const guide = await readFile(join(skill, 'SKILL.md'), 'utf8');
     assert.match(guide, /^name: setup$/m);
+    await validateSkill(pathToFileURL(skill + '/'), guide, host);
     for (const [, link] of guide.matchAll(/\]\((references\/[^)]+\.md)\)/g)) await readFile(join(skill, link));
     const hooks = (await json(join(plugin, 'hooks/hooks.json'))).hooks;
     assert.deepEqual(Object.keys(hooks).sort(), isCodex

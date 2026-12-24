@@ -25,7 +25,7 @@ async function fixture(t) {
   };
   const manage = (action, args = [], ok) => call('manage-connections', [action, file, ...args], ok);
   const save = ok => call('set-default-config', [file], ok);
-  return { root, file, defaults, manage, save };
+  return { root, file, defaults, manage, save, defaultsTool: (...args) => call('set-default-config', ...args) };
 }
 const server = ['--name', 'lab', '--host', 'private.example', '--username', 'private-user'];
 const add = [...server, '--agent', 'pageant', '--description', '内网仿真'];
@@ -115,6 +115,20 @@ test('password or encrypted-key prompts allow planning, but refuse piped input a
     assert.match(failed.error, /本机.*终端/);
     await assert.rejects(readFile(file), { code: 'ENOENT' });
   }
+});
+
+test('resetting a default library requires its observed path and never deletes the library', async t => {
+  const { file, manage, save, defaultsTool } = await fixture(t);
+  const plan = manage('add', add);
+  manage('add', [...add, '--apply', plan.revision]);
+  save();
+  const prior = await readFile(file, 'utf8');
+  assert.equal(defaultsTool(['--show']).sshConfigFile, file);
+  defaultsTool(['--reset', file + '.stale'], false);
+  assert.equal(defaultsTool(['--show']).sshConfigFile, file);
+  defaultsTool(['--reset', file]);
+  assert.equal(defaultsTool(['--show']).sshConfigFile, null);
+  assert.equal(await readFile(file, 'utf8'), prior);
 });
 
 test('default-path helper does not replace a library or print objects from corrupt settings', async t => {

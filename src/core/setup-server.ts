@@ -11,6 +11,9 @@ import { codexWakeStatus } from "../services/codex-wake.js";
 import { checkIntegrationPath, migrateZcodeProject, setupWorkspaceIntegration, removeWorkspaceBinding, revisionOf, writeAtomic } from "../services/workspace-setup.js";
 import { checkProjectRoot, readProjectFile, bindingNamePattern, profileSchema, clientsSchema, sessionStartSchema, sessionStartDefaults } from "../config/workspace.js";
 import { pluginPolicySectionSchema, policyPatchSchema, policySectionSchema, resolvePolicy, StoredPolicy } from "../config/policy.js";
+import { categoryIds, settingsCatalog, canReset, storedOnlySettings } from "../config/settings-catalog.js";
+import { globalPatchSchema } from "../config/inline-wait.js";
+import { manageGlobalSettings } from "../services/global-settings.js";
 import { SERVER_CONFIG } from "../config/server.js";
 import { migrateCodexProject } from "../services/codex-migration.js";
 import type { ToolRegistrar } from "./workspace-tools.js";
@@ -39,9 +42,12 @@ const inputSchema = {
   localStateDir: optionalPath.describe("Absolute local state directory; defaults to private user state."),
 };
 // The independent v4 --setup entry keeps its published schema.
-const pluginInputSchema = { ...inputSchema,
+export const pluginInputSchema = { ...inputSchema,
   policy: pluginPolicySectionSchema.optional(),
-  action: z.enum([...inputSchema.action.unwrap().options, "migrate_codex"]).optional(),
+  action: z.enum([...inputSchema.action.unwrap().options, "migrate_codex", "catalog", "inspect_global", "update_global", "reset_global", "reset"]).optional(),
+  category: z.enum(categoryIds).optional(),
+  global: globalPatchSchema.optional(),
+  setting: z.string().min(1).optional(),
   migration: z.enum(["apply", "rollback"]).optional(),
 };
 const setupSchema = z.object(pluginInputSchema);
@@ -146,6 +152,7 @@ async function inspectFromTool(input: SetupInput, host?: PluginHost) {
       ...(profile.clients?.includes("codex") ? { codexIntegration: profile.codexIntegration ?? "project" } : {}),
       sessionStart: { ...sessionStartDefaults, ...profile.sessionStart },
     },
+    ...(host ? storedOnlySettings() : {}),
     authentication: {
       source: resolve(dirname(profilePath), profile.sshConfigFile),
       connectionName: profile.connectionName,
@@ -153,8 +160,49 @@ async function inspectFromTool(input: SetupInput, host?: PluginHost) {
     },
     updatable: ["policy", "directoryScope", "pythonPath", "clients", "sessionStart"],
     identityLocked: Object.keys(IDENTITY_LOCKED),
-    instructions: "config shows effective values including defaults. Change updatable fields with action='update' plus this revision. identityLocked fields (server connection, directories, workspaceId) cannot change in place: configure a new binding with a new bindingName for a new target and keep this binding until its tasks and state are finished and cleaned up. No SSH connection was made.",
+    instructions: "config shows profile values including defaults; storedOnly keys do not affect execution. Change updatable fields with action='update' plus this revision. identityLocked fields (server connection, directories, workspaceId) cannot change in place: configure a new binding with a new bindingName for a new target and keep this binding until its tasks and state are finished and cleaned up. No SSH connection was made.",
   };
+}
+
+// Only the plugin exposes these actions. Reject mixed requests before any
+// configure/update/remove dispatch; a typo must not create or change a binding.
+const settingActions = {
+  catalog: ["category"],
+  inspect_global: [],
+  update_global: ["revision", "global"],
+  reset_global: ["revision", "setting"],
+  reset: ["bindingName", "revision", "setting"],
+} as const;
+
+export function checkSettingsInput(input: SetupInput, host?: PluginHost) {
+  const action = input.action ?? "configure";
+  const fields = Object.keys(input);
+  if (Object.hasOwn(settingActions, action)) {
+    const allowed: readonly string[] = settingActions[action as keyof typeof settingActions];
+    if (host && fields.every(k => k === "action" || k === "localRoot" || allowed.includes(k))) return;
+  } else if (!fields.some(k => ["category", "global", "setting"].includes(k))) return;
+  throw new RemoteAgentError("SETUP_INVALID_SETTING", "Do not mix global, catalog and binding operations. Inspect one scope at a time.");
+}
+
+// Remove only a known override, never user-supplied arbitrary JSON paths.
+function resetPreference(profile: Record<string, unknown>, setting: string | undefined) {
+  if (!setting || !canReset(setting, "binding")) {
+    throw new RemoteAgentError("SETUP_INVALID_SETTING", "Choose one resettable binding key from catalog; clients needs an explicit full list.");
+  }
+  const parts = setting.split(".");
+  function drop(parent: Record<string, unknown>, depth: number): boolean {
+    const key = parts[depth];
+    if (!Object.hasOwn(parent, key)) return false;
+    if (depth + 1 === parts.length) delete parent[key];
+    else {
+      const child = { ...parent[key] as Record<string, unknown> };
+      if (!drop(child, depth + 1)) return false;
+      if (Object.keys(child).length) parent[key] = child;
+      else delete parent[key];
+    }
+    return true;
+  }
+  return drop(profile, 0) ? [setting] : [];
 }
 
 async function updateFromTool(input: SetupInput, host?: PluginHost) {
@@ -176,9 +224,8 @@ async function updateFromTool(input: SetupInput, host?: PluginHost) {
     throw new RemoteAgentError("SETUP_INVALID_PATH", "pythonPath must be an absolute POSIX path without NUL");
   }
   const patch = parsePolicyPatch(input.policy);
-  const changed: string[] = [];
-  // Mutate a copy of the parsed JSON so unnamed fields and key order survive byte-for-byte.
   const updated: Record<string, unknown> = { ...raw };
+  const changed = input.action === "reset" ? resetPreference(updated, input.setting) : [];
   const previous = profileSchema.parse(raw);
   const previousClients = previous.clients ?? ["zcode" as const];
   if (input.clients !== undefined) {
@@ -241,7 +288,19 @@ async function updateFromTool(input: SetupInput, host?: PluginHost) {
   if (!finalCheck.success) {
     throw new RemoteAgentError("SETUP_INVALID_POLICY", `The update would produce an invalid profile (${firstIssue(finalCheck.error)}); nothing was written`);
   }
-  const next = JSON.stringify(updated, null, 2) + "\n";
+  const policy = resolvePolicy(finalCheck.data.policy, host ? "plugin" : undefined);
+  // Both maintenance engines compare old records against today's policy.
+  // Reject the entire edit before touching the profile or any host integration.
+  if (host && changed.some(key => key.startsWith("policy.retention."))) {
+    const before = resolvePolicy(previous.policy, "plugin").retention;
+    for (const key of Object.keys(before) as Array<keyof typeof before>) {
+      if (key !== "readTokenMs" && policy.retention[key] < before[key]) {
+        throw new RemoteAgentError("SETUP_RETENTION_SHORTENING",
+          `Shortening ${key} could purge existing records on the next maintenance cycle. Keep or extend it; no changes were written.`);
+      }
+    }
+  }
+  const next = input.action === "reset" && !changed.length ? content : JSON.stringify(updated, null, 2) + "\n";
   const integrationProfile = { ...finalCheck.data, localRoot: dirname(profilePath), profilePath, previousClients,
     // Only an explicit standalone clients update manages project-level Codex entries.
     preserveCodexProject: Boolean(host) || !input.clients || previous.codexIntegration === "plugin" };
@@ -269,8 +328,8 @@ async function updateFromTool(input: SetupInput, host?: PluginHost) {
   return {
     status: "updated", profilePath, revision: revisionOf(next), changed, ...(note ? { note } : {}),
     ...(integrationReport ? { zcode: integrationReport.zcode } : {}),
-    policy: resolvePolicy(updated.policy, host ? "plugin" : undefined),
-    effective: "Policy changes apply from the next operation or maintenance cycle; operations already running keep the snapshot they started with. Retention-period changes affect only records created afterwards — existing expiresAt values are never recalculated. directoryScope and pythonPath changes apply the next time this binding's workspace MCP server starts.",
+    policy, ...(host ? storedOnlySettings(changed) : {}),
+    effective: "Runtime policy changes apply from the next operation or maintenance cycle; storedOnly keys have no runtime effect. Running operations keep their snapshot. Stored expiresAt values are never recalculated; age-based maintenance uses current retention even for existing records. directoryScope and pythonPath changes apply the next time this binding's workspace MCP server starts.",
     instructions: "Only the listed fields changed; authentication was neither read nor rewritten. Verify with action='inspect'. Identity and authentication fields stay locked — configure a new binding for a new server or directory target." + zcodeIntegrationText +
       (finalCheck.data.codexIntegration === "plugin" ? " Codex uses plugin hooks; review them in Codex." : ""),
   };
@@ -365,10 +424,13 @@ async function listConnectionsFromTool(input: SetupInput, defaultSshConfigFile?:
 /** Single entry the MCP tool calls; dispatches on the optional action field. */
 export async function setupFromTool(input: SetupInput, defaultSshConfigFile?: string, defaultsPath: string = setupDefaultsPath(), host?: PluginHost) {
   const action = input.action ?? "configure";
+  checkSettingsInput(input, host);
+  if (action === "catalog" && host) return settingsCatalog(host, input.category);
+  if (action === "inspect_global" || action === "update_global" || action === "reset_global") return manageGlobalSettings(action, input);
   if (input.migration && action !== "migrate_codex") throw new RemoteAgentError("SETUP_CONFLICT", "migration requires migrate_codex");
   if (action === "list_connections") return listConnectionsFromTool(input, defaultSshConfigFile, defaultsPath);
   if (action === "inspect") return inspectFromTool(input, host);
-  if (action === "update") return updateFromTool(input, host);
+  if (action === "update" || action === "reset") return updateFromTool(input, host);
   if (action === "remove") return removeFromTool(input, host);
   if (action === "migrate_zcode") return migrateZcodeFromTool(input);
   if (action === "migrate_codex") {
@@ -471,7 +533,9 @@ export async function configureFromTool(input: SetupInput, defaultSshConfigFile?
   return { status: "configured", localRoot, profilePath, serverName: integration.serverName,
     directoryScope: input.directoryScope === "unrestricted" ? "unrestricted" : "restricted",
     hooksInstalled: integration.hooksInstalled, pluginManaged: integration.pluginManaged, sshVerified: false,
-    ...(host ? { clients, codexIntegration: profile.codexIntegration } : {}),
+    ...(host ? { clients, codexIntegration: profile.codexIntegration, ...storedOnlySettings(
+      Object.entries(initialPolicy ?? {}).flatMap(([group, values]) => Object.keys(values).map(key => `policy.${group}.${key}`)),
+    ) } : {}),
     zcode: integration.zcode,
     ...(integration.legacyDocs ? { legacyDocs: integration.legacyDocs } : {}),
     instructions: integration.note + (host

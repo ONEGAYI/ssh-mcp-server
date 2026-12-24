@@ -6,6 +6,7 @@ import { StateFileIndex } from "./local-state-index.js";
 import { join, resolve } from "node:path";
 import { canWakeZcode, identityStateDirectory, loadWorkspaceConfig } from "../config/workspace.js";
 import type { WorkspaceConfig } from "../config/workspace.js";
+import { MAX_INLINE_WAIT_MS } from "../config/inline-wait.js";
 import { createWorkspaceRuntime } from "./workspace-runtime.js";
 import type { RemoteTask, TaskRecord } from "./task-service.js";
 import {
@@ -131,6 +132,7 @@ interface ObservationEntry {
   eventId?: string;
   terminal: boolean;
   reconciled?: boolean;
+  firstPage?: { launchedAt: number; waitMs: number };
   suspended?: boolean;
   retryDelayMs: number;
   inFlight: boolean;
@@ -206,14 +208,16 @@ export async function readAckFile(taskDirectory: string, jobId: string): Promise
 
 // Only a confirmed early channel launch competes with the foreground
 // result page. Unreadable, old or future receipts never defer observation.
-async function remainingFirstPageMs(directory: string, clock: ObservationClock): Promise<number> {
+async function readFirstPageWindow(directory: string): Promise<ObservationEntry["firstPage"]> {
   try {
     const receipt = JSON.parse(await readFile(join(directory, "started.json"), "utf8"));
-    if (receipt?.confirmed !== true || !Number.isSafeInteger(receipt.quickLaunchedAt)) return 0;
-    const elapsed = clock.now() - receipt.quickLaunchedAt;
-    return elapsed >= 0 && elapsed < 200 ? 200 - elapsed : 0;
+    if (receipt?.confirmed !== true || !Number.isSafeInteger(receipt.quickLaunchedAt)) return;
+    // v5.1.4 receipts used a fixed 200 ms without this field.
+    const waitMs = receipt.inlineWaitMs === undefined ? 200 : receipt.inlineWaitMs;
+    if (!Number.isSafeInteger(waitMs) || waitMs <= 0 || waitMs > MAX_INLINE_WAIT_MS) return;
+    return { launchedAt: receipt.quickLaunchedAt, waitMs };
   } catch {
-    return 0;
+    return undefined;
   }
 }
 
@@ -794,12 +798,19 @@ export class TaskObservationEngine {
       } else {
         entry.reconciled = true;
       }
-      // Registration, identity and replay checks already ran. Defer only the
-      // first status query; a local ack can make that SSH request unnecessary.
       if (record.dispatchGuarded && ack.state === "missing") {
-        const remaining = await remainingFirstPageMs(taskDirectory, this.clock);
-        if (remaining) return { nextDelayMs: remaining };
+        entry.firstPage = await readFirstPageWindow(taskDirectory);
       }
+    }
+    // Only the first SSH query yields to the foreground. Keep accepting
+    // local ack files at the normal cadence, not just at the end of a long window.
+    if (entry.firstPage) {
+      const elapsed = this.clock.now() - entry.firstPage.launchedAt;
+      const remaining = entry.firstPage.waitMs - elapsed;
+      if (elapsed >= 0 && remaining > 0) {
+        return { nextDelayMs: Math.min(remaining, DEFAULT_OBSERVATION_POLL_INTERVAL_MS) };
+      }
+      entry.firstPage = undefined;
     }
     if (this.stopping) return { nextDelayMs: this.pollIntervalMs };
 

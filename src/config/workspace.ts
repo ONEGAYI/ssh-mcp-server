@@ -100,7 +100,7 @@ export function canWakeZcode(config: WorkspaceConfig, item: { wakeEligible?: boo
 /** Plugin configuration must use plain, single-link files in the canonical project.
  * Check the opened object, not just the name observed by discovery. */
 export async function readProjectFile(path: string): Promise<string> {
-  const denied = () => new RemoteAgentError("SETUP_INVALID_PATH", "Expected an unlinked configuration file in the current project");
+  const denied = () => new RemoteAgentError("SETUP_INVALID_PATH", "Expected a regular, single-link configuration file at its canonical path");
   const root = dirname(path);
   if (relative(root, await realpath(root))) throw denied();
   const before = await lstat(path, { bigint: true });
@@ -112,7 +112,7 @@ export async function readProjectFile(path: string): Promise<string> {
         relative(path, await realpath(path))) throw denied();
     const bytes = await file.readFile();
     try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
-    catch { throw new RemoteAgentError("SETUP_INVALID_CONFIG", "Check that the project configuration is readable UTF-8"); }
+    catch { throw new RemoteAgentError("SETUP_INVALID_CONFIG", "Check that the configuration file is readable UTF-8"); }
   } finally { await file.close(); }
 }
 

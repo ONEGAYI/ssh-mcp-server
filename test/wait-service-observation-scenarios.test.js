@@ -45,6 +45,7 @@ it('a confirmed first page gets one bounded head start; ack avoids SSH and a mis
     const dir = join(identityStateDirectory(config.localStateDir, config.identity), 'tasks', record.jobId);
     const receipt = JSON.parse(await readFile(join(dir, 'started.json'), 'utf8'));
     assert.ok(Number.isSafeInteger(receipt.quickLaunchedAt));
+    assert.equal(receipt.inlineWaitMs, 10000);
     const registration = registrationFor(profile, record);
     const entry = () => ({ registration, connection: 'unknown', retryDelayMs: 0 });
     let now = receipt.quickLaunchedAt + 40;
@@ -52,17 +53,27 @@ it('a confirmed first page gets one bounded head start; ack avoids SSH and a mis
       createRuntime: runtimeFactory(remote).createRuntime, clock: { now: () => now, setTimeout, clearTimeout } });
     try {
       const live = entry();
-      assert.deepEqual(await observer.observeOnce(live), { nextDelayMs: 160 });
+      // Local ack should retire a task promptly, without polling SSH during the window.
+      assert.deepEqual(await observer.observeOnce(live), { nextDelayMs: 1000 });
+      now = receipt.quickLaunchedAt + 1040;
+      assert.deepEqual(await observer.observeOnce(live), { nextDelayMs: 1000 });
+      now = receipt.quickLaunchedAt + 9800;
+      assert.deepEqual(await observer.observeOnce(live), { nextDelayMs: 200 });
+      assert.deepEqual(await observer.observeOnce(entry()), { nextDelayMs: 200 }); // restart keeps the deadline
       assert.deepEqual(remote.actions(), ['task_register', 'task_start']);
-      now = receipt.quickLaunchedAt + 200;
+      now = receipt.quickLaunchedAt + 10000;
       await observer.observeOnce(live);
       await observer.observeOnce(entry()); // expired after restart
       now = receipt.quickLaunchedAt - 1;
       await observer.observeOnce(entry()); // clock moved backwards
       assert.deepEqual(remote.actions().slice(2), ['status', 'status', 'status']);
       now = receipt.quickLaunchedAt + 50;
+      const startedPath = join(dir, 'started.json');
+      await writeFile(startedPath, JSON.stringify({ ...receipt, inlineWaitMs: undefined }));
+      assert.deepEqual(await observer.observeOnce(entry()), { nextDelayMs: 150 }); // v5.1.4 receipt
+      await writeFile(startedPath, JSON.stringify({ ...receipt, inlineWaitMs: 750 }));
       const handled = entry();
-      assert.deepEqual(await observer.observeOnce(handled), { nextDelayMs: 150 });
+      assert.deepEqual(await observer.observeOnce(handled), { nextDelayMs: 700 });
       await writeFile(join(dir, 'ack.json'), JSON.stringify({ jobId: record.jobId, acknowledgedAt: new Date().toISOString() }));
       assert.equal(await observer.observeOnce(handled), 'done');
       assert.equal(remote.actions().length, 5);

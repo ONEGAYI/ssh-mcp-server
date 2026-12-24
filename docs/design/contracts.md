@@ -48,9 +48,9 @@ action='update' 必须携带 inspect 返回的 revision（乐观并发）：缺 
 
 身份与认证字段在 update 中显式出现即拒绝（SETUP_IDENTITY_LOCKED，指引用新 bindingName 新建绑定、保留旧绑定跟进清理）：sshConfigFile、connectionName、host、port、username、privateKey、sshAgent、remoteRoot、remoteStateDir、localStateDir、workspaceId。update 不读取、不回显、不重写认证文件（预存库或生成的 .ssh-mcp-connection.json）。校验失败（SETUP_INVALID_POLICY / SETUP_INVALID_SCOPE / SETUP_INVALID_PATH）在写入前拒绝，profile 保持原样。
 
-policy 配置节 schema 与规格默认值：limits（本机/远端每工作区各 10737418240 字节）、retention（确认任务日志 3 天；确认结果、未确认结果、unknown 记录各 30 天；中断传输临时数据 3 天；readToken 3 天）、search（respectGitignore=false、includeHidden=true、扫描预算 536870912 字节、时间预算 10000 ms、每页 65536 字节）、maintenance（间隔 3600000 ms、每轮 100 项、时间预算 2000 ms）。profile 中未写的叶子按默认值生效，不物化进文件。
+policy 配置节 schema 与规格默认值：limits（本机/远端每工作区各 10737418240 字节）、retention（确认任务日志 3 天；确认结果、未确认结果、unknown 记录各 30 天；中断传输临时数据 3 天；readToken 3 天）、search（respectGitignore=false、includeHidden=true、扫描预算 536870912 字节、时间预算 10000 ms、每页 65536 字节）、maintenance（间隔 3600000 ms、每轮 100 项、时间预算 2000 ms）。profile 中未写的叶子读取时补默认值，不物化进文件。插件目录标注为 `stored_only` 的三项只用于存储：remoteWorkspaceBytes 不控制远端配额，readTokenMs 和 pageSizeBytes 不改变远端的 3 天和 64 KiB 限制。
 
-生效时点：普通策略由消费方在每次操作或维护周期经 loadPolicy(profilePath) 重读最新值，无需重启；运行中的操作沿用其启动时快照。保留期限变更不追溯：已有记录保持原定到期时间，仅新生成记录采用新期限。directoryScope 与 pythonPath 在该绑定的工作区 MCP 服务下次启动时生效。额度预留已由票据 #8 接入本机下载链路（读 `limits.localWorkspaceBytes`），#16 起本机 SpaceLedger 每次额度检查经 loadPolicy 重读该值（保存的 policy 变更下一操作生效）；远端额度经 `<状态根>/ledger/policy.json` 每次操作重读；远端维护期限由本机维护轮次随请求传入（见「生命周期与回收」），远端 policy.json 的 retentionMs/maintenance 节可作本地缺省覆盖。
+生效时点：普通策略由消费方在每次操作或维护周期经 loadPolicy(profilePath) 重读最新值，无需重启；运行中的操作沿用其启动时快照。[ADR 0011](../adr/0011-binding-reconfiguration.md) 要求保留期不追溯。已写入的 expiresAt 不重算，但按年龄清理的任务和传输尚未逐条固化期限，维护仍以本轮策略判断旧记录。为避免提前清理，双端插件对已有绑定拒绝缩短期限的 update 和 reset，延长可能推迟清理。directoryScope 与 pythonPath 在该绑定的工作区 MCP 服务下次启动时生效。额度预留已由票据 #8 接入本机下载链路（读 `limits.localWorkspaceBytes`），#16 起本机 SpaceLedger 每次额度检查经 loadPolicy 重读该值（保存的 policy 变更下一操作生效）；远端额度经 `<状态根>/ledger/policy.json` 每次操作重读；远端维护期限由本机维护轮次随请求传入（见「生命周期与回收」），远端 policy.json 的 retentionMs/maintenance 节可作本地缺省覆盖。
 
 搜索和查找每页读取本机 profile 的 `policy.search.scanBudgetBytes`、`timeBudgetMs`，分别接受 64 KiB–2 GiB、1000–60000 ms。setup 的 configure/update 对显式提供的值使用同一范围，超出时返回 `SETUP_INVALID_POLICY`，不写入。旧 profile 的越界值仍可 inspect、逐项 update 修正；修正前搜索和查找返回 `INVALID_CONFIG`，不影响绑定加载与其他工具。不新增 MCP 参数；其他 search 策略字段仍只有存储，不改变工具默认行为。未设显式 `commandTimeoutMs` 时，SSH 交换时限取默认 30 秒与「时间预算加 15 秒余量」中的较大值。
 
@@ -241,7 +241,9 @@ MCP 提供查询、列举、读日志、短时等待和取消能力。若另行�
 
 远端日志和结束记录为执行事实依据；本机记录不覆盖远端执行事实。记录更新使用可恢复的文件操作，格式带版本；每项任务独立存放，避免并发改写同一个全局 JSON。状态记录和写入权限限制在用户私有目录。
 
-v5 插件的 `remote_bash` 默认向首次 `task_start` 请求结果页，不按命令文本猜测耗时。`background: true` 跳过结果窗口，`background: false` 使用默认窗口；省略时兼容旧 `quick: false` 直接后台。两种模式都不改变命令执行时限 `executionTimeoutMs` 或重放规则。任务锁释放后最多用 200 毫秒等新 worker 退出；读到匹配的 `exited` 终态和输出时，在正常交接后直接返回任务编号、绑定、退出码和各流首 4096 字节。空流省略，只有未读完的流保留 `hasMore` 与字节游标 `nextOffset`；保留异常原因和截断提示。若未得到可用的页，返回原启动回执。两种路径都不代替用户确认，不把页面保存到本机任务记录。首屏游标、字节数或任务身份不匹配时回到启动回执；已确认结果不再投递。快速回执在观察交接异常时附恢复提示。
+v5 插件的 `remote_bash` 默认向首次 `task_start` 请求结果页，不按命令文本猜测耗时。`background: true` 跳过结果窗口，`background: false` 使用默认窗口；省略时兼容旧 `quick: false` 直接后台。两种模式都不改变命令执行时限 `executionTimeoutMs` 或重放规则。任务锁释放后默认最多等新 worker 退出 10 秒；读到匹配的 `exited` 终态和输出时，在正常交接后直接返回任务编号、绑定、退出码和各流首 4096 字节。空流省略，只有未读完的流保留 `hasMore` 与字节游标 `nextOffset`；保留异常原因和截断提示。若未得到可用的页，返回原启动回执。两种路径都不代替用户确认，不把页面保存到本机任务记录。首屏游标、字节数或任务身份不匹配时回到启动回执；已确认结果不再投递。快速回执在观察交接异常时附恢复提示。
+
+等待窗口取自本机用户的 `~/.ssh-mcp-settings.json`（`inlineWaitMs`，0–20000 毫秒整数，缺省 10000，0 直接后台）。仅自动模式读取，无效设置在登记前拒绝。登记落盘后按 25 秒前台剩余时间及已配置的 SSH 交换超时缩短窗口，为交接和回包留出余量。有效窗口只随首次启动发送，不属于登记内容，不向普通 MCP 回包增加字段。
 
 快速命令可复用一个非 PTY 的 SSH exec 通道，仅接受登记、快速启动和单项确认；无端口、无独立守护进程。每条请求都有递增编号，单通道仅一项在途，本机空闲 30 秒关闭，远端空闲 60 秒或 stdin EOF 退出。连接有命令过滤或模板、通道忙、输入过大时沿用原单次 exec。单项确认只复用已有通道。已送出的帧没有匹配回执时丢弃通道，不自动重发；按原任务标识恢复。
 
@@ -251,7 +253,7 @@ v5 插件的 `remote_bash` 默认向首次 `task_start` 请求结果页，不按
 
 - `assigned` 只允许本机预写私有临时文件。远端完成持久登记，且 `prepared` 回执与预分配编号一致后，才把带派发保护的记录原子发布到任务目录。登记断线、错号或取消都不能凭预分配编号派发。单次 exec 保留原流程。
 - `launched` 仅在新 worker 已派生且启动锁已释放后发送。客户端校验请求序号和任务编号，持久化启动确认，再并行交接服务与接收结果页。首屏丢失时保留启动确认和派发保护，丢弃故障通道，按原编号跟进。未收到启动确认的歧义派发仍按原规则核对。
-- 服务立即核对身份、持久登记并接管。已有登记按精确路径比对完整内容，不能换归属。仅有提前启动确认时，服务在第一次远端状态查询前给首屏留出从本地收到确认起最多 200 ms；先查本地确认，已确认就不再查远端，否则到期跟进。重启只使用剩余时间；旧回执、时间异常或缺失均不延迟。
+- 服务立即核对身份、持久登记并接管。已有登记按精确路径比对完整内容，不能换归属。仅有提前启动确认时，`started.json` 记录本地收到确认的时间和本次实际等待窗口。服务在第一次远端查询前让出剩余窗口，重启不重新计时；期间只按正常节奏核对本地确认，不反复发起 SSH 查询。已确认就结束观察，否则到期跟进。v5.1.4 有启动时间但无窗口字段的回执沿用 200 ms，时间异常或无有效回执则不延迟。
 - 通道 worker 拿到 shell PID 后，可并行同步 `running` 和扣减已计量的日志额度。需要全量计量时先等运行记录提交。写日志前两项都要完成；空日志、采集错误和终态写入前也要等运行记录写完。运行记录写入失败不能报告成功。
 
 v5 插件的单条 `remote_ack` 用同一批量协议确认一项，沿用原单条成功响应。先核实会话和来源，再由远端校验终态并确认，本机核对匹配的终态后保存回执；回执不匹配或结果不确定时不能当作已确认。旧入口的单条确认不变。

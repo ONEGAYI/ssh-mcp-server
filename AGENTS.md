@@ -64,6 +64,7 @@
 - `README.md`：本 fork 的中文入门、setup、日常使用与升级说明；每次离线打包放入包根目录。
 - `README_EN.md`：保留的上游英文旧模式说明。
 - `src/`：MCP 服务、工具、SSH 连接与配置实现。
+- `src/config/inline-wait.ts`：Codex、ZCode 插件共用的用户级 `remote_bash` 首屏等待设置，默认 10 秒，见 `docs/design/usage.md`。
 - `src/core/setup-server.ts`：通用 setup MCP，缺项询问与项目接入入口。
 - `src/services/workspace-setup.ts`：MCP 与手工 CLI 共用的项目配置合并逻辑。
 - `src/services/codex-integration.ts`：Codex 项目 MCP 与钩子合并、归属核对和移除规划。

@@ -109,6 +109,7 @@ it('one ZCode stdio serves static setup, project-specific discovery and work wit
   const other = meta(b, 'other');
   assert.deepEqual(body(await call('remote_bindings', other)).bindings, []);
   body(await call('remote_workspace', other), 'WORKSPACE_NOT_CONFIGURED');
+  body(await call('remote_setup', undefined, { action: 'inspect_global' }), 'IDENTITY_REQUIRED');
   const visible = body(await call('remote_bindings', child));
   assert.equal(visible.defaultBinding, 'alpha');
   assert.deepEqual(visible.bindings.map(item => item.binding), ['alpha']);

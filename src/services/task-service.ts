@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { identityStateDirectory } from "../config/workspace.js";
+import { DEFAULT_INLINE_WAIT_MS } from "../config/inline-wait.js";
 import { RemoteAgentError, type ExchangeOptions, type ExchangePhase } from "./remote-agent-client.js";
 import { mapStateFiles, StateFileIndex } from "./local-state-index.js";
 import { launchWallTrace, traceStage, traceWorker } from "./performance-trace.js";
@@ -57,6 +58,8 @@ export interface TaskStartOptions {
   signal?: AbortSignal;
   onDispatch?: (jobId: string) => void;
   onConfirmed?: (record: TaskRecord) => void;
+  /** Evaluate after registration and record sync, just before dispatch. */
+  inlineWaitBudget?: () => number;
   /** Opt in to a bounded first page on the initial dispatch, never on replay. */
   onQuickResult?: (result: RemoteTask) => void;
 }
@@ -271,17 +274,19 @@ export class TaskService {
     const directory = this.taskPath(record.jobId);
     const recordPath = join(directory, "record.json");
     let dispatched = false;
+    const inlineWaitMs = options.onQuickResult ? options.inlineWaitBudget?.() ?? DEFAULT_INLINE_WAIT_MS : 0;
     let confirmation: Promise<void> | undefined;
     const confirm = (quickLaunchedAt?: number) => confirmation ??= atomicJson(
-      join(directory, "started.json"), { confirmed: true, quickLaunchedAt },
+      join(directory, "started.json"), { confirmed: true,
+        ...(quickLaunchedAt !== undefined && { quickLaunchedAt, inlineWaitMs }) },
     ).then(() => options.onConfirmed?.(record));
     try {
       checkStart();
       const started = await this.remote.call<RemoteTask>("task_start", {
-        protocol: 2, jobId: record.jobId, ...(options.onQuickResult && { quick: true }),
+        protocol: 2, jobId: record.jobId, ...(inlineWaitMs > 0 && { quick: true, inlineWaitMs }),
       }, {
-        onPhase: progress("task_start"), taskSession: !!options.onQuickResult,
-        onLaunched: options.onConfirmed && options.onQuickResult ? () => {
+        onPhase: progress("task_start"), taskSession: inlineWaitMs > 0,
+        onLaunched: options.onConfirmed && inlineWaitMs > 0 ? () => {
           if (dispatched) void confirm(Date.now()).catch(() => {}); // Joined below, including disk errors.
         } : undefined,
         beforeSend: () => {
@@ -297,7 +302,7 @@ export class TaskService {
         return undefined;
       });
       await confirm();
-      if (options.onQuickResult && started?.jobId === record.jobId && started.state === "exited") {
+      if (inlineWaitMs > 0 && options.onQuickResult && started?.jobId === record.jobId && started.state === "exited") {
         traceWorker(started);
         options.onQuickResult(started);
       }
