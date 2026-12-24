@@ -64,8 +64,17 @@ export const policySectionSchema = z.object({
 // The plugin advertises a different default but still stores only explicit
 // leaves. Keep the legacy --setup schema intact.
 export const pluginPolicySectionSchema = policySectionSchema.extend({
+  limits: z.object({
+    ...storedLeaves.limits,
+    remoteWorkspaceBytes: positiveInt.describe("Stored only; remote ledger sets quota"),
+  }).partial().strict().optional(),
+  retention: z.object({
+    ...storedLeaves.retention,
+    readTokenMs: periodMs.describe("Stored only; read tokens expire after 3 days"),
+  }).partial().strict().optional(),
   search: z.object({
     ...storedLeaves.search,
+    pageSizeBytes: positiveInt.describe("Stored only; page limit is 64 KiB"),
     respectGitignore: z.boolean().describe("Honor project .gitignore in search/find by default; false includes ignored paths"),
   }).partial().strict().optional(),
 });

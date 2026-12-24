@@ -50,7 +50,7 @@ async function local(t) {
 }
 
 test('coverage guard rejects missing schema fields, missing operations, stale metadata and bad skill pointers', async () => {
-  const { validateCatalog, validateSkill, validateExamples } = await import('../scripts/check-settings.mjs');
+  const { validateCatalog } = await import('../scripts/check-settings.mjs');
   const { settingsCatalog, categoryIds } = await import('../build/config/settings-catalog.js');
   const rows = categoryIds.flatMap(category => settingsCatalog('codex', category).items);
   const without = key => rows.filter(row => row.key !== key);
@@ -60,11 +60,23 @@ test('coverage guard rejects missing schema fields, missing operations, stale me
   const corrupt = delta => rows.map(row => row.key === 'policy.search.timeBudgetMs' ? { ...row, ...delta } : row);
   for (const delta of [{ default: 42 }, { effect: '' }, { reset: undefined }, { constraints: {} }])
     assert.throws(() => validateCatalog('codex', corrupt(delta)), /timeBudgetMs/);
+  assert.throws(() => validateCatalog('codex', rows.map(row => row.key === 'policy.search.pageSizeBytes'
+    ? { ...row, support: 'runtime' } : row)), /pageSizeBytes/);
+});
+
+test('example checks reject writes that would fail or do nothing in the plugin', async () => {
+  const { validateSkill, validateExamples } = await import('../scripts/check-settings.mjs');
   const base = new URL('../plugin-skills/setup/', import.meta.url);
   const guide = await readFile(new URL('codex.md', base), 'utf8');
   const examples = await readFile(new URL('references/settings.md', base), 'utf8');
   assert.throws(() => validateExamples(examples.replace('"setting": "inlineWaitMs"', '"setting": "clients"')), /clients/);
   assert.throws(() => validateExamples(examples.replace('"setting": "policy.search.respectGitignore"', '"setting": "inlineWaitMs"')), /inlineWaitMs/);
+  for (const [from, to] of [
+    ['"revision": "<当前全局版本>", ', ''], ['"revision": "<当前绑定版本>", ', ''],
+    ['"inlineWaitMs": 5000', ''], ['"respectGitignore": false', ''],
+    ['"action": "update_global"', '"action": "update_global", "bindingName": "lab"'],
+    ['"respectGitignore": false', '"timeBudgetMs": 1'],
+  ]) assert.throws(() => validateExamples(examples.replace(from, to)), from);
   await assert.rejects(validateSkill(base, guide + '\\n[失效链接](references/missing.md)'), /missing.md/);
 });
 
@@ -133,8 +145,31 @@ test('both hosts share global preferences: inspect, set, verify runtime, reject 
   assert.deepEqual(JSON.parse(await readFile(file)), { future: 'NOT_FOR_AGENT' });
   assert.deepEqual(await readdir(root), []);
   await link(file, join(root, 'alias'));
+  await assert.rejects(readInlineWaitMs(), { code: 'INVALID_CONFIG' });
   await codex({ ...change, revision: reset.revision }, 'SETUP_INVALID_PATH');
   assert.deepEqual(JSON.parse(await readFile(file)), { future: 'NOT_FOR_AGENT' });
+});
+
+const storedOnly = ['policy.limits.remoteWorkspaceBytes', 'policy.retention.readTokenMs', 'policy.search.pageSizeBytes'];
+for (const host of ['codex', 'zcode']) test(host + ': prevent earlier cleanup on update and reset, including mixed edits', async t => {
+  const { connect, home } = await local(t);
+  const setup = await connect(host);
+  const sshConfigFile = join(home, 'servers.json');
+  await writeFile(sshConfigFile, JSON.stringify({ test: { host: 'localhost', port: 1, username: 'fixture' } }));
+  const bindingName = 'lab';
+  const { profilePath } = await setup({ bindingName, sshConfigFile, remoteRoot: '/work', remoteStateDir: '/state' });
+  const { config, revision } = await setup({ bindingName, action: 'inspect' });
+  const before = await readFile(profilePath, 'utf8');
+  for (const key of Object.keys(config.policy.retention).filter(k => k !== 'readTokenMs')) {
+    await setup({ action: 'update', bindingName, revision, pythonPath: '/bin/not-applied',
+      policy: { retention: { [key]: 1 } } }, 'SETUP_RETENTION_SHORTENING');
+  }
+  assert.equal(await readFile(profilePath, 'utf8'), before);
+  const updated = await setup({ action: 'update', bindingName, revision,
+    policy: { retention: { unconfirmedResultMs: config.policy.retention.unconfirmedResultMs + 1 } } });
+  await setup({ action: 'reset', bindingName, revision: updated.revision,
+    setting: 'policy.retention.unconfirmedResultMs' }, 'SETUP_RETENTION_SHORTENING');
+  assert.equal((await setup({ bindingName, action: 'inspect' })).revision, updated.revision);
 });
 
 // Every directly mutable setting must prove a full round trip, not just
@@ -143,7 +178,7 @@ const samples = {
   directoryScope: 'unrestricted', pythonPath: '/opt/test/python',
   'sessionStart.enabled': true, 'sessionStart.maxBytes': 0, 'sessionStart.timeoutMs': 1234,
   'policy.limits.localWorkspaceBytes': 51000000, 'policy.limits.remoteWorkspaceBytes': 55000000,
-  'policy.retention.confirmedTaskLogMs': 0, 'policy.retention.interruptedTransferDataMs': 22,
+  'policy.retention.confirmedTaskLogMs': 21, 'policy.retention.interruptedTransferDataMs': 22,
   'policy.retention.readTokenMs': 23, 'policy.retention.confirmedResultMs': 24,
   'policy.retention.unconfirmedResultMs': 25, 'policy.retention.unknownRecordMs': 26,
   'policy.search.respectGitignore': false, 'policy.search.includeHidden': false,
@@ -156,13 +191,17 @@ for (const host of ['codex', 'zcode']) test(host + ': every binding preference s
   const sshConfigFile = join(home, 'library.json');
   await writeFile(sshConfigFile, JSON.stringify({ test: { host: 'localhost', port: 1, username: 'fixture', password: 'NOT_FOR_AGENT' } }));
   const target = { bindingName: 'lab' };
-  const { profilePath } = await setup({ ...target, sshConfigFile, remoteRoot: '/work', remoteStateDir: '/state' });
+  const retention = Object.fromEntries(Object.keys(samples).filter(k => k.startsWith('policy.retention.') && !storedOnly.includes(k))
+    .map(key => [key.split('.')[2], 0]));
+  const { profilePath } = await setup({ ...target, sshConfigFile, remoteRoot: '/work', remoteStateDir: '/state', policy: { retention } });
   const inspect = () => setup({ ...target, action: 'inspect' });
   const original = await inspect();
   const all = [];
   for (const category of categories) all.push(...(await setup({ action: 'catalog', category })).items);
   const managed = all.filter(r => r.scope === 'binding' && r.reset === 'reset');
   assert.deepEqual(managed.map(r => r.key).sort(), Object.keys(samples).sort());
+  assert.deepEqual(managed.filter(row => row.support === 'stored_only').map(row => row.key).sort(), storedOnly);
+  assert.deepEqual(original.storedOnly.sort(), storedOnly);
   const other = host === 'codex' ? 'zcode' : 'codex';
   await setup({ ...target, action: 'update', clients: [host, other], revision: original.revision });
   assert.deepEqual((await inspect()).config.clients, [host, other]);
@@ -173,9 +212,11 @@ for (const host of ['codex', 'zcode']) test(host + ': every binding preference s
   await setup({ ...target, action: 'reset', setting: 'pythonPath', revision: current.revision, policy: {} }, true);
   const before = JSON.parse(await readFile(profilePath));
   for (const { key, default: expected } of managed) {
-    assert.deepEqual(valueAt(current.config, key), expected, key);
+    const initial = key.startsWith('policy.retention.') && !storedOnly.includes(key) ? 0 : expected;
+    assert.deepEqual(valueAt(current.config, key), initial, key);
     assert.notDeepEqual(samples[key], expected);
-    await setup({ ...target, action: 'update', revision: current.revision, ...patch(key, samples[key]) });
+    const result = await setup({ ...target, action: 'update', revision: current.revision, ...patch(key, samples[key]) });
+    assert.deepEqual(result.storedOnly ?? [], storedOnly.includes(key) ? [key] : []);
     const changed = await inspect();
     assert.deepEqual(valueAt(changed.config, key), samples[key], key);
     assert.deepEqual(valueAt(await loadWorkspaceConfig(profilePath, host, 'plugin'), key), samples[key], key);
@@ -186,6 +227,7 @@ for (const host of ['codex', 'zcode']) test(host + ': every binding preference s
     assert.equal(valueAt(JSON.parse(await readFile(profilePath)), key), undefined);
   }
   const after = JSON.parse(await readFile(profilePath));
+  delete before.policy; // All initial retention overrides have been reset.
   delete before.pythonPath; // Newly created profiles spell out the default interpreter.
   assert.deepEqual(after, before);
 

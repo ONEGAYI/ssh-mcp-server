@@ -11,7 +11,7 @@ import { codexWakeStatus } from "../services/codex-wake.js";
 import { checkIntegrationPath, migrateZcodeProject, setupWorkspaceIntegration, removeWorkspaceBinding, revisionOf, writeAtomic } from "../services/workspace-setup.js";
 import { checkProjectRoot, readProjectFile, bindingNamePattern, profileSchema, clientsSchema, sessionStartSchema, sessionStartDefaults } from "../config/workspace.js";
 import { pluginPolicySectionSchema, policyPatchSchema, policySectionSchema, resolvePolicy, StoredPolicy } from "../config/policy.js";
-import { categoryIds, settingsCatalog, canReset } from "../config/settings-catalog.js";
+import { categoryIds, settingsCatalog, canReset, storedOnlySettings } from "../config/settings-catalog.js";
 import { globalPatchSchema } from "../config/inline-wait.js";
 import { manageGlobalSettings } from "../services/global-settings.js";
 import { SERVER_CONFIG } from "../config/server.js";
@@ -152,6 +152,7 @@ async function inspectFromTool(input: SetupInput, host?: PluginHost) {
       ...(profile.clients?.includes("codex") ? { codexIntegration: profile.codexIntegration ?? "project" } : {}),
       sessionStart: { ...sessionStartDefaults, ...profile.sessionStart },
     },
+    ...(host ? storedOnlySettings() : {}),
     authentication: {
       source: resolve(dirname(profilePath), profile.sshConfigFile),
       connectionName: profile.connectionName,
@@ -159,7 +160,7 @@ async function inspectFromTool(input: SetupInput, host?: PluginHost) {
     },
     updatable: ["policy", "directoryScope", "pythonPath", "clients", "sessionStart"],
     identityLocked: Object.keys(IDENTITY_LOCKED),
-    instructions: "config shows effective values including defaults. Change updatable fields with action='update' plus this revision. identityLocked fields (server connection, directories, workspaceId) cannot change in place: configure a new binding with a new bindingName for a new target and keep this binding until its tasks and state are finished and cleaned up. No SSH connection was made.",
+    instructions: "config shows profile values including defaults; storedOnly keys do not affect execution. Change updatable fields with action='update' plus this revision. identityLocked fields (server connection, directories, workspaceId) cannot change in place: configure a new binding with a new bindingName for a new target and keep this binding until its tasks and state are finished and cleaned up. No SSH connection was made.",
   };
 }
 
@@ -173,7 +174,7 @@ const settingActions = {
   reset: ["bindingName", "revision", "setting"],
 } as const;
 
-function checkSettingsInput(input: SetupInput, host?: PluginHost) {
+export function checkSettingsInput(input: SetupInput, host?: PluginHost) {
   const action = input.action ?? "configure";
   const fields = Object.keys(input);
   if (Object.hasOwn(settingActions, action)) {
@@ -287,6 +288,18 @@ async function updateFromTool(input: SetupInput, host?: PluginHost) {
   if (!finalCheck.success) {
     throw new RemoteAgentError("SETUP_INVALID_POLICY", `The update would produce an invalid profile (${firstIssue(finalCheck.error)}); nothing was written`);
   }
+  const policy = resolvePolicy(finalCheck.data.policy, host ? "plugin" : undefined);
+  // Both maintenance engines compare old records against today's policy.
+  // Reject the entire edit before touching the profile or any host integration.
+  if (host && changed.some(key => key.startsWith("policy.retention."))) {
+    const before = resolvePolicy(previous.policy, "plugin").retention;
+    for (const key of Object.keys(before) as Array<keyof typeof before>) {
+      if (key !== "readTokenMs" && policy.retention[key] < before[key]) {
+        throw new RemoteAgentError("SETUP_RETENTION_SHORTENING",
+          `Shortening ${key} could purge existing records on the next maintenance cycle. Keep or extend it; no changes were written.`);
+      }
+    }
+  }
   const next = input.action === "reset" && !changed.length ? content : JSON.stringify(updated, null, 2) + "\n";
   const integrationProfile = { ...finalCheck.data, localRoot: dirname(profilePath), profilePath, previousClients,
     // Only an explicit standalone clients update manages project-level Codex entries.
@@ -315,8 +328,8 @@ async function updateFromTool(input: SetupInput, host?: PluginHost) {
   return {
     status: "updated", profilePath, revision: revisionOf(next), changed, ...(note ? { note } : {}),
     ...(integrationReport ? { zcode: integrationReport.zcode } : {}),
-    policy: resolvePolicy(updated.policy, host ? "plugin" : undefined),
-    effective: "Policy changes apply from the next operation or maintenance cycle; operations already running keep the snapshot they started with. Retention-period changes affect only records created afterwards — existing expiresAt values are never recalculated. directoryScope and pythonPath changes apply the next time this binding's workspace MCP server starts.",
+    policy, ...(host ? storedOnlySettings(changed) : {}),
+    effective: "Runtime policy changes apply from the next operation or maintenance cycle; storedOnly keys have no runtime effect. Running operations keep their snapshot. Stored expiresAt values are never recalculated; age-based maintenance uses current retention even for existing records. directoryScope and pythonPath changes apply the next time this binding's workspace MCP server starts.",
     instructions: "Only the listed fields changed; authentication was neither read nor rewritten. Verify with action='inspect'. Identity and authentication fields stay locked — configure a new binding for a new server or directory target." + zcodeIntegrationText +
       (finalCheck.data.codexIntegration === "plugin" ? " Codex uses plugin hooks; review them in Codex." : ""),
   };
@@ -520,7 +533,9 @@ export async function configureFromTool(input: SetupInput, defaultSshConfigFile?
   return { status: "configured", localRoot, profilePath, serverName: integration.serverName,
     directoryScope: input.directoryScope === "unrestricted" ? "unrestricted" : "restricted",
     hooksInstalled: integration.hooksInstalled, pluginManaged: integration.pluginManaged, sshVerified: false,
-    ...(host ? { clients, codexIntegration: profile.codexIntegration } : {}),
+    ...(host ? { clients, codexIntegration: profile.codexIntegration, ...storedOnlySettings(
+      Object.entries(initialPolicy ?? {}).flatMap(([group, values]) => Object.keys(values).map(key => `policy.${group}.${key}`)),
+    ) } : {}),
     zcode: integration.zcode,
     ...(integration.legacyDocs ? { legacyDocs: integration.legacyDocs } : {}),
     instructions: integration.note + (host

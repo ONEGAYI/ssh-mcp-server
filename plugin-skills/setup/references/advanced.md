@@ -1,6 +1,6 @@
 # 调整范围、运行环境与策略
 
-先 `remote_setup` → `inspect` 查看绑定的 `config` 和 `revision`。明确目标与影响后，用 `update` 只传变更字段；下例把远端配额改成 20 GiB，并在搜索时遵循 .gitignore：
+先 `remote_setup` → `inspect` 查看绑定的 `config` 和 `revision`。明确目标与影响后，用 `update` 只传变更字段；下例把本机配额改成 20 GiB，并在搜索时遵循 .gitignore：
 
 ```json
 {
@@ -8,7 +8,7 @@
   "bindingName": "lab",
   "revision": "<本次 inspect 返回值>",
   "policy": {
-    "limits": { "remoteWorkspaceBytes": 21474836480 },
+    "limits": { "localWorkspaceBytes": 21474836480 },
     "search": { "respectGitignore": true }
   }
 }
@@ -26,10 +26,12 @@
 
 通过 `remote_setup` 的 `catalog` 查本版本默认值和允许范围。只展开用户要改的分类：
 
-- `search`：忽略规则、隐藏文件、扫描和分页预算。无论是否遵循 .gitignore，始终排除 .git 内部。
-- `storage`：本机与远端配额、保留期。保留期为 0 表示立即到期。
+- `search`：忽略规则、隐藏文件、扫描预算。无论是否遵循 .gitignore，始终排除 .git 内部。
+- `storage`：本机配额、保留期。已有绑定只能保持或延长清理期限，恢复默认也受此限制。新建时将清理期限设为 0 表示立即到期，先向用户确认风险。
 - `maintenance`：维护间隔、每次处理项数和时间预算。
 
 时间用整数毫秒，容量用整数字节。1 MiB = 1048576 字节，1 GiB = 1073741824 字节，1 天 = 86400000 毫秒。只改明确指定的叶字段。
 
-策略从下一次操作或维护生效，不改变正在运行的操作快照；已有记录的过期时间不重算。要释放空间时先核对实际占用和未完成任务，不能把缩短保留期说成立即清空。
+先看 `support`。`stored_only` 只保存记录，不影响执行：远端配额由远端账本决定，读取凭据有效期为 3 天，结果页上限为 64 KiB。不要用这些字段承诺调整实际限制。
+
+其余策略从下一次操作或维护生效。维护按当前保留期判断历史记录是否到期，延长保留期可能推迟清理。

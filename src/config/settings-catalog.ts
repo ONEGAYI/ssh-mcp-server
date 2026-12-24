@@ -8,8 +8,8 @@ export const categories = {
   global: ["全局偏好", "命令等待时间、默认连接库"],
   connections: ["服务器连接", "连接名称、用途、地址与认证方式"],
   workspace: ["项目与绑定", "宿主、目录范围、Python 与项目身份"],
-  search: ["搜索", "忽略规则、隐藏文件、扫描与分页"],
-  storage: ["存储与清理", "两端配额、日志、传输与结果保留期"],
+  search: ["搜索", "忽略规则、隐藏文件和扫描预算"],
+  storage: ["存储与清理", "本机配额、日志、传输与结果保留期"],
   session: ["会话上下文", "远端规则、技能目录、读取时间与大小"],
   wake: ["通知与唤醒", "任务完成提醒与本人授权"],
   maintenance: ["维护与迁移", "维护周期、处理上限、迁移与解绑"],
@@ -53,7 +53,7 @@ const preferences = [
   ...group("search", "policy.search.", labels.search, policy.search, policyPatchSchema.shape.search.unwrap().shape, "下次搜索"),
   ...group("storage", "policy.limits.", labels.limits, policy.limits, policyPatchSchema.shape.limits.unwrap().shape, "下次配额检查"),
   ...group("storage", "policy.retention.", labels.retention, policy.retention, policyPatchSchema.shape.retention.unwrap().shape,
-    "保留期以毫秒计，仅新记录；0 立即到期"),
+    "维护按当前毫秒数判断，可能延长旧记录保留期；已有绑定不能缩短，含恢复默认"),
   ...group("maintenance", "policy.maintenance.", labels.maintenance, policy.maintenance,
     policyPatchSchema.shape.maintenance.unwrap().shape, "下次维护"),
   ...group("session", "sessionStart.", labels.sessionStart, sessionStartDefaults, sessionStartSchema.shape, "下次新会话"),
@@ -65,10 +65,23 @@ export function canReset(key: string, scope: "global" | "binding") {
   return preferences.some(p => p.key === key && (p.category === "global") === (scope === "global"));
 }
 
+// These legacy profile leaves round-trip, but are not read by the remote executor.
+const storageNotes = new Map([
+  ["policy.limits.remoteWorkspaceBytes", "仅保存；远端配额由远端 ledger/policy.json 的 spaceLimitBytes 决定"],
+  ["policy.retention.readTokenMs", "仅保存；远端读取凭据有效期固定为 3 天"],
+  ["policy.search.pageSizeBytes", "仅保存；远端结果页上限固定为 64 KiB"],
+]);
+
+export function storedOnlySettings(changed?: string[]) {
+  const storedOnly = [...storageNotes.keys()].filter(key => !changed || changed.includes(key));
+  return storedOnly.length ? { storedOnly } : {};
+}
+
 function describe({ category, schema, ...row }: Preference) {
   const { $schema, description, ...constraints } = z.toJSONSchema(schema, { io: "input" });
   const global = category === "global";
-  return { ...row, constraints, scope: global ? "global" : "binding",
+  const note = storageNotes.get(row.key);
+  return { ...row, support: note ? "stored_only" : "runtime", effect: note ?? row.effect, constraints, scope: global ? "global" : "binding",
     inspect: global ? "inspect_global" : "inspect", update: global ? "update_global" : "update",
     reset: global ? "reset_global" : "reset" };
 }

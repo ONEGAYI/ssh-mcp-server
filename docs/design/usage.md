@@ -144,13 +144,15 @@ policy 组与默认值（未写的字段按默认生效）：
 | search | scanBudgetBytes / timeBudgetMs / pageSizeBytes | 536870912 / 10000 / 65536 |
 | maintenance | intervalMs / maxItemsPerRun / timeBudgetMs | 3600000 / 100 / 2000 |
 
-生效时点：策略保存后由消费方在下一次操作或维护周期读取新值，无需重启；运行中的操作沿用启动时快照。保留期限变更只影响新生成记录，已有记录的到期时间不变。`directoryScope` 与 `pythonPath` 在工作区 MCP 服务下次启动时生效。额度预留（本机 SpaceLedger 自 #16 起每次额度检查经 loadPolicy 重读 `limits.localWorkspaceBytes`）与到期清理（见「到期回收与在线维护」）已接入强制执行。
+生效时点：策略保存后由消费方在下一次操作或维护周期读取新值，无需重启；运行中的操作沿用启动时快照。已写入的到期时间不重算，但按年龄清理时使用当前保留期，延长也会影响旧记录。为避免提前删除，双端插件拒绝缩短已有绑定的清理期限，恢复默认也一样。`directoryScope` 与 `pythonPath` 在工作区 MCP 服务下次启动时生效。额度预留（本机 SpaceLedger 自 #16 起每次额度检查经 loadPolicy 重读 `limits.localWorkspaceBytes`）与到期清理（见「到期回收与在线维护」）已接入强制执行。
+
+**仅保存的配置**：目录标记为 `stored_only` 的三项可读写和恢复，但不控制执行。远端配额取自远端 `ledger/policy.json` 的 `spaceLimitBytes`，不取自 `limits.remoteWorkspaceBytes`；读取凭据有效期固定为 3 天，不随 `retention.readTokenMs` 改变；搜索结果页上限固定为 64 KiB。
 
 调整搜索时，在 `policy.search` 中设置 `scanBudgetBytes`（64 KiB–2 GiB）和 `timeBudgetMs`（1000–60000），下一次 `remote_find` 或 `remote_search` 调用即使用新值。预算参与游标绑定，改完从第一页重新查询。例如要使用 128 MiB 扫描预算和 15.5 秒时限，可更新 `policy: { search: { scanBudgetBytes: 134217728, timeBudgetMs: 15500 } }`。setup 拒绝超出范围的新设置；若搜索提示旧设置越界，用 inspect 查看，再以 update 修正对应字段。
 
 查找和内容搜索的时间预算都从枚举目录开始，包含过滤、扫描和等待外部搜索工具退出。ZCode 全局插件在选定绑定后最多等 25 秒，远端每页按策略值与 20 秒中的较小值执行。旧工作区仍可根据长预算延长默认 SSH 交换时限。显式 `commandTimeoutMs` 和客户端上限仍有效。
 
-收到 `SCAN_TIME_LIMIT` 时，有 `nextCursor` 就用原条件继续；若连候选清单都未建成，首次游标会从头枚举。续页仍无法推进或宿主等待到期时，缩小 `path` 后重新查询。结果页仍限制为 64 KiB；`pageSizeBytes` 尚未从 profile 接入工具执行。两端插件读取绑定的 `respectGitignore` 和 `includeHidden`，本次显式参数优先。
+收到 `SCAN_TIME_LIMIT` 时，有 `nextCursor` 就用原条件继续；若连候选清单都未建成，首次游标会从头枚举。续页仍无法推进或宿主等待到期时，缩小 `path` 后重新查询。`pageSizeBytes` 仅保存，不改变页上限。两端插件读取绑定的 `respectGitignore` 和 `includeHidden`，本次显式参数优先。
 
 手工编辑 profile 中的 policy 节同样受 schema 校验：未知字段、非正整数或布尔类型错误会让配置加载失败并明确报出字段位置。
 
@@ -386,7 +388,7 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 ```
 
 - 两端插件的所有绑定共用。每次自动模式启动时读取一次，不用重启；已经启动的任务按原窗口处理。不向远端同步配置文件。
-- 允许 0–20000 的整数，单位毫秒。省略文件或字段恢复 10000；0 表示直接后台。错误的 JSON 或无效的值会在登记前报 `INVALID_CONFIG`，修正文件即可。显式 `background: true` 不依赖该设置。
+- 允许 0–20000 的整数，单位毫秒。省略文件或字段恢复 10000；0 表示直接后台。设置文件必须是普通、非链接的 UTF-8 文件。链接、错误编码、无效 JSON 或越界值会在登记前报 `INVALID_CONFIG`，修正文件即可。显式 `background: true` 不依赖该设置。
 - 25 秒前台总预算和连接的 `commandTimeoutMs` 仍有效。若剩余时间不足，会缩短或跳过首屏等待，为回包和服务交接留出时间。这个设置不会修改命令执行上限 `executionTimeoutMs` 或单次观察上限 `remote_wait`。
 
 默认模式可复用当前 SSH 连接内的 Python 执行器，不额外监听端口。空闲 30 秒后本端释放通道，下次可能重新加载；已启动的后台命令不受影响。已有命令过滤、命令模板或并发占用时仍走单次执行。时间对照见[短命令延迟报告](ssh-latency.md)。

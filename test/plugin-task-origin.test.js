@@ -190,7 +190,9 @@ it('invalid global inline wait rejects before registration and never blocks expl
   await fixture(t, async ({ connect, home, remote }) => {
     const call = await connect('codex');
     const args = { command: 'true', intent: 'test' };
-    for (const raw of ['{', '[]', 'null', ...[-1, 20001, true, 1.1, '300', null].map(inlineWaitMs => JSON.stringify({ inlineWaitMs }))]) {
+    for (const raw of ['{', '[]', 'null', Buffer.concat([
+      Buffer.from('{"inlineWaitMs":1,"x":"'), Buffer.from([255]), Buffer.from('"}'),
+    ]), ...[-1, 20001, true, 1.1, '300', null].map(inlineWaitMs => JSON.stringify({ inlineWaitMs }))]) {
       await writeFile(join(home, '.ssh-mcp-settings.json'), raw);
       const error = await call('remote_bash', args, 'INVALID_CONFIG');
       assert.match(error.message, /inlineWaitMs/);

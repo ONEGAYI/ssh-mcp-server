@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readProjectFile } from "./workspace.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -28,13 +28,20 @@ export function parseGlobalSettings(raw?: string) {
   return { raw: data as Record<string, unknown>, config: { ...globalDefaults, ...parsed.data }, overrides: Object.keys(parsed.data) };
 }
 
-export async function readInlineWaitMs(): Promise<number> {
-  let raw: string;
-  try {
-    raw = await readFile(globalSettingsPath(), "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return DEFAULT_INLINE_WAIT_MS;
-    throw new RemoteAgentError("INVALID_CONFIG", "Cannot read ~/.ssh-mcp-settings.json. Check access or use background=true.");
+export async function readGlobalSettings() {
+  const path = globalSettingsPath();
+  let content: string | undefined;
+  try { content = await readProjectFile(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  return parseGlobalSettings(raw).config.inlineWaitMs;
+  return { path, content, ...parseGlobalSettings(content) };
+}
+
+export async function readInlineWaitMs(): Promise<number> {
+  try { return (await readGlobalSettings()).config.inlineWaitMs; }
+  catch (error) {
+    if (error instanceof RemoteAgentError && error.code === "INVALID_CONFIG") throw error;
+    throw new RemoteAgentError("INVALID_CONFIG", "Cannot read inlineWaitMs. Check ~/.ssh-mcp-settings.json is a readable, unlinked UTF-8 file or use background=true.");
+  }
 }

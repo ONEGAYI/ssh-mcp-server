@@ -19,7 +19,7 @@
 > **从 v4 升级**：先处理在途任务和传输，退出宿主并停用共用状态的旧 MCP、CLI 和等待服务，备份状态后统一更新。旧 Codex 项目请先预览迁移；新插件不会自动删除项目配置。
 
 - **联网安装**：在 ZCode 添加 Git 市场 `https://github.com/ONEGAYI/ssh-mcp-server.git`，安装 `ssh-mcp-server`。已添加过该市场的用户直接刷新并更新。插件从 GitHub Release 下载，不含 Node，宿主需能执行 `node`。
-- **Windows x64 离线安装**：下载 [v5.1.2 完整离线包](https://github.com/ONEGAYI/ssh-mcp-server/releases/download/v5.1.2/ssh-mcp-5.1.2-offline.zip)，内含便携 Node，无需系统 Node、Git 或访问公网。
+- **Windows x64 离线安装**：从[最新正式版](https://github.com/ONEGAYI/ssh-mcp-server/releases/latest)下载 `ssh-mcp-<版本>-offline.zip`，内含便携 Node，无需系统 Node、Git 或访问公网。
 
 ### ZCode
 
@@ -163,7 +163,7 @@ Linux 不需要安装 ZCode、Node.js 或手工部署本项目。首次远端操
 
 > 用 setup 帮我配置 SSH 远程开发。我还没有连接库，请帮我新建，以后其他项目也能复用。
 
-已有连接库时改成“用默认 SSH 连接库，列出服务器供我选择”。技能也可以管理多绑定、修改配额和搜索策略、开启远端规则与技能加载、迁移旧项目或排查连接。比如：“给这个项目再绑定一台仿真机，只给新绑定开启远端规则和技能。”
+已有连接库时改成“用默认 SSH 连接库，列出服务器供我选择”。技能也可以管理多绑定、修改本机配额和搜索策略、开启远端规则与技能加载、迁移旧项目或排查连接。比如：“给这个项目再绑定一台仿真机，只给新绑定开启远端规则和技能。”
 
 新建或管理连接库时，技能会先预览更改，再用本机脚本写入。默认记录只保存库路径。只用一次的私钥或 SSH agent 连接可以不建库。移除项目绑定不会删除外部连接库。
 

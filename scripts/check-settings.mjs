@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { parse } from 'yaml';
 import { z } from 'zod';
-import { pluginInputSchema } from '../build/core/setup-server.js';
+import { checkSettingsInput, pluginInputSchema } from '../build/core/setup-server.js';
 import { globalDefaults, globalPatchSchema } from '../build/config/inline-wait.js';
 import { policyPatchSchema, resolvePolicy } from '../build/config/policy.js';
 import { profileSchema, sessionStartDefaults, sessionStartSchema } from '../build/config/workspace.js';
@@ -28,6 +28,8 @@ const selectors = new Set(['action', 'revision', 'category', 'migration', 'setti
 // complete list, and a local authorization cannot be written by the agent.
 const special = new Set(['workspaceId', 'bindingName', 'localRoot', 'remoteRoot', 'localStateDir', 'remoteStateDir',
   'sshConfigFile', 'connectionName', 'host', 'port', 'username', 'privateKey', 'sshAgent', 'clients', 'codexIntegration']);
+
+const storedOnly = new Set(['policy.limits.remoteWorkspaceBytes', 'policy.retention.readTokenMs', 'policy.search.pageSizeBytes']);
 
 export function validateCatalog(host, rows) {
   const seen = new Map();
@@ -71,6 +73,7 @@ export function validateCatalog(host, rows) {
     assert.ok(canReset(key, scope), 'not resettable: ' + key);
     assert.notEqual(value, undefined, 'missing default: ' + key);
     assert.deepEqual(row.default, value, key);
+    assert.equal(row.support, storedOnly.has(key) ? 'stored_only' : 'runtime', key);
     assert.ok(row.effect?.trim(), 'missing effect: ' + key);
     const suffix = scope === 'global' ? '_global' : '';
     for (const op of ['inspect', 'update', 'reset']) {
@@ -124,6 +127,20 @@ export function validateExamples(guide) {
   const actions = new Set();
   for (const [, json] of guide.matchAll(/`{3}json\s+([\s\S]*?)`{3}/g)) {
     const request = z.strictObject(pluginInputSchema).parse(JSON.parse(json));
+    checkSettingsInput(request, 'codex');
+    if (['update', 'reset', 'update_global', 'reset_global'].includes(request.action)) {
+      assert.ok(request.revision?.trim(), request.action + ' example needs a revision');
+    }
+    if (request.action === 'update_global') assert.ok(Object.keys(request.global ?? {}).length, 'empty global patch');
+    if (request.action === 'update') {
+      const { action, bindingName, revision, ...patch } = request;
+      const fields = z.strictObject({
+        policy: policyPatchSchema.optional(), sessionStart: sessionStartSchema.optional(),
+        clients: pluginInputSchema.clients, directoryScope: pluginInputSchema.directoryScope, pythonPath: pluginInputSchema.pythonPath,
+      }).parse(patch);
+      const hasLeaf = obj => Object.values(obj).some(v => typeof v !== 'object' || Array.isArray(v) || hasLeaf(v));
+      assert.ok(hasLeaf(fields), 'empty binding patch');
+    }
     if (request.action === 'reset' || request.action === 'reset_global') {
       const scope = request.action === 'reset' ? 'binding' : 'global';
       assert.ok(canReset(request.setting, scope), 'invalid ' + scope + ' reset example: ' + request.setting);

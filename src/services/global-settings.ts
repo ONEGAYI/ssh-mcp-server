@@ -1,19 +1,12 @@
-import { readProjectFile } from "../config/workspace.js";
 import { canReset } from "../config/settings-catalog.js";
-import { globalDefaults, globalPatchSchema, globalSettingsPath, parseGlobalSettings } from "../config/inline-wait.js";
+import { globalDefaults, globalPatchSchema, readGlobalSettings } from "../config/inline-wait.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 import { revisionOf, writeAtomic } from "./workspace-setup.js";
 
 type Action = "inspect_global" | "update_global" | "reset_global";
 
 async function snapshot() {
-  const path = globalSettingsPath();
-  let content: string | undefined;
-  try { content = await readProjectFile(path); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  const { raw, config, overrides } = parseGlobalSettings(content);
+  const { path, content, raw, config, overrides } = await readGlobalSettings();
   const revision = revisionOf(JSON.stringify(["global", path, content ?? null]));
   return { path, content, raw, view: { scope: "global", config, overrides, revision, defaults: globalDefaults } };
 }

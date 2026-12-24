@@ -429,7 +429,7 @@ it('update changes only named fields and preserves everything else', async () =>
     assert.deepEqual(updated.changed, ['policy.search.scanBudgetBytes']);
     assert.equal(updated.policy.search.scanBudgetBytes, 1048576, 'response reports the effective policy after the change');
     assert.equal(updated.policy.limits.localWorkspaceBytes, 1073741824, 'unrelated stored policy survives');
-    assert.match(updated.effective, /never recalculated/, 'the result explains that retention changes are not retroactive');
+    assert.match(updated.effective, /never recalculated/, 'stored expiry timestamps are unchanged');
     const profile = JSON.parse(await readFile(configured.profilePath, 'utf8'));
     assert.equal(profile.policy.search.scanBudgetBytes, 1048576);
     assert.equal(profile.policy.limits.localWorkspaceBytes, 1073741824, 'only named policy leaves change');
