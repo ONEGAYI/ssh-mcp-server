@@ -406,6 +406,12 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
           observing, codexWakeEligible, registration);
         const inline = quickReceipt(record.jobId, selected.binding, quickResult);
         if (!inline || receipt.nextAction === "already_handled") return toolSuccess(receipt);
+        // The owner can recover and ack this job while its result frame is
+        // still in flight. Only a valid local receipt suppresses the page.
+        if (early && await runtime.tasks.isAcknowledged(record.jobId).catch(() => false)) {
+          return toolSuccess({ jobId: record.jobId, binding: selected.binding, state: "starting",
+            observing: false, nextAction: "already_handled" });
+        }
         if (!observing && receipt.nextAction !== "inspect_result") {
           inline.warning = registration.status === "failed"
             ? "INBOX_WRITE_FAILED: keep jobId; no handoff. Handle output, then remote_ack. Do not restart."

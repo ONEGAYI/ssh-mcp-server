@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
-import { createConnection } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 import { buildCodexCandidate } from '../scripts/build-codex-plugin.mjs';
 import { buildZcodePlugin } from '../scripts/build-zcode-plugin.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -85,11 +86,33 @@ test('native launcher uses the pinned MCP, never grants unpaired ownership, and 
       assert.match(await invoke('first'), /HOOK_PATH cold/);
       const first = await call('first');
       assert.notEqual(first.code, 'CODEX_HOOK_REQUIRED');
+      // This fixture deliberately fails discovery without an SSH round trip.
+      // Wait for lease publication, not for another command to warm the hook.
+      const { waitUntil } = await import('./fixtures/wait-service-observation.mjs');
+      await waitUntil(async () => {
+        const base = (await readdir(root)).find(p => p.startsWith('.ssh-mcp-hook-v1-'));
+        if (!base) return false;
+        const entry = (await readdir(join(root, base))).find(p => p.startsWith(host + '-'));
+        if (!entry) return false;
+        try { return JSON.parse(await readFile(join(root, base, entry, 'lease.json'), 'utf8')).host === host; }
+        catch { return false; }
+      });
       assert.match(await invoke('next'), /HOOK_PATH resident/);
       const reply = await call('next');
       assert.equal(reply.code, first.code);
       if (codex) {
         assert.equal((await call('next')).code, 'CODEX_CALL_SPENT');
+        // Codex counts decoded characters, not UTF-8 bytes. A large non-ASCII
+        // write must still reach the original Node registration path.
+        const write = { ...raw('large'), tool_name: 'mcp__ssh_mcp_workspace__remote_write',
+          tool_input: { text: '中'.repeat(3_000_000) } };
+        const large = promisify(execFile)(exe, args, { cwd, env, timeout: 5000, windowsHide: true });
+        large.child.stdin.on('error', () => {});
+        large.child.stdin.end(JSON.stringify(write));
+        const receipt = await large;
+        assert.match(receipt.stderr, /HOOK_PATH cold/);
+        assert.deepEqual(JSON.parse(receipt.stdout), {});
+        assert.equal((await call('large')).code, 'CODEX_IDENTITY_CONFLICT', 'paired to write, not bash');
         const both = await Promise.all([invoke('duplicate'), invoke('duplicate')]);
         assert.ok(both.every(x => /HOOK_PATH resident/.test(x)));
         assert.equal((await call('duplicate')).code, 'CODEX_CALL_SPENT');
@@ -112,6 +135,30 @@ test('native launcher uses the pinned MCP, never grants unpaired ownership, and 
       const path = join(dir, entry, 'lease.json');
       const original = await readFile(path, 'utf8');
       const lease = JSON.parse(original);
+      if (codex) {
+        for (const sent of [false, true]) {
+          const endpoint = '\\\\.\\pipe\\ssh-mcp-hook-' + randomUUID();
+          let peer;
+          const stalled = createServer(socket => {
+            peer = socket;
+            socket.on('error', () => {});
+            if (sent) socket.write(Buffer.alloc(32));
+          });
+          stalled.listen(endpoint);
+          await once(stalled, 'listening');
+          try {
+            await writeFile(path, JSON.stringify({ ...lease, endpoint, pid: process.pid }));
+            const id = 'stall-' + sent;
+            assert.match(await invoke(id), sent ? /HOOK_PATH unconfirmed/ : /HOOK_PATH cold/);
+            assert.ok(peer);
+            assert.equal((await call(id)).code, sent ? 'CODEX_HOOK_REQUIRED' : first.code);
+          } finally {
+            peer?.destroy();
+            stalled.close();
+            await writeFile(path, original);
+          }
+        }
+      }
       await writeFile(path, JSON.stringify({ ...lease, version: 'different' }));
       assert.match(await invoke('version'), /HOOK_PATH cold/);
       await writeFile(path, JSON.stringify({ ...lease, key: '00'.repeat(32) }));

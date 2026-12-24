@@ -65,7 +65,9 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
   close(): Promise<void>;
 } {
   const toolNames = new Set<string>();
-  let relay: Promise<undefined | (() => Promise<void>)> | undefined;
+  let openingRelay = false;
+  let closing = false;
+  let stopRelay: (() => Promise<void>) | undefined;
   const bash = "Persistent command. Default: up to 200 ms for inline results after launch, then background. Use background=true for long work. If exited, read inline output (remote_output for hasMore), then remote_ack after handling. "
     + "Otherwise keep jobId; observing=true means background tracking. Work or yield (end turn); never sleep, poll or restart an uncertain launch. "
     + (options.host === "zcode"
@@ -96,11 +98,17 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
           if (typeof __SSH_MCP_NATIVE_HOOK__ !== "undefined" && __SSH_MCP_NATIVE_HOOK__ && name === "remote_bash") {
             // Lazy: never touch a home for static tools or before a trusted
             // plugin request. The original Node hook remains the cold path.
-            relay ??= import("../services/resident-hook.js")
-              .then(({ startResidentHook }) => startResidentHook(options.host)).catch(() => undefined);
+            if (!openingRelay && !closing && !stopRelay) {
+              openingRelay = true;
+              void import("../services/resident-hook.js")
+                .then(({ startResidentHook }) => startResidentHook(options.host))
+                .then(stop => {
+                  if (closing) return stop?.();
+                  stopRelay = stop;
+                }).catch(() => undefined).finally(() => { openingRelay = false; });
+            }
           }
           const result = await handler(input, { ...extra, identity });
-          if (name === "remote_bash" && relay) await relay;
           if (name === "remote_bindings" && !result.isError) await identity.confirmBindings?.();
           return result;
         } catch (error) {
@@ -126,7 +134,7 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
     loadBindingConfig: options.loadBindingConfig ?? (binding => loadWorkspaceConfig(binding.profilePath, options.host, "plugin")),
   });
   return { toolNames, async close() {
-    await (await relay)?.();
-    await workspace.close();
+    closing = true;
+    await Promise.all([workspace.close(), stopRelay?.()]);
   } };
 }

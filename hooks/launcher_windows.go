@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -128,7 +129,7 @@ func metadata(host string, data []byte) []byte {
 	return body
 }
 
-func tryResident(host, exe string, body []byte) string {
+func tryResident(host, exe string, body []byte, gate *atomic.Bool) string {
 	home := os.Getenv("USERPROFILE")
 	if !filepath.IsAbs(home) {
 		return "cold"
@@ -188,6 +189,11 @@ func tryResident(host, exe string, body []byte) string {
 		mac.Write(nonce[:])
 		mac.Write(body)
 		frame := append([]byte(hex.EncodeToString(mac.Sum(nil))+" "), body...)
+		// Either the timeout handed this call to Node or this pipe owns
+		// the only send. A late challenge must never cause a second send.
+		if !gate.CompareAndSwap(false, true) {
+			return "cold"
+		}
 		if _, err := pipe.Write(append(frame, '\n')); err != nil {
 			return "unconfirmed"
 		}
@@ -219,21 +225,32 @@ func main() {
 		max *= 8
 	}
 	raw, err := io.ReadAll(io.LimitReader(os.Stdin, max+1))
-	if err != nil || int64(len(raw)) > max {
+	if err != nil {
 		return
 	}
+	// This is a byte budget for the fast path only. In particular, the
+	// original Codex handler limits decoded UTF-16 units, not UTF-8 bytes.
+	overflow := int64(len(raw)) > max
 	exe, err := os.Executable()
 	if err != nil {
 		return
 	}
 	route := "cold"
-	if body := metadata(host, raw); body != nil {
-		deadline := time.AfterFunc(2*time.Second, func() {
-			os.Stderr.WriteString("SSH MCP: PreToolUse result unavailable.\n")
-			os.Exit(0)
-		})
-		route = tryResident(host, exe, body)
-		deadline.Stop()
+	var body []byte
+	if !overflow {
+		body = metadata(host, raw)
+	}
+	if body != nil {
+		var gate atomic.Bool
+		result := make(chan string, 1)
+		go func() { result <- tryResident(host, exe, body, &gate) }()
+		select {
+		case route = <-result:
+		case <-time.After(2 * time.Second):
+			if !gate.CompareAndSwap(false, true) {
+				route = "unconfirmed"
+			}
+		}
 	}
 	if os.Getenv("SSH_MCP_PERF_TRACE") == "1" {
 		os.Stderr.WriteString("HOOK_PATH " + route + "\n")
@@ -245,7 +262,7 @@ func main() {
 			args = []string{filepath.Join(cli, "..", "..", "hooks", "entry.mjs"), "pre-tool-use"}
 		}
 		cmd := exec.Command("node", args...)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(raw), os.Stdout, os.Stderr
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = io.MultiReader(bytes.NewReader(raw), os.Stdin), os.Stdout, os.Stderr
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		if cmd.Run() != nil {
 			os.Stderr.WriteString("SSH MCP: PreToolUse registration unavailable.\n")

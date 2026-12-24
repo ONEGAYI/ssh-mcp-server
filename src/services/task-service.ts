@@ -428,17 +428,30 @@ export class TaskService {
       }
       if (matches && !await matches(record)) return;
       try {
-        const ack = JSON.parse(await readFile(join(this.taskPath(jobId), "ack.json"), "utf8"));
-        if (ack.jobId !== jobId || typeof ack.acknowledgedAt !== "string") throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid result acknowledgement");
-        acknowledgements?.set(jobId, true);
-      } catch (error) {
-        if (!isMissing(error)) issues.push({ jobId, code: "INVALID_ACKNOWLEDGEMENT" });
+        const handled = await this.isAcknowledged(jobId);
+        acknowledgements?.set(jobId, handled);
+        if (!handled) return record;
+      } catch {
+        issues.push({ jobId, code: "INVALID_ACKNOWLEDGEMENT" });
         acknowledgements?.set(jobId, false);
         return record;
       }
     });
     return records.filter((record): record is T => record !== undefined)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async isAcknowledged(jobId: string): Promise<boolean> {
+    try {
+      const ack = JSON.parse(await readFile(join(this.taskPath(jobId), "ack.json"), "utf8"));
+      if (ack?.jobId !== jobId || typeof ack.acknowledgedAt !== "string") {
+        throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid result acknowledgement");
+      }
+      return true;
+    } catch (error) {
+      if (isMissing(error)) return false;
+      throw error;
+    }
   }
 
   async acknowledge(jobId: string, sessionId: string, signal?: AbortSignal, origin?: TaskOrigin): Promise<void> {

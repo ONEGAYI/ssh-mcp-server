@@ -89,6 +89,56 @@ async function fixture(t, run, { useClient = false } = {}) {
 const start = (call, command = 'sleep 60') => call('remote_bash', { intent: 'run', command });
 const ids = ({ tasks }) => tasks.map(task => task.jobId).sort();
 
+it('a slow relay cannot hold back the jobId or shutdown and a late lease is cleaned up', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const fs = (await import('node:fs/promises')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const pending = Promise.withResolvers(), resume = Promise.withResolvers();
+  const write = fs.writeFile;
+  const block = t.mock.method(fs, 'writeFile', async (file, ...args) => {
+    if (String(file).endsWith('lease.json') && String(file).includes('.ssh-mcp-hook-v1-')) {
+      pending.resolve(file);
+      await resume.promise;
+    }
+    return write(file, ...args);
+  });
+  syncBuiltinESMExports();
+  globalThis.__SSH_MCP_NATIVE_HOOK__ = true;
+  try {
+    await fixture(t, async ({ connect }) => {
+      const call = await connect('codex');
+      const operation = start(call);
+      const within = (promise, label) => {
+        let timer;
+        return Promise.race([promise, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Error(label)), 2500);
+        })]).finally(() => clearTimeout(timer));
+      };
+      let file;
+      try {
+        file = await within(pending.promise, 'relay did not start');
+        assert.ok((await within(operation, 'jobId blocked on lease')).jobId);
+        await within(call.close(), 'shutdown blocked on lease');
+      } catch (error) {
+        file = undefined;
+        throw error;
+      } finally {
+        resume.resolve();
+        await operation;
+        if (file) await waitUntil(async () => {
+          try { await fs.stat(join(file, '..')); return false; }
+          catch (error) { return error.code === 'ENOENT'; }
+        });
+      }
+    });
+  } finally {
+    delete globalThis.__SSH_MCP_NATIVE_HOOK__;
+    block.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 it('v5 chooses the inline window by default and background wins over the legacy quick hint', async t => {
   await fixture(t, async ({ connect, remote }) => {
     for (const host of ['codex', 'zcode', 'legacy']) {
@@ -202,6 +252,40 @@ it('a matching launch hands off before the quick result and survives loss of the
     assert.equal((await response).jobId, jobId);
     assert.equal((await record(jobId)).dispatchGuarded, true);
     assert.deepEqual(remote.actions(), ['task_register', 'task_start']);
+  });
+});
+
+it('a late first page does not redeliver a result already handled in the same session', async t => {
+  await fixture(t, async ({ connect, remote, stateDir }) => {
+    const service = new WaitService({ stateDir, processStartTime: 'test:late-page',
+      observation: observationOptions(runtimeFactory(remote).createRuntime) });
+    const call = await connect('codex');
+    const send = remote.call;
+    const handoff = Promise.withResolvers();
+    t.mock.method(WaitServiceClient.prototype, 'registerTask', async () => {
+      handoff.resolve();
+      return { observing: true, status: 'observing' };
+    });
+    remote.call = async (action, args, options) => {
+      const reply = await send(action, args, options);
+      if (action !== 'task_start') return reply;
+      options.onLaunched();
+      await handoff.promise;
+      const { jobId } = args;
+      remote.complete(jobId);
+      assert.equal((await call('remote_ack', { jobId })).acknowledged, true);
+      const stdout = { data: 'b2s=', startOffset: 0, nextOffset: 2, totalBytes: 2, hasMore: false };
+      const stderr = { data: '', startOffset: 0, nextOffset: 0, totalBytes: 0, hasMore: false };
+      return { ...remote.tasks.get(jobId), output: { jobId, state: 'exited', terminal: true, stdout, stderr } };
+    };
+    try {
+      await service.start();
+      const result = await start(call, 'echo ok');
+      assert.equal(result.nextAction, 'already_handled');
+      assert.equal(result.stdout, undefined);
+      assert.equal(result.observing, false);
+      assert.equal(remote.actions().filter(action => action === 'task_start').length, 1);
+    } finally { await service.stop({ force: true }); }
   });
 });
 
