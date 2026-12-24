@@ -2,6 +2,28 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.1.5] - 2026-12-24
+
+Codex 和 ZCode 默认等候命令首屏最多 10 秒，省去短任务额外的等待和取日志调用。两个插件都可通过内置 `setup` 技能用自然语言管理设置。[功能与审查修复 #122](https://github.com/ONEGAYI/ssh-mcp-server/pull/122)
+
+### 直接告诉 Agent 要做什么
+
+- 问“SSH MCP 哪些可以配置？”先看八类菜单。选定一类再看详细选项，后台不会连接服务器。
+- 说“把命令转后台前的等待时间改成 5 秒”，两端共用，下次调用生效。也可以让 Agent 恢复默认，或只重置某个项目的一项搜索规则。
+- 服务器身份、认证、扩大访问范围、迁移和通知授权仍有专门的确认流程。独立 setup 和旧工作区入口保持原有协议。
+
+### 任务等待
+
+- `remote_bash` 提前完成就返回退出码及首屏输出；未完成仍用原 `jobId` 在后台继续，不重复派发。已知长任务传 `background: true`，跳过窗口。
+- 用户级 `inlineWaitMs` 默认 10000，可设 0–20000 毫秒，0 直接后台。受前台和 SSH 剩余预算限制，不改变 `executionTimeoutMs`。处理完结果再 `remote_ack`。
+
+### 配置校验
+
+- 构建自动检查配置目录、约束、默认值、写入示例和技能引用；`npm run check:settings` 在隔离环境核对配置读写、恢复与等待时间的实际生效值。
+- 命令与配置工具共用严格的文件校验。仅保存的配置（远端配额、读取凭据期限、搜索页大小）不再显示为执行选项。已有绑定若缩短清理期限，插件拒绝整次修改，避免提前删除旧记录；恢复默认也受此保护。
+
+> **升级提示**：先排空在途任务与传输，停用共用状态目录的旧插件、MCP、CLI 和等待服务，备份后统一更新。重启宿主并新开会话，核对钩子信任。真实桌面通知和 CentOS 7 仍待[现场验收](https://github.com/ONEGAYI/ssh-mcp-server/issues/98)。
+
 ## [5.1.4] - 2026-12-24
 
 Codex 和 ZCode 插件默认直接返回短命令结果，长任务可显式转到后台。[功能与审查修复 #119](https://github.com/ONEGAYI/ssh-mcp-server/pull/119) · [发布准备 #120](https://github.com/ONEGAYI/ssh-mcp-server/pull/120) · [下载 v5.1.4 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.4)
