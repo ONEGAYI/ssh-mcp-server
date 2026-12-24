@@ -34,4 +34,7 @@ if (process.platform !== "win32") {
   console.log("Skipping chmod on Windows");
 }
 
+// Fail source and distribution builds alike if either setup skill drifts.
+const { checkSettings } = await import("./check-settings.mjs");
+await checkSettings();
 console.log("Build complete!");

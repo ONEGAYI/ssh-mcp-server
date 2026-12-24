@@ -17,7 +17,10 @@ export function assertPluginDirectory(tools, t, host) {
     assert.deepEqual(tool.annotations, previous.annotations);
     const expected = constraints(previous.inputSchema);
     if (previous.name === 'remote_setup') {
-      expected.properties.action.enum.push('migrate_codex');
+      expected.properties.action.enum.push('migrate_codex', 'catalog', 'inspect_global', 'update_global', 'reset_global', 'reset');
+      expected.properties.category = { type: 'string', enum: ['global', 'connections', 'workspace', 'search', 'storage', 'session', 'wake', 'maintenance'] };
+      expected.properties.global = { type: 'object', properties: { inlineWaitMs: { type: 'integer', minimum: 0, maximum: 20000 } }, additionalProperties: false };
+      expected.properties.setting = { type: 'string', minLength: 1 };
       expected.properties.migration = { type: 'string', enum: ['apply', 'rollback'] };
     }
     if (previous.name === 'remote_bash') {

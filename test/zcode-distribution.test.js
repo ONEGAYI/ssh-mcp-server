@@ -70,7 +70,7 @@ test('the prebuilt ZCode plugin is standalone, movable and needs neither npm nor
   assert.doesNotMatch(skill, /npm (install|ci|run build)|缺少 build/);
   assert.match(skill, /remote_setup/);
   const links = [...skill.matchAll(/\]\((references\/[^)]+\.md)\)/g)].map(m => m[1]);
-  assert.deepEqual(links.sort(), ['advanced', 'connections', 'migration', 'session-context', 'troubleshooting', 'workspace']
+  assert.deepEqual(links.sort(), ['advanced', 'connections', 'migration', 'session-context', 'settings', 'troubleshooting', 'workspace']
     .map(name => 'references/' + name + '.md'));
   for (const link of links) assert.ok(paths.includes('plugin-skills/setup/' + link), link);
   assert.ok(!paths.includes('plugin-skills/setup/development.md'));

@@ -11,6 +11,9 @@ import { codexWakeStatus } from "../services/codex-wake.js";
 import { checkIntegrationPath, migrateZcodeProject, setupWorkspaceIntegration, removeWorkspaceBinding, revisionOf, writeAtomic } from "../services/workspace-setup.js";
 import { checkProjectRoot, readProjectFile, bindingNamePattern, profileSchema, clientsSchema, sessionStartSchema, sessionStartDefaults } from "../config/workspace.js";
 import { pluginPolicySectionSchema, policyPatchSchema, policySectionSchema, resolvePolicy, StoredPolicy } from "../config/policy.js";
+import { categoryIds, settingsCatalog, canReset } from "../config/settings-catalog.js";
+import { globalPatchSchema } from "../config/inline-wait.js";
+import { manageGlobalSettings } from "../services/global-settings.js";
 import { SERVER_CONFIG } from "../config/server.js";
 import { migrateCodexProject } from "../services/codex-migration.js";
 import type { ToolRegistrar } from "./workspace-tools.js";
@@ -39,9 +42,12 @@ const inputSchema = {
   localStateDir: optionalPath.describe("Absolute local state directory; defaults to private user state."),
 };
 // The independent v4 --setup entry keeps its published schema.
-const pluginInputSchema = { ...inputSchema,
+export const pluginInputSchema = { ...inputSchema,
   policy: pluginPolicySectionSchema.optional(),
-  action: z.enum([...inputSchema.action.unwrap().options, "migrate_codex"]).optional(),
+  action: z.enum([...inputSchema.action.unwrap().options, "migrate_codex", "catalog", "inspect_global", "update_global", "reset_global", "reset"]).optional(),
+  category: z.enum(categoryIds).optional(),
+  global: globalPatchSchema.optional(),
+  setting: z.string().min(1).optional(),
   migration: z.enum(["apply", "rollback"]).optional(),
 };
 const setupSchema = z.object(pluginInputSchema);
@@ -157,6 +163,47 @@ async function inspectFromTool(input: SetupInput, host?: PluginHost) {
   };
 }
 
+// Only the plugin exposes these actions. Reject mixed requests before any
+// configure/update/remove dispatch; a typo must not create or change a binding.
+const settingActions = {
+  catalog: ["category"],
+  inspect_global: [],
+  update_global: ["revision", "global"],
+  reset_global: ["revision", "setting"],
+  reset: ["bindingName", "revision", "setting"],
+} as const;
+
+function checkSettingsInput(input: SetupInput, host?: PluginHost) {
+  const action = input.action ?? "configure";
+  const fields = Object.keys(input);
+  if (Object.hasOwn(settingActions, action)) {
+    const allowed: readonly string[] = settingActions[action as keyof typeof settingActions];
+    if (host && fields.every(k => k === "action" || k === "localRoot" || allowed.includes(k))) return;
+  } else if (!fields.some(k => ["category", "global", "setting"].includes(k))) return;
+  throw new RemoteAgentError("SETUP_INVALID_SETTING", "Do not mix global, catalog and binding operations. Inspect one scope at a time.");
+}
+
+// Remove only a known override, never user-supplied arbitrary JSON paths.
+function resetPreference(profile: Record<string, unknown>, setting: string | undefined) {
+  if (!setting || !canReset(setting, "binding")) {
+    throw new RemoteAgentError("SETUP_INVALID_SETTING", "Choose one resettable binding key from catalog; clients needs an explicit full list.");
+  }
+  const parts = setting.split(".");
+  function drop(parent: Record<string, unknown>, depth: number): boolean {
+    const key = parts[depth];
+    if (!Object.hasOwn(parent, key)) return false;
+    if (depth + 1 === parts.length) delete parent[key];
+    else {
+      const child = { ...parent[key] as Record<string, unknown> };
+      if (!drop(child, depth + 1)) return false;
+      if (Object.keys(child).length) parent[key] = child;
+      else delete parent[key];
+    }
+    return true;
+  }
+  return drop(profile, 0) ? [setting] : [];
+}
+
 async function updateFromTool(input: SetupInput, host?: PluginHost) {
   checkBindingName(input);
   if (!input.localRoot) return askLocalRoot;
@@ -176,9 +223,8 @@ async function updateFromTool(input: SetupInput, host?: PluginHost) {
     throw new RemoteAgentError("SETUP_INVALID_PATH", "pythonPath must be an absolute POSIX path without NUL");
   }
   const patch = parsePolicyPatch(input.policy);
-  const changed: string[] = [];
-  // Mutate a copy of the parsed JSON so unnamed fields and key order survive byte-for-byte.
   const updated: Record<string, unknown> = { ...raw };
+  const changed = input.action === "reset" ? resetPreference(updated, input.setting) : [];
   const previous = profileSchema.parse(raw);
   const previousClients = previous.clients ?? ["zcode" as const];
   if (input.clients !== undefined) {
@@ -241,7 +287,7 @@ async function updateFromTool(input: SetupInput, host?: PluginHost) {
   if (!finalCheck.success) {
     throw new RemoteAgentError("SETUP_INVALID_POLICY", `The update would produce an invalid profile (${firstIssue(finalCheck.error)}); nothing was written`);
   }
-  const next = JSON.stringify(updated, null, 2) + "\n";
+  const next = input.action === "reset" && !changed.length ? content : JSON.stringify(updated, null, 2) + "\n";
   const integrationProfile = { ...finalCheck.data, localRoot: dirname(profilePath), profilePath, previousClients,
     // Only an explicit standalone clients update manages project-level Codex entries.
     preserveCodexProject: Boolean(host) || !input.clients || previous.codexIntegration === "plugin" };
@@ -365,10 +411,13 @@ async function listConnectionsFromTool(input: SetupInput, defaultSshConfigFile?:
 /** Single entry the MCP tool calls; dispatches on the optional action field. */
 export async function setupFromTool(input: SetupInput, defaultSshConfigFile?: string, defaultsPath: string = setupDefaultsPath(), host?: PluginHost) {
   const action = input.action ?? "configure";
+  checkSettingsInput(input, host);
+  if (action === "catalog" && host) return settingsCatalog(host, input.category);
+  if (action === "inspect_global" || action === "update_global" || action === "reset_global") return manageGlobalSettings(action, input);
   if (input.migration && action !== "migrate_codex") throw new RemoteAgentError("SETUP_CONFLICT", "migration requires migrate_codex");
   if (action === "list_connections") return listConnectionsFromTool(input, defaultSshConfigFile, defaultsPath);
   if (action === "inspect") return inspectFromTool(input, host);
-  if (action === "update") return updateFromTool(input, host);
+  if (action === "update" || action === "reset") return updateFromTool(input, host);
   if (action === "remove") return removeFromTool(input, host);
   if (action === "migrate_zcode") return migrateZcodeFromTool(input);
   if (action === "migrate_codex") {

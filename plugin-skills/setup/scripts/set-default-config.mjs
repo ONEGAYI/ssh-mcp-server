@@ -11,10 +11,11 @@ const defaultsPath = process.env.SSH_MCP_SETUP_DEFAULTS || join(homedir(), ".ssh
 const args = process.argv.slice(2);
 const say = value => { console.log(JSON.stringify(value)); };
 const fail = message => { say({ ok: false, error: message }); process.exitCode = 1; };
-const usage = "Usage: node set-default-config.mjs <absolute-ssh-config-path> | --show";
+const usage = "Usage: node set-default-config.mjs <absolute-ssh-config-path> | --show | --reset <observed-path>";
 
 const main = async () => {
-  if (args.length > 1) return fail(usage);
+  const reset = args[0] === "--reset";
+  if (reset ? args.length !== 2 : args.length !== 1) return fail(usage);
   let original, saved;
   try {
     original = await readFile(defaultsPath, "utf8");
@@ -31,9 +32,11 @@ const main = async () => {
     say({ ok: true, defaultsPath, sshConfigFile: saved?.sshConfigFile ?? null });
     return;
   }
-  if (!isAbsolute(args[0] ?? "")) return fail(usage);
+  const library = args[reset ? 1 : 0];
+  if (!isAbsolute(library)) return fail(usage);
+  if (reset && saved?.sshConfigFile !== library) return fail("Saved path changed. Check --show again.");
   const target = resolve(defaultsPath);
-  if (target === resolve(args[0])) return fail("Use separate files for defaults and the SSH library.");
+  if (target === resolve(library)) return fail("Use separate files for defaults and the SSH library.");
   let CommandLineParser, writeAtomic;
   try {
     ({ writeAtomic } = await import(new URL("../../../build/services/workspace-setup.js", import.meta.url)));
@@ -42,6 +45,11 @@ const main = async () => {
     return fail(`Plugin files are unavailable; reinstall the prebuilt plugin or build the developer checkout (${error.code ?? error.message})`);
   }
   try {
+    if (reset) {
+      await writeAtomic(target, "{}\n", original);
+      say({ ok: true, defaultsPath, sshConfigFile: null });
+      return;
+    }
     // Same acceptance test as the setup MCP's connection listing, including
     // upstream's array library format, so what saves here is usable there.
     const configs = CommandLineParser.parseArgs(["--config-file", args[0]]).configs;

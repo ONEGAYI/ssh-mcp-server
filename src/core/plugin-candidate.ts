@@ -47,7 +47,7 @@ function compactSchema(schema: z.ZodRawShape | z.ZodObject<any>) {
 }
 
 const descriptions: Record<string, string> = {
-  remote_setup: "Manage SSH bindings in the current project only (omit localRoot); no SSH. Creation defaults to this host; clients is a full list. New Codex access uses plugin hooks, not project files. Ask for remote directories and connection choices, never passwords or key contents. Inspect before update/remove; remove and migrate_zcode need explicit approval. migrate_codex previews one project binding (bindingName, omit if unnamed); only with explicit approval pass migration=apply or rollback plus the current preview revision. A new target needs a new bindingName.",
+  remote_setup: "No SSH. catalog lists settings by category. For user preferences inspect_global before update_global/reset_global. For current project bindings omit localRoot; creation defaults to this host, clients is a full list. Ask for remote directories and connection choices, never passwords or key contents. Inspect before update/reset/remove; reset one setting by key. remove and migrate_zcode need explicit approval. migrate_codex previews one project binding (bindingName, omit if unnamed); only with explicit approval pass migration=apply or rollback plus the current preview revision. A new target needs a new bindingName.",
   remote_service: "Local diagnostics: status is a service snapshot, not a task receipt. Idle shutdown is normal. list is scoped to this conversation and binding. Do not poll.",
   remote_wait: "Observe once for a blocking dependency or uncertain start (<=10s). Never poll, even via status/pending.",
   remote_pending: "Recover unacknowledged tasks offline. Page by nextOffset. Do not poll.",

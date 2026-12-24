@@ -12,9 +12,9 @@
 
 先确认插件已启用，`remote_setup`、`remote_bindings` 和四个插件钩子（含 `PreToolUse`、`Stop`）均可用，且 `remote_bindings` 能发现目标。项目仍依赖旧接入时，不要先删配置。旧版 setup 写入的 `ssh-workspace-*` 服务或 `recovery.js`、`session-start.js` 钩子可能重复执行。
 
-1. 调 `remote_setup({"action":"migrate_zcode","localRoot":"D:/RemoteWork/chip"})`。不带 revision 只预览项目 `.zcode/config.json`，不写文件、不连 SSH。
+1. 调 `remote_setup({"action":"migrate_zcode"})`。不带 revision 只预览项目 `.zcode/config.json`，不写文件、不连 SSH。
 2. 分别说明 `wouldRemove`、`conflicts`、`kept`。没有可移除项就结束；不要根据同名前缀自行判定归属。
-3. 用户确认清理后，用同一 `action` 和 `localRoot` 加本次**迁移预览**的 `revision` 再调用。若冲突，重新预览并核对变化。不要拿绑定 inspect 的 revision 代替。
+3. 用户确认清理后，用同一项目的 `action` 加本次**迁移预览**的 `revision` 再调用。若冲突，重新预览并核对变化。不要拿绑定 inspect 的 revision 代替。
 4. 核对 `removed`，重新预览并新开会话验证。保留空节点、外来或冲突条目、绑定、SSH 配置、任务与传输状态、Codex 和 AGY 文件。这个动作不解绑。
 
 没有 MCP 时的手工预览：`node "<离线包根>/scripts/setup-workspace.mjs" --zcode-migration --local-root "<项目绝对路径>"`。确认后加 `--revision <本次值>` 即执行，`--apply` 可选，勿把带 revision 的命令当预览。

@@ -4,6 +4,16 @@
 
 这是 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 维护的 fork，基于 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server)。本文介绍本 fork 的离线包、ZCode 插件与 MCP 引导接入；上游 npm 发行版不代表包含这些新增能力。
 
+## 用自然语言改设置
+
+安装新版 Codex 或 ZCode 插件后，直接问 “**SSH MCP 有哪些设置**？”。内置 `setup` 技能会先列分类，不需要先连服务器。你可以接着说：
+
+- “我现在默认等多久才转后台？” → 查看当前值，不改配置。
+- “改成 5 秒。” → 修改本机两个插件共用的偏好，回读核对。下次调用生效。
+- “只把 lab 的搜索忽略规则恢复默认。” → 只移除 lab 的这一项覆盖，保留其他配置。
+
+换服务器、扩大访问范围、解绑和通知授权有单独的确认要求。见[配置范围与操作](docs/design/usage.md#settings-menu)。
+
 ## 选择插件
 
 > **从 v4 升级**：先处理在途任务和传输，退出宿主并停用共用状态的旧 MCP、CLI 和等待服务，备份状态后统一更新。旧 Codex 项目请先预览迁移；新插件不会自动删除项目配置。
@@ -287,7 +297,7 @@ ZCode / Codex 插件的 `remote_search`（搜内容）与 `remote_find`（找文
 - 返回 `exited`：直接看退出码和输出，空流省略。仅在 `hasMore: true` 时按该流的 `nextOffset` 续读。处理后再 `remote_ack`，不必先查状态。
 - 返回 `starting`：同一任务继续在后台运行，保留 `jobId`，不要重发。构建、长测试等用 `remote_bash({ "intent": "构建工程", "command": "make build", "background": true })` 跳过等待。
 
-**全局调整等待时间**：在本机用户目录的 `~/.ssh-mcp-settings.json` 中设置 `inlineWaitMs`。例如希望最多等待 5 秒：
+**全局调整等待时间**：直接告诉 Agent“把 SSH MCP 默认等待时间改为 5 秒”，或在本机用户目录的 `~/.ssh-mcp-settings.json` 中设置 `inlineWaitMs`。例如希望最多等待 5 秒：
 
 ```json
 { "inlineWaitMs": 5000 }

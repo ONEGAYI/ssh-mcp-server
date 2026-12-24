@@ -60,6 +60,7 @@ test('one installed-root Codex entry serves static tools in either era and fails
         assert.match(help.content[0].text, /Codex/);
         assert.match((await invoke('remote_setup')).content[0].text, /needs_input/);
         assert.equal((await invoke('remote_bindings')).isError, true);
+        assert.equal((await call('tools/call', { name: 'remote_setup', arguments: { action: 'inspect_global' } })).isError, true);
         assert.equal((await call('tools/call', { name: 'remote_service', arguments: { action: 'status' } })).isError, true);
       } finally {
         await wire.close();

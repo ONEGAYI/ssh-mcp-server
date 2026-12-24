@@ -9,6 +9,22 @@ Windows 上的 ZCode 和 Codex 各安装一个插件，使用同一套远端文�
 - Linux 无需访问外网、安装 Node.js 或拥有 root 权限。辅助 Python 文件通过现有 SSH 上传，以内容摘要区分版本。
 - 不支持仅有交互式 shell transport 的连接；配置须使用 exec。原版 SSH 配置中的认证、代理与命令限制继续复用。
 
+<a id="settings-menu"></a>
+
+## 让 Agent 查看和调整设置
+
+在 Codex 或 ZCode 的项目会话中问“SSH MCP 哪些可以配置？”。内置的 `setup` 技能按全局偏好、服务器连接、项目与绑定、搜索、存储与清理、会话上下文、通知与唤醒、维护与迁移分类。可以直接说“把 lab 的搜索时间改为 5 秒”，不必先看菜单。若问的是“把命令转后台前的等待改为 5 秒”，则影响当前用户的两个插件，不限于 lab。
+
+| 需求 | 插件 `remote_setup` 操作 | 生效和边界 |
+|---|---|---|
+| 看分类或可选项 | `catalog`，可选 `category` | 只读，不要求先绑定，不读连接库 |
+| 命令等待偏好 | `inspect_global` → `update_global` 或 `reset_global` | 用刚查到的全局版本写入并回读；不是单条命令的执行时限 |
+| 项目设置 | `inspect` → `update` 或 `reset` → `inspect` | 使用目标绑定的版本，`reset` 仅移除 `setting` 指定的一项覆盖 |
+| 默认连接库 | 技能脚本查看、设置或忘记路径 | 不删除库、不切换已有项目 |
+| 身份与权限 | 新绑定、迁移或本人授权 | 不用普通重置修改服务器、认证或宿主授权 |
+
+有多个绑定时请指出目标。若其他进程已经修改配置，先重新查看再决定如何处理。独立 `--setup` 和旧工作区沿用原有接口。
+
 ## 配置一个工作区
 
 ### ZCode 插件（推荐主流程）
@@ -363,7 +379,7 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 
 #### 全局首屏等待窗口
 
-如果经常需要额外调用 `remote_wait` 和 `remote_output` 才能看到几秒内完成的命令，可以在本机用户目录创建 `~/.ssh-mcp-settings.json`（Windows 为 `%USERPROFILE%/.ssh-mcp-settings.json`）。例如要将窗口改为 15 秒：
+直接告诉 Agent“把 SSH MCP 的默认命令等待改为 15 秒”即可。手工设置时，在本机用户目录创建 `~/.ssh-mcp-settings.json`（Windows 为 `%USERPROFILE%/.ssh-mcp-settings.json`）。例如要将窗口改为 15 秒：
 
 ```json
 { "inlineWaitMs": 15000 }
