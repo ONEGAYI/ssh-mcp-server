@@ -98,17 +98,17 @@ def space_limit(root):
     return _configured_limit(root) or DEFAULT_SPACE_LIMIT_BYTES
 
 
-def measure_state_bytes(root):
+def measure_state_bytes(root, tracked=None):
     """Recursive size of the state root, excluding the ledger directory.
 
     The ledger's own files are the accounting instrument; counting them would
     make every reservation change the measurement itself (self-referential
     churn) and their size is a bounded, negligible constant.
     """
-    return _measure_directories([str(root)], str(root))
+    return _measure_directories([str(root)], str(root), tracked)
 
 
-def _measure_directories(pending, base=None):
+def _measure_directories(pending, base=None, tracked=None):
     # One iterator per lane. Only the top-level walk can fan out; the
     # workspace lock remains held until all lanes have completed.
     total = 0
@@ -127,31 +127,33 @@ def _measure_directories(pending, base=None):
                             info = entry.stat(follow_symlinks=False)
                             if stat_module.S_ISREG(info.st_mode):
                                 total += info.st_size
+                                if tracked and entry.path in tracked:
+                                    tracked[entry.path] = info.st_size
                     except OSError:
                         continue  # A concurrent cleanup can remove a file.
         except OSError:
             continue  # Match os.walk on disappearing or unreadable directories.
         if base is not None and len(pending) >= 64:
-            return total + _measure_wide_tree(pending)
+            return total + _measure_wide_tree(pending, tracked)
     return total
 
 
-def _measure_wide_tree(pending):
+def _measure_wide_tree(pending, tracked):
     # Measure eight subtrees once. Thread startup and the GIL cost more than
     # they save on a fast local disk, but metadata I/O can dominate on mounts.
     started = time.monotonic()
-    sample = _measure_directories([pending.pop() for _ in range(8)])
+    sample = _measure_directories([pending.pop() for _ in range(8)], tracked=tracked)
     if time.monotonic() - started >= 0.008:
         from concurrent.futures import ThreadPoolExecutor
         try:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 # Four private stacks, not one queued future per historical job.
                 lanes = [pending[i::4] for i in range(4)]
-                return sample + sum(pool.map(_measure_directories, lanes))
+                return sample + sum(pool.map(lambda lane: _measure_directories(lane, tracked=tracked), lanes))
         except (RuntimeError, OSError):
             # E.g. the remote user's thread limit. No partial counts escape.
             pass
-    return sample + _measure_directories(pending)
+    return sample + _measure_directories(pending, tracked=tracked)
 
 
 def empty_ledger():
@@ -189,8 +191,13 @@ def _sums(root, ledger, window=None):
         if window.get('remaining'):
             window['remaining'] = 0
             atomic_json(ledger_directory(root) / 'log-window.json', window)
-    outstanding = _outstanding_logs(root, window)
-    state_bytes = measure_state_bytes(root)
+    # Credit and usage must use the very same stat, not two observations
+    # separated by a potentially slow scan while workers keep writing.
+    paths = _active_log_paths(root, window)
+    tracked = {path: 0 for pair in paths.values() for path in pair}
+    state_bytes = measure_state_bytes(root, tracked) if tracked else measure_state_bytes(root)
+    outstanding = sum(max(0, window['grants'][job]['end'] - sum(tracked[p] for p in pair))
+                      for job, pair in paths.items())
     temp_bytes = sum(entry.get('bytes', 0) for entry in ledger['resources'].values())
     reserved_bytes = outstanding + sum(entry.get('bytes', 0) for entry in ledger['reservations'].values())
     return {'stateBytes': state_bytes, 'tempBytes': temp_bytes, 'reservedBytes': reserved_bytes,
@@ -222,11 +229,9 @@ def _log_window(root):
     return {'remaining': 0, 'grants': {}}
 
 
-def _outstanding_logs(root, window):
-    """Count only unspent bytes. Called under the ledger lock before a walk.
-    A worker cannot obtain another grant while this snapshot is being taken.
-    """
-    total = 0
+def _active_log_paths(root, window):
+    """Find live holders before walking. The ledger lock prevents new grants."""
+    paths = {}
     for job_id, grant in list(window['grants'].items()):
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', job_id) or not isinstance(grant, dict):
             raise AgentError('LEDGER_UNAVAILABLE', 'Invalid log grant')
@@ -235,14 +240,8 @@ def _outstanding_logs(root, window):
             del window['grants'][job_id]
             continue
         path = root / 'jobs' / job_id
-        written = 0
-        for stream in ('stdout', 'stderr'):
-            try:
-                written += (path / stream).stat().st_size
-            except FileNotFoundError:
-                pass
-        total += max(0, grant['end'] - written)
-    return total
+        paths[job_id] = (str(path / 'stdout'), str(path / 'stderr'))
+    return paths
 
 
 def log_allowance(root, short, job_id=None, written=0):

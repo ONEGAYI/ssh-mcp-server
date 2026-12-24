@@ -138,6 +138,24 @@ class RemoteLedgerTest(unittest.TestCase):
         self.assertEqual(summary['usedBytes'], 7)
         self.assertEqual(summary['reservedBytes'], 2)
 
+    def test_log_measurement_uses_the_same_size_for_usage_and_unspent_credit(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        self.set_limit(11)
+        job = self.state / 'jobs' / 'one'
+        job.mkdir(parents=True)
+        self.assertEqual(ledger.log_allowance(self.state, True, 'one', 0), 11)
+        walk = ledger.measure_state_bytes
+
+        def append_before_walk(*args, **kwargs):
+            (job / 'stdout').write_bytes(b'12345678')
+            return walk(*args, **kwargs)
+
+        with mock.patch.object(ledger, 'measure_state_bytes', append_before_walk):
+            usage = ledger.usage(self.state)
+        self.assertEqual(usage['usedBytes'], 11)
+        self.assertEqual(usage['reservedBytes'], 3)
+
     def test_short_logs_share_one_bounded_window_after_one_initial_scan(self):
         sys.path.insert(0, str(HELPER.parent))
         import ledger
