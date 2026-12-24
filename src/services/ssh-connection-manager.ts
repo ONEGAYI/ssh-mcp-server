@@ -423,6 +423,8 @@ export class SSHConnectionManager {
       try {
         const sshConfig = await this.buildClientConfig(key, config);
         client.connect(sshConfig);
+        // Helper RPCs send small channel, input and EOF packets back to back.
+        if (this.getTransportMode(config) === "exec") client.setNoDelay?.(true);
       } catch (error) {
         rejectOnce(error);
       }

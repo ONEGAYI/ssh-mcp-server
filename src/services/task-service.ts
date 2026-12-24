@@ -5,6 +5,7 @@ import { isAbsolute, join } from "node:path";
 import { identityStateDirectory } from "../config/workspace.js";
 import { RemoteAgentError, type ExchangePhase } from "./remote-agent-client.js";
 import { mapStateFiles, StateFileIndex } from "./local-state-index.js";
+import { traceStage, traceWorker } from "./performance-trace.js";
 import { boundedCommandPreview } from "./wait-service-events.js";
 
 interface RemoteCaller {
@@ -500,7 +501,7 @@ export class TaskService {
     signal?: AbortSignal;
   } = {}): Promise<{ task: RemoteTask; timedOut: boolean; stdoutOffset: number; stderrOffset: number }> {
     throwIfWaitAborted(options.signal);
-    await this.record(jobId);
+    const record = await this.record(jobId);
     if (options.waitTimeoutMs !== undefined && (!Number.isSafeInteger(options.waitTimeoutMs) || options.waitTimeoutMs < 0)) {
       throw new RemoteAgentError("INVALID_TIMEOUT", "Wait timeout must be a nonnegative integer");
     }
@@ -508,6 +509,7 @@ export class TaskService {
     let stdoutOffset = 0, stderrOffset = 0;
     let last: RemoteTask = { jobId, state: "unknown" };
     let retryDelay = 500;
+    let firstSnapshot = options.snapshotOnly === true;
     let reconciled = false;
     let delivered = 0;
     const displayBytes = options.displayBytes ?? 65536;
@@ -537,14 +539,17 @@ export class TaskService {
           }
           let moreOutput = false;
           if (options.snapshotOnly) {
+            traceStage("snapshot");
             const snapshot = await guarded(observedBefore(this.remote.call<{
               task: RemoteTask; stdoutOffset: number; stderrOffset: number;
             }>("wait_snapshot", { jobId }), deadline));
+            traceStage("result");
             if (snapshot === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
             if (!snapshot?.task || ![snapshot.stdoutOffset, snapshot.stderrOffset].every(n => Number.isSafeInteger(n) && n >= 0)) {
               throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Invalid wait snapshot");
             }
             if (snapshot.task.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote task identity mismatch");
+            traceWorker(snapshot.task);
             ({ stdoutOffset, stderrOffset } = snapshot);
             last = { jobId, state: snapshot.task.state };
             if (TERMINAL.has(last.state) || last.state === "unknown") {
@@ -576,13 +581,19 @@ export class TaskService {
           }
           if (Date.now() >= deadline) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
           if (moreOutput) continue;
-          retryDelay = 500;
+          // A warm snapshot can narrowly precede the final state write. Do not
+          // shorten subsequent checks, CLI streaming, or transport backoff.
+          const age = firstSnapshot ? Date.now() - Date.parse(record.createdAt) : Infinity;
+          retryDelay = age >= 0 && age < 1000 && (last.state === "running" || last.state === "starting") ? 50 : 500;
+          firstSnapshot = false;
         } catch (error) {
+          firstSnapshot = false;
           if (!(error as { retriable?: boolean })?.retriable) throw error;
           last = { jobId, state: "unknown", reason: "CONNECTION_UNAVAILABLE" };
           if (Date.now() >= deadline) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
           retryDelay = Math.min(retryDelay * 2, 8000);
         }
+        if (options.snapshotOnly) traceStage("pause");
         await abortableDelay(Math.min(retryDelay, Math.max(0, deadline - Date.now())), signal);
       }
     } finally {

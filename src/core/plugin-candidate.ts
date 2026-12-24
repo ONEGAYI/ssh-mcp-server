@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { isAbsolute, relative } from "node:path";
 import { realpath } from "node:fs/promises";
 import { z } from "zod";
+import { traceTool } from "../services/performance-trace.js";
 import { discoverWorkspaceBindings, type WorkspaceBindingDiscovery } from "../services/plugin-bindings.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
 import { loadWorkspaceConfig } from "../config/workspace.js";
@@ -72,7 +73,7 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
         ...config,
         description: name === "remote_bash" ? bash : descriptions[name] ?? config.description,
         inputSchema: compactSchema(config.inputSchema),
-      }, async (input, extra) => {
+      }, (input, extra) => traceTool(options.host, name, async () => {
         try {
           if (name === "remote_help") return handler(input, extra);
           if (name === "remote_setup" && Object.keys(input).length === 0) {
@@ -94,7 +95,7 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
         } catch (error) {
           return toolFailure(error);
         }
-      });
+      }));
       toolNames.add(name);
     },
   };

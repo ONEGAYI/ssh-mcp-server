@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { SERVER_CONFIG } from "../config/server.js";
+import { launchTrace } from "../services/performance-trace.js";
 import type { TaskStartStage } from "../services/task-service.js";
 import { createConfiguredWorkspaceRuntime } from "../services/workspace-runtime.js";
 import { FileService } from "../services/file-service.js";
@@ -295,6 +296,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         ? posix.resolve(context.runtime.config.remoteRoot, input.cwd)
         : context.runtime.config.remoteRoot;
       const runtime = context.runtime;
+      const trace = launchTrace();
       const record = await runtime.start({
         origin: context.origin,
         wakeEligible: context.origin?.host !== "codex",
@@ -306,11 +308,12 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         maxOutputBytes: input.maxOutputBytes,
       }, {
         signal: launch.signal,
-        onStage: stage => { launch.stage = stage; },
+        onStage: stage => { launch.stage = stage; trace?.(stage); },
         onDispatch: id => { launch.dispatched = id; },
         onStartFailure: error => { if (runtimeFailure(error)) context.retire?.(); },
       }).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent, { pluginReceipt: hostSession }, context.origin));
       launch.stage = "handoff";
+      trace?.("handoff");
       let registration: Record<string, unknown>;
       let warning: string | undefined;
       let observing = false;

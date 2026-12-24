@@ -85,6 +85,7 @@
 - `remote/`：Python 3.6 标准库执行器、持久任务、受保护文件操作与有界搜索。
 - `test/` / `scripts/`：上游测试和构建脚本。
 - `scripts/probes/`：ZCode 后台/恢复与 Linux 存活探针；可接正式工作区验证真实任务恢复，不是产品执行器。
+- `scripts/probes/v5-latency.mjs`：本地终态文件时长读取、SSH 直连及双宿主冷暖与并发时延对照；用法见 `scripts/probes/README.md`。`src/services/performance-trace.ts` 仅在显式开启时向 stderr 写分段计时。
 - `scripts/setup-workspace.mjs`：合并生成项目级接入配置（ZCode 只生成绑定/连接配置，Codex/AGY 保持原接入）及 `--zcode-migration` 旧 ZCode 条目预览/按 revision 清理；`--codex-migration` 预览、迁移或回退单个旧 Codex 绑定。
 - `scripts/install-agy-plugin.mjs`：将自包含 AGY 全局插件（含生产依赖与 `build/`）安装到 `~/.gemini/config/plugins/ssh-mcp-server/`。
 - `scripts/package-offline.mjs`：生成 ZCode 和 Codex 两个本地市场、便携 Node、独立入口、生产依赖及 SHA-256 清单；可另存同一插件的市场 ZIP 与候选清单。

@@ -821,7 +821,13 @@ export class TaskObservationEngine {
     if (!TERMINAL_TASK_STATES.has(task.state)) {
       entry.terminal = false;
       if (previousState !== entry.taskState || previousConnection !== entry.connection) this.notifyWorkChanged();
-      return { nextDelayMs: this.pollIntervalMs };
+      // A warm SSH session can beat the worker's final state write by milliseconds.
+      // Only the very first successful contact with a new job earns an early recheck.
+      const age = this.clock.now() - Date.parse(registration.createdAt);
+      const early = previousState === undefined && previousConnection === "unknown"
+        && (task.state === "starting" || task.state === "running")
+        && this.pollIntervalMs === DEFAULT_OBSERVATION_POLL_INTERVAL_MS && age >= 0 && age < this.pollIntervalMs;
+      return { nextDelayMs: early ? 100 : this.pollIntervalMs };
     }
 
     entry.terminal = true;

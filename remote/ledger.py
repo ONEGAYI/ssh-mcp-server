@@ -74,12 +74,12 @@ def ledger_lock(root):
         yield
 
 
-def space_limit(root):
+def _configured_limit(root):
     """Current workspace space limit. Reloaded on every operation so policy
     changes apply to the next operation; #18 will feed this file from profiles."""
     policy_path = ledger_directory(root) / 'policy.json'
     if not policy_path.is_file():
-        return DEFAULT_SPACE_LIMIT_BYTES
+        return None
     try:
         policy = read_json(policy_path)
     except (OSError, ValueError):
@@ -87,11 +87,15 @@ def space_limit(root):
     if not isinstance(policy, dict):
         raise AgentError('INVALID_POLICY', 'Workspace policy must be an object')
     if 'spaceLimitBytes' not in policy:
-        return DEFAULT_SPACE_LIMIT_BYTES
+        return None
     limit = policy['spaceLimitBytes']
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= SAFE_INTEGER_MAX:
         raise AgentError('INVALID_POLICY', 'spaceLimitBytes must be a positive safe integer')
     return limit
+
+
+def space_limit(root):
+    return _configured_limit(root) or DEFAULT_SPACE_LIMIT_BYTES
 
 
 def measure_state_bytes(root):
@@ -101,21 +105,53 @@ def measure_state_bytes(root):
     make every reservation change the measurement itself (self-referential
     churn) and their size is a bounded, negligible constant.
     """
+    return _measure_directories([str(root)], str(root))
+
+
+def _measure_directories(pending, base=None):
+    # One iterator per lane. Only the top-level walk can fan out; the
+    # workspace lock remains held until all lanes have completed.
     total = 0
-    root_path = Path(root)
-    for base, directories, files in os.walk(str(root_path)):
-        if Path(base) == root_path:
-            directories[:] = sorted(name for name in directories if name != 'ledger')
-        else:
-            directories.sort()
-        for name in sorted(files):
-            try:
-                info = (Path(base) / name).lstat()
-            except OSError:
-                continue
-            if stat_module.S_ISREG(info.st_mode):
-                total += info.st_size
+    while pending:
+        directory = pending.pop()
+        if directory != base and os.path.islink(directory):
+            continue
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if directory != base or entry.name != 'ledger':
+                                pending.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            info = entry.stat(follow_symlinks=False)
+                            if stat_module.S_ISREG(info.st_mode):
+                                total += info.st_size
+                    except OSError:
+                        continue  # A concurrent cleanup can remove a file.
+        except OSError:
+            continue  # Match os.walk on disappearing or unreadable directories.
+        if base is not None and len(pending) >= 64:
+            return total + _measure_wide_tree(pending)
     return total
+
+
+def _measure_wide_tree(pending):
+    # Measure eight subtrees once. Thread startup and the GIL cost more than
+    # they save on a fast local disk, but metadata I/O can dominate on mounts.
+    started = time.monotonic()
+    sample = _measure_directories([pending.pop() for _ in range(8)])
+    if time.monotonic() - started >= 0.008:
+        from concurrent.futures import ThreadPoolExecutor
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                # Four private stacks, not one queued future per historical job.
+                lanes = [pending[i::4] for i in range(4)]
+                return sample + sum(pool.map(_measure_directories, lanes))
+        except (RuntimeError, OSError):
+            # E.g. the remote user's thread limit. No partial counts escape.
+            pass
+    return sample + _measure_directories(pending)
 
 
 def empty_ledger():
@@ -159,6 +195,52 @@ def _usage_snapshot(root, ledger):
     summary.update(limitBytes=limit, resourceCount=len(ledger['resources']),
                    reservationCount=len(ledger['reservations']))
     return summary
+
+
+# Short log grants are debited under the same workspace lock as reservations.
+# The whole workspace shares a single existing 1 MiB check interval.
+SHORT_LOG_BYTES = 4096
+LOG_BLOCK_BYTES = 1024 * 1024
+
+
+def log_allowance(root, short):
+    """Bytes permitted before the next check, shared by stdout and stderr.
+
+    Only the first small block can use the default-policy window. Its initial
+    credit is bounded even on upgrade from an unmeasured historical directory.
+    Never cache quota denials or trust malformed window contents.
+    """
+    with ledger_lock(root):
+        configured = _configured_limit(root)
+        ledger = load(root)
+        window = ledger_directory(root) / 'log-window.json'
+        eligible = short and configured is None and not ledger['resources'] and not ledger['reservations']
+        if eligible:
+            try:
+                saved = read_json(window)
+                credit = saved.get('remaining') if isinstance(saved, dict) else 0
+            except FileNotFoundError:
+                credit = LOG_BLOCK_BYTES
+            except (OSError, ValueError):
+                credit = 0
+            if type(credit) is int and SHORT_LOG_BYTES <= credit <= LOG_BLOCK_BYTES:
+                try:
+                    atomic_json(window, {'remaining': credit - SHORT_LOG_BYTES})
+                    return SHORT_LOG_BYTES
+                except OSError:
+                    pass  # No fast admission without a committed debit.
+
+        free = (configured or DEFAULT_SPACE_LIMIT_BYTES) - _sums(root, ledger)['usedBytes']
+        grant = min(max(0, free), SHORT_LOG_BYTES if eligible else LOG_BLOCK_BYTES)
+        # Refresh only after a real scan. A full workspace stays on the exact
+        # path until space becomes available; large writes never mint credit.
+        if eligible or free - grant < LOG_BLOCK_BYTES:
+            remaining = max(0, min(LOG_BLOCK_BYTES, free) - grant) if eligible else 0
+            try:
+                atomic_json(window, {'remaining': remaining})
+            except OSError:
+                pass  # An auxiliary write failure cannot undo a measured denial.
+        return grant
 
 
 def _require_quota(summary, limit, requested):

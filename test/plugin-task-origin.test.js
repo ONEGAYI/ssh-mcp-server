@@ -294,6 +294,81 @@ it('launch review: authentication rejection requires checking the connection, no
   }, { useClient: true });
 });
 
+it('a shared helper reports connection phases to the requesting call, not its first installer', async t => {
+  const { traceTool, launchTrace } = await import('../build/services/performance-trace.js');
+  const lines = [];
+  const original = process.env.SSH_MCP_PERF_TRACE;
+  process.env.SSH_MCP_PERF_TRACE = '1';
+  t.after(() => {
+    if (original === undefined) delete process.env.SSH_MCP_PERF_TRACE;
+    else process.env.SSH_MCP_PERF_TRACE = original;
+  });
+  const write = process.stderr.write.bind(process.stderr);
+  t.mock.method(process.stderr, 'write', (chunk, ...rest) => {
+    if (!String(chunk).startsWith('SSH_MCP_PERF ')) return write(chunk, ...rest);
+    lines.push(JSON.parse(String(chunk).slice('SSH_MCP_PERF '.length)));
+    return true;
+  });
+  let notify;
+  const gate = Promise.withResolvers();
+  const second = traceTool('codex', 'remote_bash', async () => {
+    notify = launchTrace();
+    await gate.promise;
+  });
+  try {
+    await traceTool('zcode', 'remote_bash', async () => notify('ssh_connect'));
+  } finally {
+    gate.resolve();
+    await second;
+  }
+  assert.equal(lines[0].ms.ssh_connect, undefined);
+  assert.ok(lines[1].ms.ssh_connect >= 0);
+});
+
+it('opt-in latency tracing preserves the plugin wire view and never collects user data', async t => {
+  const prev = process.env.SSH_MCP_PERF_TRACE;
+  t.after(() => {
+    if (prev === undefined) delete process.env.SSH_MCP_PERF_TRACE;
+    else process.env.SSH_MCP_PERF_TRACE = prev;
+  });
+  const lines = [];
+  const write = process.stderr.write.bind(process.stderr);
+  t.mock.method(process.stderr, 'write', (chunk, ...rest) => {
+    if (!String(chunk).startsWith('SSH_MCP_PERF ')) return write(chunk, ...rest);
+    lines.push(JSON.parse(String(chunk).slice('SSH_MCP_PERF '.length)));
+    return true;
+  });
+  await fixture(t, async ({ connect, remote, root }) => {
+    for (const host of ['codex', 'zcode']) {
+      const call = await connect(host, 'private-session');
+      delete process.env.SSH_MCP_PERF_TRACE;
+      const plain = await start(call, 'echo private-command');
+      const now = Math.floor(Date.now() / 1000);
+      remote.complete(plain.jobId, { createdAt: now - 1, startedAt: now - .5, completedAt: now - .25 });
+      const args = { jobId: plain.jobId, waitTimeoutMs: 1000 };
+      const expected = await call('remote_wait', args);
+      const out = await call('remote_output', { jobId: plain.jobId });
+      assert.deepEqual(lines, []);
+      process.env.SSH_MCP_PERF_TRACE = '1';
+      const traced = await start(call, 'echo private-command');
+      assert.deepEqual({ ...traced, jobId: plain.jobId }, plain);
+      assert.deepEqual(await call('remote_wait', args), expected);
+      assert.deepEqual(await call('remote_output', { jobId: plain.jobId }), out);
+      await call('remote_ack', { jobId: plain.jobId });
+      assert.deepEqual(lines.map(row => row.tool), ['remote_bash', 'remote_wait', 'remote_output', 'remote_ack']);
+      assert.ok(lines.every(row => row.host === host && row.totalMs >= 0));
+      assert.ok(lines[0].ms.task_register >= 0 && lines[0].ms.task_start >= 0 && lines[0].ms.handoff >= 0);
+      assert.equal(lines[1].workerMs, 250);
+      assert.equal(lines[1].workerStartupMs, 500);
+      assert.equal(lines[1].snapshots, 1);
+      for (const secret of [plain.jobId, traced.jobId, 'private-command', 'private-session', 'fixture-only', root, 'alpha']) {
+        assert.ok(!JSON.stringify(lines).includes(secret));
+      }
+      lines.length = 0;
+    }
+  });
+});
+
 it('both v5 directories discourage habitual waits and help distinguishes host wake availability', async t => {
   await fixture(t, async ({ connect }) => {
     for (const host of ['codex', 'zcode']) {

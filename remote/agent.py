@@ -341,19 +341,14 @@ def worker(root, job_id):
     atomic_json(path / 'state.json', state)
 
 
-def workspace_log_quota_exceeded(root):
-    """True when the workspace space limit is already consumed.
-
-    Used by the task worker to stop persisting new log bytes (spec 7.2):
-    the pipe keeps draining so the child never blocks, the stoppage is
-    recorded as an explicit STORAGE_LIMIT truncation, and a broken ledger
-    never costs log data -- on doubt, keep writing."""
+def log_allowance(root, first_chunk_bytes):
+    # Preserve the established fail-open behavior for an unavailable ledger:
+    # do not discard diagnostics, and retry accounting at the next block.
     try:
         import ledger
-        usage = ledger.usage(root)
-        return usage['usedBytes'] > usage['limitBytes']
+        return ledger.log_allowance(root, 0 < first_chunk_bytes <= ledger.SHORT_LOG_BYTES)
     except Exception:
-        return False
+        return LOG_QUOTA_CHECK_BYTES
 
 
 def collect_process(root, process, path, request, stdout, stderr):
@@ -407,20 +402,29 @@ def collect_process(root, process, path, request, stdout, stderr):
                 if not data:
                     selector.unregister(key.fileobj)
                     continue
-                if written >= next_quota_check:
-                    # Bounded-block quota admission for the unknown increment.
-                    next_quota_check = written + LOG_QUOTA_CHECK_BYTES
-                    if not quota_blocked and workspace_log_quota_exceeded(root):
-                        quota_blocked = True
+                offset = 0
+                while offset < len(data) and not quota_blocked:
+                    if written >= request['maxOutputBytes']:
                         truncated = True
-                        reason = reason or 'STORAGE_LIMIT'
-                remaining = max(0, request['maxOutputBytes'] - written)
-                accepted = b'' if quota_blocked else data[:remaining]
-                key.data.write(accepted)
-                written += len(accepted)
-                if len(data) > len(accepted):
-                    truncated = True
-                    reason = reason or 'OUTPUT_LIMIT'
+                        reason = reason or 'OUTPUT_LIMIT'
+                        break
+                    if written >= next_quota_check:
+                        # Count already accepted buffered bytes on an exact scan.
+                        if written:
+                            stdout.flush()
+                            stderr.flush()
+                        grant = log_allowance(root, len(data) if not written else 0)
+                        if not grant:
+                            quota_blocked = True
+                            truncated = True
+                            reason = reason or 'STORAGE_LIMIT'
+                            break
+                        next_quota_check = written + grant
+                    size = min(len(data) - offset, next_quota_check - written,
+                               request['maxOutputBytes'] - written)
+                    key.data.write(data[offset:offset + size])
+                    offset += size
+                    written += size
         return process.wait(), reason, truncated
     finally:
         selector.close()

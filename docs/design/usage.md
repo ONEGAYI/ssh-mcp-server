@@ -353,6 +353,8 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 
 ### 后台任务
 
+若命令很短但一直显示 `running`，先用[延迟探针](../../scripts/probes/README.md)离线检查原任务的 `completion.json`。远端 worker 完成日志与配额处理后才会记录终态。`remote_wait` 直接查询远端，和共享服务写入本地事件不是同一条路径。
+
 两个插件都在 `remote_bash` 之前通过 `PreToolUse` 按需启动本机共享服务，不发 SSH 或执行命令。ZCode 精确匹配本插件的命令入口，选中有效绑定后先确认会话归属，再启动服务。同一会话不能切换项目，换项目请新开会话。Codex 沿用原钩子做身份配对和传输预启动。服务空闲退出后，不需要手工拉起。ZCode 更新后须新开会话使钩子目录生效。
 
 两端插件的 `remote_bash` 从发现绑定起最多等 25 秒；这不限制远端命令运行时长。启动异常时先看 `nextAction`，不要因为 `remote_bindings` 能列出本地配置就判定 SSH 已连通。

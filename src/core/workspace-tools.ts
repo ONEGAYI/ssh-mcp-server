@@ -1,5 +1,6 @@
 import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { traceStage } from "../services/performance-trace.js";
 import { taskView } from "./task-view.js";
 import { payloadView } from "./payload-view.js";
 import { join, relative } from "node:path";
@@ -140,6 +141,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
         delete input.binding;
         maintain = online;
         const signal = extra?.signal ?? new AbortController().signal;
+        if (name === "remote_output" || name === "remote_ack") traceStage("operation");
         let result = await action({ input, rawInput, sessionId: session, context, signal });
         // Task ownership is checked inside the handler. Never initiate SSH
         // maintenance on a scope rejection, short wait or batch acknowledgement.
