@@ -8,6 +8,8 @@ interface Timing {
   stage: Stage;
   ms: Partial<Record<Stage, number>>;
   snapshots: number;
+  recordSyncMs?: number;
+  handoffWallMs?: number;
   workerStartupMs?: number;
   workerMs?: number;
   finished?: boolean;
@@ -21,6 +23,20 @@ const round = (n: number) => Math.round(n * 100) / 100;
 export function launchTrace() {
   const row = active.getStore();
   return row && ((stage: Stage) => traceStage(stage, row));
+}
+
+// A reused SSH stream may invoke callbacks in a previous call's async
+// context. Capture this call's clock here, before subscribing to the stream.
+// Wall intervals may overlap the sequential stages; never add them to totalMs.
+export function launchWallTrace() {
+  const row = active.getStore();
+  return <T>(field: "recordSyncMs" | "handoffWallMs", run: () => Promise<T>) => {
+    if (!row || row.finished) return run();
+    const start = performance.now();
+    return run().finally(() => {
+      if (!row.finished) row[field] = round(performance.now() - start);
+    });
+  };
 }
 
 // A timed-out launch can still receive a late receipt. Its old trace is closed.
@@ -58,6 +74,7 @@ export function traceTool<T>(host: "codex" | "zcode", tool: string, run: () => P
       row.finished = true;
       const ms = Object.fromEntries(Object.entries(row.ms).map(([k, v]) => [k, round(v)]));
       const data = { host, tool, totalMs: round(row.last - start), ms,
+        recordSyncMs: row.recordSyncMs, handoffWallMs: row.handoffWallMs,
         snapshots: row.snapshots, workerStartupMs: row.workerStartupMs, workerMs: row.workerMs };
       process.stderr.write("SSH_MCP_PERF " + JSON.stringify(data) + "\n");
     }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { copyFile, mkdir, readFile } from 'node:fs/promises';
-import { buildPluginRuntime } from './build-plugin-runtime.mjs';
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { buildPluginRuntime, nativeHook } from './build-plugin-runtime.mjs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -28,6 +28,13 @@ export async function buildZcodePlugin(output) {
     'scripts/setup-workspace.mjs']) await copy(path);
   for (const topic of ['connections', 'workspace', 'advanced', 'session-context', 'migration', 'troubleshooting']) {
     await copy('plugin-skills/setup/references/' + topic + '.md');
+  }
+  if (nativeHook) {
+    const hooks = await json('hooks/hooks.json');
+    const hook = hooks.hooks.PreToolUse[0].hooks[0];
+    hook.command = '${ZCODE_PLUGIN_ROOT}/build/cli/hook-windows.exe';
+    hook.args = ['zcode'];
+    await writeFile(join(output, 'hooks/hooks.json'), JSON.stringify(hooks, null, 2) + '\n');
   }
   return buildPluginRuntime(output, manifest, [
     'core/plugin-workspace-server', 'core/plugin-zcode', 'extension/main', 'cli/plugin-hook', 'cli/zcode-pretool',

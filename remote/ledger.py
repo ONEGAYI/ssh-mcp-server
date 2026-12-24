@@ -244,7 +244,7 @@ def _active_log_paths(root, window):
     return paths
 
 
-def log_allowance(root, short, job_id=None, written=0):
+def log_allowance(root, short, job_id=None, written=0, before_scan=None):
     """Debit shared measured credit or reserve an exact block under lock."""
     with ledger_lock(root):
         configured = _configured_limit(root)
@@ -256,6 +256,10 @@ def log_allowance(root, short, job_id=None, written=0):
             grant = SHORT_LOG_BYTES
             window['remaining'] -= grant
         else:
+            # Only an established credit window can overlap the snapshot.
+            # A full accounting pass must see the committed running file.
+            if before_scan:
+                before_scan()
             free = (configured or DEFAULT_SPACE_LIMIT_BYTES) - _sums(root, ledger, window)['usedBytes']
             grant = min(max(0, free), SHORT_LOG_BYTES if eligible else LOG_BLOCK_BYTES)
             window['remaining'] = LOG_BLOCK_BYTES - grant if eligible and free >= LOG_BLOCK_BYTES else 0

@@ -75,6 +75,7 @@
 - `src/services/wait-service-*.ts`：共享等待服务协议/服务端/客户端/管理、任务观察、完成事件账本与投递状态机、传输托管；状态目录默认 `~/.ssh-mcp-agent/service/`。`src/cli/service-host.ts` 是服务宿主入口。
 - `src/services/codex-identity.ts` / `windows-sid.ts` / `codex-migration.ts`：Codex 调用配对、Windows 进程 SID 查询、成功探测和旧项目逐绑定迁移。
 - `src/services/warm-preflight.ts` / `plugin-preflight.ts`：ZCode 和 Codex 的 PreToolUse 分别走已绑定热服务握手或本地绑定选择和服务预启动；Codex 的身份配对保留在 `src/cli/codex-pretool.ts`。
+- `hooks/launcher_windows.go` / `src/services/resident-hook.ts`：Windows x64 可选热钩子实验，复用现有 MCP 进程；默认构建不启用，边界和测量方法见 `docs/design/resident-hook.md`。
 - `src/cli/codex-wake.ts`：本机用户逐绑定授权、查询和关闭实验提醒。
 - `src/services/task-channel.ts`：同一 SSH 连接内短时复用远端任务执行器，配合 `remote/agent.py` 的 `task_channel`；对照测量见 `docs/design/ssh-latency.md`。
 - `src/services/local-state-index.ts`：任务摘要与完成事件的进程内只读索引；按文件版本复用解析结果，限制并发读取。回归见 `test/wait-service-index.test.js`。

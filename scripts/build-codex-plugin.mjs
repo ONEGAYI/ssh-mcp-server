@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { buildPluginRuntime } from './build-plugin-runtime.mjs';
+import { buildPluginRuntime, nativeHook } from './build-plugin-runtime.mjs';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -36,7 +36,9 @@ export async function buildCodexCandidate(output) {
   await put('hooks/hooks.json', { hooks: {
     PreToolUse: [{
       matcher: '^mcp__ssh_mcp_workspace__remote_[a-z_]+$',
-      hooks: [{ type: 'command', command: 'node "${PLUGIN_ROOT}/build/cli/codex-pretool.js"', timeout: 5 }],
+      hooks: [{ type: 'command', command: nativeHook
+        ? '"${PLUGIN_ROOT}/build/cli/hook-windows.exe" codex'
+        : 'node "${PLUGIN_ROOT}/build/cli/codex-pretool.js"', timeout: 5 }],
     }],
     SessionStart: recovery('session-start', 65),
     UserPromptSubmit: recovery('user-prompt-submit', 15),

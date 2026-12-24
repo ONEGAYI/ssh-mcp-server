@@ -282,6 +282,36 @@ class RemoteAgentTest(unittest.TestCase):
         observed.assert_called_once_with(target)
         self.assertEqual(json.loads(target.read_text()), {'a': 1, 'b': 2})
 
+    def test_task_channel_can_announce_an_id_without_implicitly_starting(self):
+        req = {'protocol': 2, 'cwd': str(self.root), 'command': 'touch started', 'notifyAssignment': True}
+        raw = subprocess.check_output([sys.executable, str(HELPER), '--root', str(self.root / 'state'), 'task_channel'],
+                                      input=(json.dumps([9, 'task_register', req]) + '\n').encode(), timeout=3)
+        replies = [json.loads(base64.b64decode(line.split()[1])) for line in raw.splitlines()]
+        self.assertEqual(len(replies), 2)
+        job = replies[1]['result']['jobId']
+        self.assertEqual(replies[0], {'id': 9, 'assigned': job})
+        self.assertEqual(self.call('status', {'jobId': job})['result']['state'], 'prepared')
+        self.assertFalse((self.root / 'started').exists())
+
+    def test_channel_launch_receipt_precedes_output_and_is_not_sent_on_replay(self):
+        req = {'protocol': 2, 'command': 'printf one >> count; sleep .6', 'cwd': str(self.root)}
+        job = self.call('task_register', req)['result']['jobId']
+        ref = {'protocol': 2, 'quick': True, 'jobId': job, 'notifyLaunch': True}
+        path = self.root / 'state' / 'jobs' / job
+        def exchange():
+            data = json.dumps([1, 'task_start', ref]) + '\n'
+            raw = subprocess.check_output([sys.executable, str(HELPER), '--root', str(self.root / 'state'),
+                                           'task_channel'], input=data.encode(), timeout=3)
+            return [json.loads(base64.b64decode(line.split()[1])) for line in raw.splitlines()]
+        replies = exchange()
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(replies[0], {'id': 1, 'launched': job})
+        self.assertTrue(replies[1]['ok'])
+        self.assertTrue((path / 'state.json').is_file())
+        self.assertEqual(len(exchange()), 1)
+        self.assertEqual(self.wait_exit(job)['exitCode'], 0)
+        self.assertEqual((self.root / 'count').read_text(), 'one')
+
     def test_channel_refuses_replaced_state_root(self):
         root = self.root / 'state'
         moved = self.root / 'prior'
@@ -304,6 +334,72 @@ class RemoteAgentTest(unittest.TestCase):
             finally:
                 proc.stdin.close()
                 proc.wait(timeout=2)
+
+    def test_exact_quota_waits_for_the_running_snapshot_before_counting(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        directory = self.root / 'state'
+        directory.mkdir()
+        calls = []
+        with mock.patch.object(ledger, 'measure_state_bytes', side_effect=lambda root: calls.append('walk') or 0):
+            for _ in range(2):
+                ledger.log_allowance(directory, True, before_scan=lambda: calls.append('commit'))
+        self.assertEqual(calls, ['commit', 'walk'])
+
+    def test_running_write_failure_cannot_publish_log_bytes_or_a_successful_exit(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import agent
+        root = self.root / 'state'
+        root.mkdir()
+        job_id = agent.task_register(root, {'protocol': 2, 'command': 'printf hello', 'cwd': str(self.root)})['jobId']
+        path = root / 'jobs' / job_id
+        original = agent.atomic_json
+
+        def fail(file, state):
+            if state.get('state') == 'running':
+                raise OSError('no running snapshot')
+            original(file, state)
+
+        with mock.patch.object(agent, 'atomic_json', fail):
+            agent.task_start(root, {'protocol': 2, 'jobId': job_id, 'quick': True}, channel=True)
+        worker = int((path / 'worker.claim').read_text())
+        os.waitpid(worker, 0)
+        self.assertEqual(agent.describe(root, job_id)['state'], 'interrupted')
+        self.assertEqual((path / 'stdout').read_bytes(), b'')
+
+    def test_running_and_first_log_grant_overlap_but_both_commit_before_output(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import agent
+        import threading
+        root = self.root / 'state'
+        root.mkdir()
+        job_id = agent.task_register(root, {'protocol': 2, 'command': 'printf hello', 'cwd': str(self.root)})['jobId']
+        path = root / 'jobs' / job_id
+        original_write = agent.atomic_json
+        original_grant = agent.log_allowance
+
+        def persist(file, state):
+            if state.get('state') == 'running':
+                # Neither the log bytes nor the terminal state may be published
+                # while the running snapshot is still in flight.
+                if not reserving.wait(1):
+                    raise RuntimeError('serialized with the log grant')
+                if (path / 'stdout').stat().st_size:
+                    raise RuntimeError('log published too soon')
+            original_write(file, state)
+
+        def grant(*args):
+            reserving.set()
+            return original_grant(*args)
+
+        reserving = threading.Event()
+        with mock.patch.object(agent, 'atomic_json', persist), mock.patch.object(agent, 'log_allowance', grant):
+            agent.task_start(root, {'protocol': 2, 'jobId': job_id, 'quick': True}, channel=True)
+        _, status = os.waitpid(int((path / 'worker.claim').read_text()), 0)
+        self.assertEqual(status, 0)
+        result = agent.describe(root, job_id)
+        self.assertEqual(result['state'], 'exited', result)
+        self.assertEqual((path / 'stdout').read_bytes(), b'hello')
 
     def test_channel_reuses_the_immutable_registration_and_publishes_process_identity_once(self):
         sys.path.insert(0, str(HELPER.parent))

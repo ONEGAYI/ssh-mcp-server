@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import ssh2 from 'ssh2';
+import { hookCommand } from './v5-latency.mjs';
 
 const interrupt = process.argv.includes('--disconnect');
 const dropped = new Set();
@@ -177,6 +178,9 @@ async function check(root, pack, remote, config) {
     await client.connect(wire);
     pids.add(wire.pid);
     assert.equal((await client.listTools()).tools.length, 21);
+    const { hooks } = JSON.parse(await readFile(join(plugin, 'hooks/hooks.json')));
+    const [{ matcher, hooks: [pre] }] = hooks.PreToolUse;
+    const [hookExe, hookArgs] = hookCommand(node, plugin, host, pre);
     async function call(name, input = {}, expectedError = false) {
       const ctx = { session_id, workspace_path: cwd };
       let _meta = { ...ctx, 'com.zcode/request-context': ctx };
@@ -184,15 +188,14 @@ async function check(root, pack, remote, config) {
         const turn_id = randomUUID(), tool_use_id = randomUUID();
         const hook = { hook_event_name: 'PreToolUse', tool_name: 'mcp__ssh_mcp_workspace__' + name,
           turn_id, tool_use_id, session_id, cwd, tool_input: input };
-        run(node, [join(plugin, 'build/cli/codex-pretool.js')], { cwd, env, input: JSON.stringify(hook) });
+        assert.match(hook.tool_name, new RegExp(matcher));
+        run(hookExe, hookArgs, { cwd, env, input: JSON.stringify(hook) });
         _meta = { threadId: session_id, callId: tool_use_id, 'x-codex-turn-metadata': { turn_id, thread_id: session_id } };
       } else if (name === 'remote_bash') {
-        const { hooks } = JSON.parse(await readFile(join(plugin, 'hooks/hooks.json')));
-        const [{ matcher, hooks: [pre] }] = hooks.PreToolUse;
         const tool_name = 'mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash';
         assert.match(tool_name, new RegExp(matcher));
         const event = { hook_event_name: 'PreToolUse', session_id, cwd, tool_name, tool_input: input };
-        run(node, pre.args.map(arg => arg.replace('${ZCODE_PLUGIN_ROOT}', plugin)), { cwd, env, input: JSON.stringify(event) });
+        run(hookExe, hookArgs, { cwd, env, input: JSON.stringify(event) });
       }
       if (name === 'remote_bash') assert.equal(service('status').running, true, host + ' preflight');
       const result = await client.callTool({ name, arguments: input, _meta });
@@ -277,7 +280,7 @@ async function check(root, pack, remote, config) {
           // The first host has already consumed every task and transfer.
           if (cold && host === 'zcode') service('stop');
           if (cold) assert.equal(service('status').running, false);
-          const receipt = await call('remote_bash', { intent: 'field check', command: command(batch) });
+          const receipt = await call('remote_bash', { intent: 'field check', command: command(batch), background: true });
           const { jobId } = receipt;
           assert.ok(jobId);
           assert.equal(receipt.observing, true, JSON.stringify(receipt));

@@ -22,7 +22,7 @@ Windows x64 内网电脑请完整解压离线包到固定目录，退出 ZCode�
 插件只注册 `ssh-mcp-workspace`，包含 `remote_setup` 和 20 个日常工具：
 
 - `remote_setup` 管理项目绑定和迁移，新 ZCode 绑定只写绑定和必要连接配置，不写项目级 MCP 或钩子。
-- `ssh-mcp-workspace`（`build/core/plugin-zcode.js`）按工作区发现绑定配置与请求 `_meta.session_id` 推断会话；主命令入口是 `remote_bash`（第一参数 `intent`，第二参数 `command`），默认登记并启动持久任务后立即返回 `jobId`；每用户单例共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒，处理结果后用 `remote_ack` 确认。
+- `ssh-mcp-workspace`（`build/core/plugin-zcode.js`）按工作区发现绑定配置与请求 `_meta.session_id` 推断会话；主命令入口是 `remote_bash`（第一参数 `intent`，第二参数 `command`），默认在启动后最多等 200 毫秒返回结果，否则保留 `jobId` 转后台；每用户单例共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒，处理结果后用 `remote_ack` 确认。
 - `PreToolUse` 在本插件 `remote_bash` 前预启动共享服务。插件级 `Stop`/`UserPromptSubmit` 负责有待办时补接与离线恢复提示（不连 SSH，无需工作区信任）；`SessionStart` 按每绑定 `sessionStart` 开关注入远端规则/技能，默认关闭。
 - 传输（`remote_upload`/`remote_download`）的后台驱动由共享等待服务托管，不进入扩展唤醒完成事件账本；在原会话用 `remote_transfer_pending` 找回编号，用原工具查 `status`、按需 `resume`，处理终态后 `ack`。
 - 旧项目迁移：`remote_setup action="migrate_zcode"` 无 revision 只预览，带同一 revision 确认后按 hooks→MCP 顺序清理归属旧条目；Codex/AGY、外来条目、profile、任务/传输状态与 SSH 配置保留。手动入口见 `scripts/setup-workspace.mjs --zcode-migration`。
@@ -213,7 +213,7 @@ node build/cli/job.js doctor --workspace D:/RemoteWork/example/.ssh-mcp-workspac
 ### 两端插件与旧工作区差异
 
 - 两端插件拒绝 `sessionId` 参数。ZCode 核对当前会话与工作区的两份请求上下文；Codex 按线程、回合、工具调用和工具名逐一配对。切换项目请开新会话，不能借用父会话。只有旧 `--workspace` 入口继续传恢复钩子提供的真实 `sessionId`。
-- ZCode 远端命令统一使用 `remote_bash`（第一参数 `intent`，第二参数 `command`）：默认登记并启动持久任务后立即返回 `jobId` 与 `state=starting`，不阻塞主回合，不写观察进程；共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒。处理结果后 `remote_ack`（多项 `jobIds` 批量），不要在启动后循环等待。
+- ZCode 远端命令统一使用 `remote_bash`（第一参数 `intent`，第二参数 `command`）：默认尝试首屏，指定 `background: true` 则启动后直接返回 `jobId` 与 `state=starting`；共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒。处理结果后 `remote_ack`（多项 `jobIds` 批量），不要在启动后循环等待。
 - 多绑定用 `remote_bindings` 查看列表，需要选择的工具传 `binding`（绑定名或 workspaceId）；`remote_service` 只读查询服务 `status`/`list`，服务写操作只经 CLI `ssh-mcp-job service ensure|status|list|stop|reap`。
 - ZCode 与 Codex 均在 `PreToolUse` 验证本地绑定后尝试提前启动共享服务；ZCode `Stop` 和两端 `UserPromptSubmit` 在有待办时补接；`UserPromptSubmit` 离线注入恢复上下文（不连 SSH）；`SessionStart` 复用 `sessionStart` 开关默认关闭。
 - 传输驱动由共享服务托管（`remote_upload`/`remote_download` start 只登记返回 `preparing`），传输不进入扩展唤醒完成事件账本；处理终态后 `ack`。
@@ -353,12 +353,13 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 
 ### 后台任务
 
-两端 v5 插件对短命令使用 `remote_bash({ "intent": "查看当前目录", "command": "pwd", "quick": true })`。仍登记持久任务；仅在首次启动时，远端额外给 worker 200 毫秒的完成窗口。这个窗口不包括建连、部署、登记、输出读取或本机交接，不是整次调用的时限。
+两端 v5 插件直接使用 `remote_bash({ "intent": "查看当前目录", "command": "pwd" })`。仍登记持久任务；仅在首次启动时，远端额外给 worker 200 毫秒的完成窗口。这个窗口不包括建连、部署、登记、输出读取或本机交接，不是整次调用的时限。
 
 - 返回 `state: "exited"`，直接看 `exitCode`、`stdout` 和 `stderr`，不再发起短观察。空流省略，文本与二进制规则同 `remote_output`，每个流最多带回 4096 字节。某流 `hasMore: true` 时才按该流 `nextOffset` 续读。例如标准输出未完且没有标准错误时可用 `remote_output({ "jobId": "...", "stdoutOffset": 4096 })`。`outputTruncated: true` 表示远端保存的日志本身不完整，检查 `reason`。处理后再 `remote_ack`，可合并多条确认。
-- 返回 `state: "starting"`，按后台任务处理。窗口结束不终止命令；不要为拿到快速结果再执行一次。长任务或不希望取回输出时省略 `quick`。旧入口不传此参数。
+- 返回 `state: "starting"`，按后台任务处理。窗口结束不终止命令；不要为拿到快速结果再执行一次。长任务或不希望首屏带回输出时传 `background: true`，跳过等待。
+- 兼容 v5.1.3：只传 `quick: false` 仍直接后台，`quick: true` 与新默认行为相同。同时提供时以 `background` 为准。旧工作区入口的参数和回执不变。
 
-快速模式自动复用当前 SSH 连接内的 Python 执行器，不额外监听端口。空闲 30 秒后本端释放通道，下次可能重新加载；已启动的后台命令不受影响。已有命令过滤、命令模板或并发占用时仍走单次执行。时间对照见[短命令延迟报告](ssh-latency.md)。
+默认模式可复用当前 SSH 连接内的 Python 执行器，不额外监听端口。空闲 30 秒后本端释放通道，下次可能重新加载；已启动的后台命令不受影响。已有命令过滤、命令模板或并发占用时仍走单次执行。时间对照见[短命令延迟报告](ssh-latency.md)。
 
 若命令很短但一直显示 `running`，先用[延迟探针](../../scripts/probes/README.md)离线检查原任务的 `completion.json`。远端 worker 完成日志与配额处理后才会记录终态。`remote_wait` 直接查询远端，和共享服务写入本地事件不是同一条路径。
 
@@ -406,7 +407,7 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 
 #### ZCode 插件
 
-- 直接调用 `remote_bash`（第一参数 `intent`，第二参数 `command`），默认登记并启动持久任务后立即返回 `jobId` 与 `state=starting`；主回合不被等待占用，不需要 ZCode 原生后台 Shell，也不需要 `ssh-mcp-job run` 等待器。未能正常登记时，按返回的警告和原 `jobId` 恢复。
+- 长任务调用 `remote_bash` 并设置 `background: true`，登记并启动持久任务后立即返回 `jobId` 与 `state=starting`；主回合不被等待占用，不需要 ZCode 原生后台 Shell，也不需要 `ssh-mcp-job run` 等待器。未能正常登记时，按返回的警告和原 `jobId` 恢复。
 - 若客户端异常退出后，任务一直为 `prepared`，先确认原任务是否仍需要执行。若要放弃，用原 `jobId` 调用 `remote_cancel`，核实状态变为 `cancelled` 后再 `remote_ack`。取消不会启动命令。
 - 升级或回退前请停止共用同一状态目录的旧 MCP、CLI 和等待服务，再统一更新。旧版本不识别禁止补发启动请求的 `dispatchGuarded` 标记。
 - `remote_wait` 不取日志正文。需要查看输出时用 `remote_output`，从你上次实际读取的位置继续；等待结束不等于日志已读。

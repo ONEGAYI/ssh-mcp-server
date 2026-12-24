@@ -104,6 +104,46 @@ it('a new local service restores a task without restarting it and keeps the resu
   }
 });
 
+it('prepares a private record but publishes only after the matching remote registration commits', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-stage-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, createHash('sha256').update('binding').digest('hex').slice(0, 24), 'tasks');
+  const { readdir } = await import('node:fs/promises');
+  const entries = () => readdir(dir).catch(e => { if (e.code === 'ENOENT') return []; throw e; });
+  let scenario;
+  let starts = 0;
+  const controller = new AbortController();
+  const service = new TaskService({ async call(action, request, options) {
+    if (action === 'task_register') {
+      options.onAssigned?.('assigned');
+      for (let n = 0; n < 100 && !(await entries()).length; n++) await new Promise(r => setTimeout(r, 5));
+      assert.ok((await entries()).some(name => name.endsWith('.tmp')), 'missing staged file');
+      assert.deepEqual(await service.pending('owner'), []);
+      if (scenario === 'lost') throw new Error('lost registration');
+      if (scenario === 'abort') controller.abort();
+      return { jobId: scenario === 'wrong' ? 'wrong' : 'assigned', state: scenario === 'wrong-state' ? 'running' : 'prepared' };
+    }
+    assert.equal(action, 'task_start');
+    starts++;
+    assert.equal((await service.record(request.jobId)).dispatchGuarded, true);
+    options.beforeSend();
+    return { jobId: request.jobId, state: 'starting' };
+  } }, root, 'binding');
+  const start = signal => service.start({ sessionId: 'owner', command: 'echo ok', cwd: '/work' },
+    { signal, onQuickResult() {} });
+  for (scenario of ['lost', 'wrong', 'wrong-state', 'abort']) {
+    await assert.rejects(start(controller.signal), scenario === 'lost' ? /lost registration/ :
+      { code: scenario === 'abort' ? 'START_NOT_SENT' : 'INVALID_HELPER_RESPONSE' });
+    assert.deepEqual(await entries(), []);
+    assert.equal(starts, 0);
+  }
+  scenario = 'ok';
+  const record = await start(new AbortController().signal);
+  assert.equal(record.jobId, 'assigned');
+  assert.deepEqual(await entries(), ['assigned']);
+  assert.equal(starts, 1);
+});
+
 it('registration precedes execution and the local record carries the remote-assigned id', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'ssh-mcp-register-'));
   let assigned = 'job-remote-1';

@@ -948,10 +948,11 @@ export class WaitService {
         // against the binding profile, task record and existing registration
         // before any inbox/observer state is touched.
         const runtime = await this.validateRegistrationOwnership(registration);
-        await this.assertRegistrationConflictFree(registration);
+        this.observer.assertRegistrationCompatible(registration);
         try {
           await writeTaskObservationRegistration(registration, { stateDir: this.paths.stateDir });
         } catch (error) {
+          if (error instanceof WaitServiceError && error.code === "SERVICE_REGISTRATION_CONFLICT") throw error;
           throw new WaitServiceError(
             "SERVICE_INBOX_WRITE_FAILED",
             `Could not write task observation registration: ${error instanceof Error ? error.message : String(error)}`,
@@ -1171,18 +1172,6 @@ export class WaitService {
     return runtime;
   }
 
-  private async assertRegistrationConflictFree(registration: TaskObservationRegistration): Promise<void> {
-    this.observer.assertRegistrationCompatible(registration);
-    const inbox = await readTaskObservations({ stateDir: this.paths.stateDir });
-    const existing = inbox.registrations.find(item => item.registrationId === registration.registrationId);
-    if (existing && JSON.stringify(existing) !== JSON.stringify(registration)) {
-      throw new WaitServiceError(
-        "SERVICE_REGISTRATION_CONFLICT",
-        "A different task observation registration already exists for this task",
-      );
-    }
-  }
-
   /** Hourly maintenance rides along with service-hosted CLI operations; it
    * must never block or fail the requested task/transfer action. */
   private async runMaintenance(runtime: { maintain?(): Promise<unknown> }): Promise<void> {
@@ -1245,10 +1234,11 @@ export class WaitService {
       intent,
       createdAt: record.createdAt,
     });
-    await this.assertRegistrationConflictFree(registration);
+    this.observer.assertRegistrationCompatible(registration);
     try {
       await writeTaskObservationRegistration(registration, { stateDir: this.paths.stateDir });
     } catch (error) {
+      if (error instanceof WaitServiceError && error.code === "SERVICE_REGISTRATION_CONFLICT") throw error;
       throw new WaitServiceError(
         "SERVICE_INBOX_WRITE_FAILED",
         `Could not write task observation registration: ${error instanceof Error ? error.message : String(error)}`,

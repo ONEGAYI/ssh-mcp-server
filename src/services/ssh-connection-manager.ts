@@ -536,7 +536,7 @@ export class SSHConnectionManager {
         });
         this.taskChannels.set(key, channel);
       }
-      if (channel && !channel.busy) return channel.exchange(frame.action, input, timeout, options.beforeSend);
+      if (channel && !channel.busy) return channel.exchange(frame, input, timeout, options.beforeSend);
     }
     const finalCommand = config.commandTemplate ? applyCommandTemplate(config.commandTemplate, command) : command;
     return new Promise((resolve, reject) => {

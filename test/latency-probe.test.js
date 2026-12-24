@@ -14,12 +14,21 @@ test('short-command probe records inline hits, charges a miss to the original jo
       if (tool === 'output') return done;
       throw new Error('unexpected call');
     };
-    const output = await readCommand(call, 'echo ok', row, true);
+    const output = await readCommand(call, 'echo ok', row);
     assert.equal(output.stdout.text, 'ok');
     assert.equal(row.quickHit, hit);
-    assert.equal(calls[0][1].quick, true);
+    assert.deepEqual(calls[0][1], { command: 'echo ok', intent: 'SSH latency probe' });
     assert.deepEqual(calls.map(c => c[0]), hit ? ['bash'] : ['bash', 'wait', 'output']);
     for (const [, args] of calls.slice(1)) assert.equal(args.jobId, 'once');
+  }
+});
+
+test('latency probe forces background for event pairs only when supported, preserving older bundles', async () => {
+  const { probeMode } = await import('../scripts/probes/v5-latency.mjs');
+  for (const settings of [{}, { events: true }, { quick: true }, { background: true }]) {
+    assert.deepEqual(probeMode(settings, { background: {}, quick: {} }),
+      settings.events || settings.background ? { background: true } : settings.quick ? { quick: true } : {});
+    assert.deepEqual(probeMode(settings, { quick: {} }), settings.quick ? { quick: true } : {});
   }
 });
 

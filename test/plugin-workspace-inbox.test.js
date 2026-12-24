@@ -31,6 +31,31 @@ function registration(overrides = {}) {
   };
 }
 
+it('an existing identical inbox entry is validated without writing another temporary file', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-inbox-fast-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const reg = createTaskObservationRegistration(registration({ profilePath: join(root, 'profile.json') }));
+  const opts = { stateDir: join(root, 'service') };
+  const first = await writeTaskObservationRegistration(reg, opts);
+  const fs = (await import('node:fs/promises')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const open = t.mock.method(fs, 'open');
+  syncBuiltinESMExports();
+  try {
+    const events = join(opts.stateDir, 'events');
+    await rm(events, { recursive: true });
+    const duplicate = await writeTaskObservationRegistration(reg, opts);
+    assert.ok((await stat(events)).isDirectory(), 'idempotent writes still ensure private service directories');
+    assert.equal(duplicate.path, first.path);
+    assert.equal(open.mock.calls.filter(c => c.arguments[1] === 'wx').length, 0);
+    await assert.rejects(writeTaskObservationRegistration({ ...reg, intent: 'changed' }, opts),
+      { code: 'SERVICE_REGISTRATION_CONFLICT' });
+    await rm(first.path);
+    await writeTaskObservationRegistration(reg, opts);
+    assert.equal(open.mock.calls.filter(c => c.arguments[1] === 'wx').length, 1);
+  } finally { open.mock.restore(); syncBuiltinESMExports(); }
+});
+
 it('creates, atomically writes and idempotently re-writes task observation registrations in the service inbox', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ssh-mcp-inbox-'));
   try {
