@@ -2,6 +2,23 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.1.4] - 2026-12-24
+
+Codex 和 ZCode 插件默认直接返回短命令结果，长任务可显式转到后台。[功能与审查修复 #119](https://github.com/ONEGAYI/ssh-mcp-server/pull/119)
+
+### 使用方式
+
+- 直接调用 `remote_bash({ "intent": "查看当前目录", "command": "pwd" })`。新任务启动后最多给结果 200 毫秒；返回 `exited` 就处理退出码和输出，再 `remote_ack`。两路输出各最多 4096 字节，按 `hasMore` 和 `nextOffset` 续读。
+- 超过窗口仍是同一任务，不终止、不重发。构建等长任务传 `background: true` 跳过等待。旧 `quick: false` 仍直接后台，同时提供时以 `background` 为准。200 毫秒不是建连或执行时限。
+
+### 性能与可靠性
+
+- Windows x64 正式包通过原生启动器复用现有插件 MCP，保留逐次身份验证和 Node 冷回退。配对发送后结果不明时不重发。
+- 本机记录预写与远端持久登记并行，匹配确认后才允许派发；运行快照和日志额度并行提交。共享服务提前接管，避免与首屏竞争，断线后按原任务恢复。
+- 修复迟到首屏重复展示已确认结果、慢盘租约阻塞回执和中文大输入配对问题。性能追踪仅在 `SSH_MCP_PERF_TRACE=1` 时写入 stderr。
+
+> **升级提示**：先排空任务和传输，退出宿主，停止共用状态目录的 MCP、CLI 和等待服务，备份后统一升级。重启并新开会话，核对插件钩子授权。真实桌面与 CentOS 7 仍待[现场验收](https://github.com/ONEGAYI/ssh-mcp-server/issues/98)。
+
 ## [5.1.3] - 2026-12-24
 
 短命令可以在一次 `remote_bash` 调用中拿到退出码和输出，长任务保留原有的持久登记与恢复流程。[功能与审查修复 #116](https://github.com/ONEGAYI/ssh-mcp-server/pull/116) · [发布准备 #117](https://github.com/ONEGAYI/ssh-mcp-server/pull/117) · [下载 v5.1.3 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.3)
