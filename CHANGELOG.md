@@ -4,7 +4,7 @@
 
 ## [5.1.3] - 2026-12-24
 
-短命令可以在一次 `remote_bash` 调用中拿到退出码和输出，长任务保留原有的持久登记与恢复流程。[功能与审查修复 #116](https://github.com/ONEGAYI/ssh-mcp-server/pull/116)
+短命令可以在一次 `remote_bash` 调用中拿到退出码和输出，长任务保留原有的持久登记与恢复流程。[功能与审查修复 #116](https://github.com/ONEGAYI/ssh-mcp-server/pull/116) · [发布准备 #117](https://github.com/ONEGAYI/ssh-mcp-server/pull/117) · [下载 v5.1.3 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.3)
 
 ### 使用方式
 
