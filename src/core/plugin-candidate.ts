@@ -12,6 +12,8 @@ import { registerPluginWorkspaceTools, TASK_GUIDE, type PluginWorkspaceToolOptio
 import { configureFromTool, registerSetupTool } from "./setup-server.js";
 import { toolFailure, toolSuccess, type ToolRegistrar, type WorkspaceToolRequestExtra } from "./workspace-tools.js";
 
+declare const __SSH_MCP_NATIVE_HOOK__: boolean;
+
 export interface CandidatePluginOptions {
   host: "codex" | "zcode";
   resolveIdentity(name: string, extra: WorkspaceToolRequestExtra): Promise<{
@@ -63,6 +65,7 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
   close(): Promise<void>;
 } {
   const toolNames = new Set<string>();
+  let relay: Promise<undefined | (() => Promise<void>)> | undefined;
   const bash = "Start a persistent command. Use quick=true for short commands. If exited, use inline output (remote_output for hasMore), then remote_ack after handling. "
     + "Otherwise keep jobId; observing=true means background tracking. Work or yield (end turn); never sleep, poll or restart an uncertain launch. "
     + (options.host === "zcode"
@@ -90,7 +93,14 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
             }
             input = { ...input, localRoot: identity.workspaceRoot };
           }
+          if (typeof __SSH_MCP_NATIVE_HOOK__ !== "undefined" && __SSH_MCP_NATIVE_HOOK__ && name === "remote_bash") {
+            // Lazy: never touch a home for static tools or before a trusted
+            // plugin request. The original Node hook remains the cold path.
+            relay ??= import("../services/resident-hook.js")
+              .then(({ startResidentHook }) => startResidentHook(options.host)).catch(() => undefined);
+          }
           const result = await handler(input, { ...extra, identity });
+          if (name === "remote_bash" && relay) await relay;
           if (name === "remote_bindings" && !result.isError) await identity.confirmBindings?.();
           return result;
         } catch (error) {
@@ -115,5 +125,8 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
       options.host === "codex" ? await trustedCodexHome() : undefined),
     loadBindingConfig: options.loadBindingConfig ?? (binding => loadWorkspaceConfig(binding.profilePath, options.host, "plugin")),
   });
-  return { toolNames, close: workspace.close };
+  return { toolNames, async close() {
+    await (await relay)?.();
+    await workspace.close();
+  } };
 }

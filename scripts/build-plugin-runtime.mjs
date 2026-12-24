@@ -48,11 +48,28 @@ async function notices(meta) {
   return blocks.join('\n\n') + '\n';
 }
 
+// Native hooks are strictly opt-in. Default plugin builds never require Go.
+export const nativeHook = process.env.SSH_MCP_NATIVE_HOOK === '1';
+async function buildNativeHook(outdir, version) {
+  if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Native hooks require Windows x64');
+  const { execFileSync } = await import('node:child_process');
+  const options = {
+    cwd: repo, windowsHide: true,
+    env: { ...process.env, GOTOOLCHAIN: 'local', GOOS: 'windows', GOARCH: 'amd64', CGO_ENABLED: '0',
+      GOPROXY: 'off', GOSUMDB: 'off' },
+  };
+  execFileSync('go', ['build', '-trimpath', '-buildvcs=false', '-ldflags', '-s -w -X main.buildVersion=' + version,
+    '-o', join(outdir, 'cli/hook-windows.exe'), 'hooks/launcher_windows.go'], options);
+  const goRoot = execFileSync('go', ['env', 'GOROOT'], options).toString().trim();
+  return '\nGo standard library\n' + await readFile(join(goRoot, 'LICENSE'), 'utf8');
+}
+
 export async function buildPluginRuntime(output, manifest, hostEntries) {
   const pkg = await json('package.json');
   const put = (path, value) => writeFile(join(output, path), JSON.stringify(value, null, 2) + '\n');
   const outdir = join(output, 'build');
   const { metafile } = await build({
+    define: { __SSH_MCP_NATIVE_HOOK__: String(nativeHook) },
     absWorkingDir: repo, entryPoints: { 'cli/index': 'src/index.ts',
       ...Object.fromEntries([...entries, ...hostEntries].map(name => [name, 'src/' + name + '.ts'])) },
     outdir, platform: 'node', format: 'esm', target: 'node20', bundle: true, splitting: true,
@@ -73,13 +90,14 @@ export async function buildPluginRuntime(output, manifest, hostEntries) {
     }
   }
   await writeFile(join(outdir, 'index.js'), 'import "./cli/index.js";\n');
+  const extraNotices = nativeHook ? await buildNativeHook(outdir, pkg.version) : '';
   await mkdir(join(outdir, 'util'));
   await copyFile(join(repo, 'node_modules/ssh2/util/pagent.exe'), join(outdir, 'util/pagent.exe'));
   await mkdir(join(outdir, 'remote'));
   for (const file of ['agent.py', 'common.py', 'discovery.py', 'files.py', 'ledger.py', 'locks.py', 'reclaim.py', 'transfer.py']) {
     await copyFile(join(repo, 'remote', file), join(outdir, 'remote', file));
   }
-  await writeFile(join(output, 'THIRD_PARTY_NOTICES.txt'), await notices(metafile));
+  await writeFile(join(output, 'THIRD_PARTY_NOTICES.txt'), (await notices(metafile)) + extraNotices);
   await put('package.json', { name: pkg.name, version: pkg.version, private: true, type: 'module', license: pkg.license });
   const release = { formatVersion: 1, pluginName: manifest.name, pluginVersion: pkg.version, nodeTarget: 'node20' };
   await put('release.json', release);
