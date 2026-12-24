@@ -24,7 +24,9 @@ async function fixture(t, run, { useClient = false } = {}) {
     const stateDir = join(root, 'service');
     const home = join(root, 'home');
     await mkdir(home);
-    const previous = { CODEX_HOME: process.env.CODEX_HOME, SSH_MCP_SERVICE_STATE_DIR: process.env.SSH_MCP_SERVICE_STATE_DIR };
+    const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE,
+      CODEX_HOME: process.env.CODEX_HOME, SSH_MCP_SERVICE_STATE_DIR: process.env.SSH_MCP_SERVICE_STATE_DIR };
+    process.env.HOME = process.env.USERPROFILE = home;
     process.env.CODEX_HOME = home;
     process.env.SSH_MCP_SERVICE_STATE_DIR = stateDir;
     const remote = fakeRemote();
@@ -157,10 +159,79 @@ it('v5 chooses the inline window by default and background wins over the legacy 
         assert.deepEqual(sent.map(c => c.action), ['task_register', 'task_start']);
         assert.equal(sent[0].request.executionTimeoutMs, 90000);
         assert.equal(sent[0].request.background, undefined);
-        assert.deepEqual(sent[1].request, { protocol: 2, jobId: receipt.jobId, ...(inline && { quick: true }) });
+        assert.deepEqual(sent[1].request, { protocol: 2, jobId: receipt.jobId, ...(inline && { quick: true, inlineWaitMs: 10000 }) });
         assert.equal(receipt.state, 'starting');
       }
     }
+  });
+});
+
+it('global inline wait follows the user across both plugins and reloads without changing task identity', async t => {
+  await fixture(t, async ({ connect, home, remote, record }) => {
+    const settings = join(home, '.ssh-mcp-settings.json');
+    const hosts = [await connect('codex'), await connect('zcode')];
+    for (const ms of [350, 20000, 0, undefined]) {
+      await writeFile(settings, '\uFEFF' + JSON.stringify({ inlineWaitMs: ms }));
+      for (const call of hosts) {
+        const before = remote.calls.length;
+        const result = await start(call);
+        const [register, launch] = remote.calls.slice(before);
+        assert.equal(register.request.inlineWaitMs, undefined);
+        assert.equal(launch.request.inlineWaitMs, ms === 0 ? undefined : ms ?? 10000);
+        assert.equal(launch.request.quick, ms === 0 ? undefined : true);
+        assert.equal(result.inlineWaitMs, undefined);
+        assert.equal((await record(result.jobId)).inlineWaitMs, undefined);
+      }
+    }
+  });
+});
+
+it('invalid global inline wait rejects before registration and never blocks explicit background or legacy calls', async t => {
+  await fixture(t, async ({ connect, home, remote }) => {
+    const call = await connect('codex');
+    const args = { command: 'true', intent: 'test' };
+    for (const raw of ['{', '[]', 'null', ...[-1, 20001, true, 1.1, '300', null].map(inlineWaitMs => JSON.stringify({ inlineWaitMs }))]) {
+      await writeFile(join(home, '.ssh-mcp-settings.json'), raw);
+      const error = await call('remote_bash', args, 'INVALID_CONFIG');
+      assert.match(error.message, /inlineWaitMs/);
+      assert.deepEqual(remote.actions(), []);
+    }
+    assert.ok((await call('remote_bash', { ...args, background: true })).jobId);
+    assert.ok((await start(await connect('legacy'))).jobId);
+    assert.deepEqual(remote.calls.filter(c => c.action === 'task_start').map(c => c.request.quick), [undefined, undefined]);
+  });
+});
+
+it('slow registration leaves only the remaining foreground budget for a result page', async t => {
+  await fixture(t, async ({ connect, remote }) => {
+    const call = await connect('codex');
+    const send = remote.call;
+    let elapsed = 0, cost = 19000;
+    t.mock.method(performance, 'now', () => elapsed);
+    remote.call = async (...args) => {
+      const response = await send(...args);
+      if (args[0] === 'task_register') elapsed += cost;
+      return response;
+    };
+    const first = await start(call);
+    assert.equal(remote.calls[1].request.jobId, first.jobId);
+    assert.ok(remote.calls[1].request.inlineWaitMs > 0 && remote.calls[1].request.inlineWaitMs < 6000);
+    cost = 24500;
+    const second = await start(call);
+    assert.deepEqual(remote.calls[3].request, { protocol: 2, jobId: second.jobId });
+  });
+});
+
+it('global inline wait respects a shorter SSH exchange timeout without changing the execution timeout', async t => {
+  await fixture(t, async ({ connect, root, remote }) => {
+    const file = join(root, 'ssh.json');
+    const config = JSON.parse(await readFile(file, 'utf8'));
+    config.conn.commandTimeoutMs = 4000;
+    await writeFile(file, JSON.stringify(config));
+    const call = await connect('zcode');
+    await call('remote_bash', { intent: 'test', command: 'sleep 60', executionTimeoutMs: 90000 });
+    assert.equal(remote.calls[0].request.executionTimeoutMs, 90000);
+    assert.ok(remote.calls[1].request.inlineWaitMs > 0 && remote.calls[1].request.inlineWaitMs < 4000);
   });
 });
 
@@ -194,7 +265,7 @@ it('automatic v5 commands return the first output page without extra SSH calls o
       const calls = remote.calls.slice(index).filter(c => c.action !== 'maintenance');
       assert.deepEqual(calls.map(c => c.action), ['task_register', 'task_start']);
       assert.equal(calls[0].request.quick, undefined);
-      assert.deepEqual(calls[1].request, { protocol: 2, jobId, quick: true });
+      assert.deepEqual(calls[1].request, { protocol: 2, jobId, quick: true, inlineWaitMs: 10000 });
       const saved = await record(jobId);
       assert.equal(saved.quick, undefined);
       assert.equal(saved.output, undefined);
@@ -661,7 +732,7 @@ it('both v5 directories discourage habitual waits and help distinguishes host wa
       const description = name => tools.find(tool => tool.name === name).description;
       assert.match(description('remote_wait'), /once.*blocking.*start.*10s/i);
       assert.match(description('remote_wait'), /never poll/i);
-      assert.match(description('remote_bash'), /200 ?ms.*background=true.*remote_ack/i);
+      assert.match(description('remote_bash'), /10 ?s.*background=true.*remote_ack/i);
       assert.doesNotMatch(description('remote_bash'), /quick=true/);
       assert.doesNotMatch(description('remote_bash'), /remote_wait/);
       assert.match(description('remote_bash'), /yield.*sleep/i);
@@ -671,7 +742,7 @@ it('both v5 directories discourage habitual waits and help distinguishes host wa
         assert.match(description('remote_bash'), /opted_in.*at (handoff|registration)/i);
       }
       const { guide } = await call('remote_help');
-      assert.match(guide, /200 毫秒.*background=true/);
+      assert.match(guide, /10 秒.*background=true/);
       assert.doesNotMatch(guide, /quick=true|默认登记并启动持久远端任务后立即返回/);
       assert.match(guide, /remote_wait.*一次.*10 秒/);
       assert.match(guide, /不.*轮询/);

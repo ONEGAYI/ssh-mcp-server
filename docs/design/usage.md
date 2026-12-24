@@ -22,7 +22,7 @@ Windows x64 内网电脑请完整解压离线包到固定目录，退出 ZCode�
 插件只注册 `ssh-mcp-workspace`，包含 `remote_setup` 和 20 个日常工具：
 
 - `remote_setup` 管理项目绑定和迁移，新 ZCode 绑定只写绑定和必要连接配置，不写项目级 MCP 或钩子。
-- `ssh-mcp-workspace`（`build/core/plugin-zcode.js`）按工作区发现绑定配置与请求 `_meta.session_id` 推断会话；主命令入口是 `remote_bash`（第一参数 `intent`，第二参数 `command`），默认在启动后最多等 200 毫秒返回结果，否则保留 `jobId` 转后台；每用户单例共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒，处理结果后用 `remote_ack` 确认。
+- `ssh-mcp-workspace`（`build/core/plugin-zcode.js`）按工作区发现绑定配置与请求 `_meta.session_id` 推断会话；主命令入口是 `remote_bash`（第一参数 `intent`，第二参数 `command`），默认在启动后最多等 10 秒返回结果，否则保留 `jobId` 转后台；每用户单例共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒，处理结果后用 `remote_ack` 确认。
 - `PreToolUse` 在本插件 `remote_bash` 前预启动共享服务。插件级 `Stop`/`UserPromptSubmit` 负责有待办时补接与离线恢复提示（不连 SSH，无需工作区信任）；`SessionStart` 按每绑定 `sessionStart` 开关注入远端规则/技能，默认关闭。
 - 传输（`remote_upload`/`remote_download`）的后台驱动由共享等待服务托管，不进入扩展唤醒完成事件账本；在原会话用 `remote_transfer_pending` 找回编号，用原工具查 `status`、按需 `resume`，处理终态后 `ack`。
 - 旧项目迁移：`remote_setup action="migrate_zcode"` 无 revision 只预览，带同一 revision 确认后按 hooks→MCP 顺序清理归属旧条目；Codex/AGY、外来条目、profile、任务/传输状态与 SSH 配置保留。手动入口见 `scripts/setup-workspace.mjs --zcode-migration`。
@@ -353,11 +353,25 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 
 ### 后台任务
 
-两端 v5 插件直接使用 `remote_bash({ "intent": "查看当前目录", "command": "pwd" })`。仍登记持久任务；仅在首次启动时，远端额外给 worker 200 毫秒的完成窗口。这个窗口不包括建连、部署、登记、输出读取或本机交接，不是整次调用的时限。
+两端 v5 插件直接使用 `remote_bash({ "intent": "查看当前目录", "command": "pwd" })`。仍登记持久任务；仅在首次启动时，远端默认给 worker 最多 10 秒的完成窗口，命令结束即返回。这个窗口不包括建连、部署、登记、输出读取或本机交接，不是整次调用的时限。
 
 - 返回 `state: "exited"`，直接看 `exitCode`、`stdout` 和 `stderr`，不再发起短观察。空流省略，文本与二进制规则同 `remote_output`，每个流最多带回 4096 字节。某流 `hasMore: true` 时才按该流 `nextOffset` 续读。例如标准输出未完且没有标准错误时可用 `remote_output({ "jobId": "...", "stdoutOffset": 4096 })`。`outputTruncated: true` 表示远端保存的日志本身不完整，检查 `reason`。处理后再 `remote_ack`，可合并多条确认。
 - 返回 `state: "starting"`，按后台任务处理。窗口结束不终止命令；不要为拿到快速结果再执行一次。长任务或不希望首屏带回输出时传 `background: true`，跳过等待。
 - 兼容 v5.1.3：只传 `quick: false` 仍直接后台，`quick: true` 与新默认行为相同。同时提供时以 `background` 为准。旧工作区入口的参数和回执不变。
+
+<a id="inline-wait"></a>
+
+#### 全局首屏等待窗口
+
+如果经常需要额外调用 `remote_wait` 和 `remote_output` 才能看到几秒内完成的命令，可以在本机用户目录创建 `~/.ssh-mcp-settings.json`（Windows 为 `%USERPROFILE%/.ssh-mcp-settings.json`）。例如要将窗口改为 15 秒：
+
+```json
+{ "inlineWaitMs": 15000 }
+```
+
+- 两端插件的所有绑定共用。每次自动模式启动时读取一次，不用重启；已经启动的任务按原窗口处理。不向远端同步配置文件。
+- 允许 0–20000 的整数，单位毫秒。省略文件或字段恢复 10000；0 表示直接后台。错误的 JSON 或无效的值会在登记前报 `INVALID_CONFIG`，修正文件即可。显式 `background: true` 不依赖该设置。
+- 25 秒前台总预算和连接的 `commandTimeoutMs` 仍有效。若剩余时间不足，会缩短或跳过首屏等待，为回包和服务交接留出时间。这个设置不会修改命令执行上限 `executionTimeoutMs` 或单次观察上限 `remote_wait`。
 
 默认模式可复用当前 SSH 连接内的 Python 执行器，不额外监听端口。空闲 30 秒后本端释放通道，下次可能重新加载；已启动的后台命令不受影响。已有命令过滤、命令模板或并发占用时仍走单次执行。时间对照见[短命令延迟报告](ssh-latency.md)。
 

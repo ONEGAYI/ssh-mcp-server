@@ -418,7 +418,9 @@ class RemoteAgentTest(unittest.TestCase):
                     f.write(str(payload.get('pid')) + '\n')
 
         with mock.patch.object(agent, 'atomic_json', observe):
-            result = agent.task_start(root, {'protocol': 2, 'jobId': job_id, 'quick': True}, channel=True)
+            # Inspect both identities while the one-second command is still live.
+            result = agent.task_start(root, {'protocol': 2, 'jobId': job_id, 'quick': True,
+                                             'inlineWaitMs': 200}, channel=True)
         self.assertIn(result['state'], ('starting', 'running'))
         running = agent.describe(root, job_id)
         self.assertEqual(running['state'], 'running')
@@ -471,7 +473,8 @@ class RemoteAgentTest(unittest.TestCase):
                 slow = send(6, 'task_register', {'protocol': 2, 'command': 'sleep 1; echo done',
                                                 'cwd': str(self.root)})['result']['jobId']
                 receipt = send(7, 'task_start', dict(ref, jobId=slow))['result']
-                self.assertNotIn('output', receipt)
+                self.assertEqual(receipt['exitCode'], 0)
+                self.assertEqual(base64.b64decode(receipt['output']['stdout']['data']), b'done\n')
             finally:
                 proc.stdin.close()
                 proc.wait(timeout=2)
@@ -512,11 +515,34 @@ class RemoteAgentTest(unittest.TestCase):
             result = agent.task_start(root, {'protocol': 2, 'jobId': job_id, 'quick': True})
         self.assertEqual(result['exitCode'], 0)
 
+    def test_quick_window_default_and_configured_budget(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import agent
+        root = self.root / 'state'
+        root.mkdir()
+        for params, expected in [({}, 10000), ({'inlineWaitMs': 725}, 725)]:
+            job = agent.task_register(root, {'protocol': 2, 'cwd': str(self.root), 'command': 'true'})['jobId']
+            real_poll = agent.select.poll()
+            with mock.patch.object(agent.select, 'poll', return_value=mock.Mock(wraps=real_poll)) as poll:
+                result = agent.task_start(root, dict(params, protocol=2, jobId=job, quick=True))
+                poll.return_value.poll.assert_called_once_with(expected)
+                self.assertEqual(result['exitCode'], 0)
+
+    def test_invalid_window_is_rejected_before_dispatch(self):
+        job = self.call('task_register', {'protocol': 2, 'cwd': str(self.root),
+                        'command': 'touch should-not-start'})['result']['jobId']
+        for value in [-1, 20001, True, 2.5, '100', None]:
+            reply = self.call('task_start', {'protocol': 2, 'jobId': job, 'quick': True, 'inlineWaitMs': value})
+            self.assertFalse(reply['ok'])
+            self.assertEqual(reply['error']['code'], 'INVALID_TIMEOUT')
+        self.assertEqual(self.call('status', {'jobId': job})['result']['state'], 'prepared')
+        self.assertFalse((self.root / 'should-not-start').exists())
+
     def test_quick_window_does_not_bound_or_kill_the_command(self):
         job_id = self.call('task_register', {'protocol': 2, 'cwd': str(self.root),
                            'command': 'sleep 1; echo ok'})['result']['jobId']
         ref = {'jobId': job_id, 'protocol': 2}
-        result = self.call('task_start', dict(ref, quick=True))['result']
+        result = self.call('task_start', dict(ref, quick=True, inlineWaitMs=60))['result']
         self.assertIn(result['state'], ('starting', 'running'))
         self.assertNotIn('output', result)
         self.assertEqual(self.wait_exit(job_id)['exitCode'], 0)

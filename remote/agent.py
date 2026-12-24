@@ -20,6 +20,8 @@ from common import AgentError, atomic_json, read_json
 
 PROTOCOL = 'SSH_MCP_V1 '
 PROTOCOL_VERSION = 2
+DEFAULT_INLINE_WAIT_MS = 10000
+MAX_INLINE_WAIT_MS = 20000
 TERMINAL = frozenset(('exited', 'cancelled', 'interrupted'))
 # Task log writes are an unbounded unknown increment: past this many bytes
 # the worker re-checks the workspace quota (spec 7.2) before saving more.
@@ -300,6 +302,12 @@ def task_start(root, request, channel=False, launch_id=None):
         registration = read_json(path / 'registration.json')
         if not os.path.isdir(registration['cwd']):
             raise AgentError('INVALID_CWD', 'Working directory must exist when starting a new task')
+        # An optional result page never changes the immutable registration
+        # or the command's execution timeout. Reject invalid budgets before
+        # committing request.json, which can authorize crash recovery.
+        wait_ms = request.get('inlineWaitMs', DEFAULT_INLINE_WAIT_MS) if request.get('quick') is True else 0
+        if type(wait_ms) is not int or not 0 <= wait_ms <= MAX_INLINE_WAIT_MS:
+            raise AgentError('INVALID_TIMEOUT', 'Invalid inlineWaitMs')
         normalized = {'jobId': job_id, 'command': registration['command'], 'cwd': registration['cwd'],
                       'env': registration['env'], 'executionTimeoutMs': registration['executionTimeoutMs'],
                       'maxOutputBytes': registration['maxOutputBytes']}
@@ -318,7 +326,7 @@ def task_start(root, request, channel=False, launch_id=None):
         state = {'schemaVersion': 1, 'jobId': job_id, 'state': 'starting', 'createdAt': time.time(),
                  'requestHash': registration['requestHash']}
         atomic_json(path / 'state.json', state)
-        quick = request.get('quick') is True
+        quick = wait_ms > 0
         with (path / 'launcher.log').open('ab') as log:
             if channel:
                 done = fork_worker(root, job_id, log)
@@ -344,7 +352,7 @@ def task_start(root, request, channel=False, launch_id=None):
             with done:
                 closed = select.poll()
                 closed.register(done, 0)
-                if not closed.poll(200):
+                if not closed.poll(wait_ms):
                     return launched
             if not channel:
                 child.poll()
