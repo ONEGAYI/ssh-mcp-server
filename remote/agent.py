@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import selectors
 import signal
 import subprocess
@@ -262,10 +263,33 @@ def task_start(root, request):
         state = {'schemaVersion': 1, 'jobId': job_id, 'state': 'starting', 'createdAt': time.time(),
                  'requestHash': registration['requestHash']}
         atomic_json(path / 'state.json', state)
+        quick = request.get('quick') is True
         with (path / 'launcher.log').open('ab') as log:
-            subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root), '_worker', '--job-id', job_id],
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
-        return describe(root, job_id)
+            child = subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root), '_worker', '--job-id', job_id],
+                                     stdin=subprocess.PIPE if quick else subprocess.DEVNULL,
+                                     stdout=log, stderr=log, start_new_session=True, close_fds=True)
+        launched = describe(root, job_id)
+
+    # Wait only for our own newly spawned worker, outside the launch lock.
+    # This budget never changes the execution timeout or the detached session.
+    if quick:
+        try:
+            # The worker never reads stdin; bash still gets /dev/null. Linux
+            # signals POLLERR on our write end when the worker exits. Subscribe
+            # only to closure, not writability; no timed waitpid backoff.
+            with child.stdin:
+                closed = select.poll()
+                closed.register(child.stdin, 0)
+                if not closed.poll(200):
+                    return launched
+            child.poll()
+            state = describe(root, job_id)
+            if state['state'] == 'exited':
+                return dict(state, output=output(root, {'jobId': job_id, 'maxBytes': 4096}))
+        except (OSError, ValueError, AgentError):
+            # A missing optional page must not turn a confirmed launch into a retry.
+            pass
+    return launched
 
 
 def start(root, request):

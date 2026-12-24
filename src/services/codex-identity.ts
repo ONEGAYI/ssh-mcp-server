@@ -54,6 +54,9 @@ async function directory(path: string) {
   return { root, id: String(dev) + ":" + String(ino) };
 }
 
+// The Windows account SID is process-wide. Directory ownership, pins, ACLs
+// and call IDs are still checked under the current home on every operation.
+let processSid: string | undefined;
 async function privateDir(home: string, create = true) {
   let owner = String(process.getuid?.());
   const run = promisify(execFile);
@@ -62,10 +65,12 @@ async function privateDir(home: string, create = true) {
   if (system) {
     // Use the process token, not USERNAME or a project path. Partition users
     // even if a custom CODEX_HOME is shared.
-    const user = await run(join(system, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], opts);
-    const sid = /"(S-[0-9-]+)"\s*$/.exec(user.stdout)?.[1];
-    if (!sid) throw unavailable();
-    owner = sid;
+    if (!processSid) {
+      const user = await run(join(system, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], opts);
+      processSid = /"(S-[0-9-]+)"\s*$/.exec(user.stdout)?.[1];
+      if (!processSid) throw unavailable();
+    }
+    owner = processSid;
   }
   const dir = join(home, "ssh-mcp-pretool-v1-" + owner);
   if (create) await mkdir(dir, { recursive: true, mode: 0o700 });

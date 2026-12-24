@@ -110,6 +110,29 @@ async function pair(settings, host, call, tasks, home, record) {
   }
 }
 
+export async function readCommand(call, command, row, quick, lateResult) {
+  const receipt = await call('bash', { command, intent: 'SSH latency probe', ...(quick && { quick: true }) }, row);
+  const received = performance.now();
+  check(receipt.jobId, 'BAD_JOB');
+  if (quick) {
+    row.quickHit = receipt.state === 'exited';
+    if (row.quickHit) {
+      check(receipt.exitCode === 0 && !receipt.outputTruncated, 'COMMAND_FAILED');
+      return receipt;
+    }
+  }
+  check(receipt.observing, 'HANDOFF_FAILED');
+  const job = { jobId: receipt.jobId };
+  const result = await call('wait', { ...job, waitTimeoutMs: 10000 }, row);
+  if (result.timedOut) {
+    row.waitTimedOut = true;
+    Object.assign(row, await lateResult(job.jobId, received));
+  } else check(result.task.state === 'exited' && result.task.exitCode === 0, 'COMMAND_FAILED');
+  const output = await call('output', job, row);
+  check(output.jobId === job.jobId, 'BAD_JOB');
+  return output;
+}
+
 async function sampleHost(settings, host, command, script, expected, record) {
   const { bundle, node, profile, Client, StdioClientTransport } = settings;
   const codex = host === 'codex';
@@ -178,16 +201,9 @@ async function sampleHost(settings, host, command, script, expected, record) {
       const row = { host, command, mode, hookMs: 0, ...(mode === 'cold' && { startupMs }) };
       const start = performance.now(), traceStart = traces.length;
       try {
-        const receipt = await call('bash', { command: script, intent: 'SSH latency probe' }, row);
-        const received = performance.now();
-        check(receipt.jobId && receipt.observing, 'HANDOFF_FAILED');
-        const job = { jobId: receipt.jobId };
-        const result = await call('wait', { ...job, waitTimeoutMs: 10000 }, row);
-        if (result.timedOut) {
-          row.waitTimedOut = true;
-          Object.assign(row, await localEvent(home, tasks, job.jobId, start, received - row.bashMs, received));
-        } else check(result.task.state === 'exited' && result.task.exitCode === 0, 'COMMAND_FAILED');
-        const output = await call('output', job, row);
+        const output = await readCommand(call, script, row, settings.quick,
+          (jobId, received) => localEvent(home, tasks, jobId, start, received - row.bashMs, received));
+        const job = { jobId: output.jobId };
         row.toOutputMs = elapsed(start);
         check(!output.stdout?.hasMore && !output.stderr && (output.stdout?.text ?? '') === expected, 'OUTPUT_MISMATCH');
         check((await call('ack', job, row)).acknowledged, 'ACK_FAILED');
@@ -212,8 +228,9 @@ async function sampleHost(settings, host, command, script, expected, record) {
 }
 
 async function main() {
-  const { values: opts } = parseArgs({ options: { events: { type: 'boolean' }, ...Object.fromEntries(
+  const { values: opts } = parseArgs({ options: { events: { type: 'boolean' }, quick: { type: 'boolean' }, ...Object.fromEntries(
     ['bundle', 'workspace', 'ssh', 'ssh-config', 'list', 'rounds', 'completion'].map(key => [key, { type: 'string' }])) } });
+  check(!(opts.events && opts.quick), 'CHOOSE_EVENTS_OR_QUICK');
   if (opts.completion) {
     check(Object.keys(opts).length === 1, 'COMPLETION_ONLY');
     print(workerTiming(await read(opts.completion)));
@@ -239,10 +256,10 @@ async function main() {
   const root = zcode.remoteRoot;
   check(!/['\r\n]/.test(root), 'UNSUPPORTED_REMOTE_ROOT');
   const settings = { node, bundle, profile, Client, StdioClientTransport, version,
-    events: opts.events, commands, controls: {}, workspaceApi };
+    events: opts.events, quick: opts.quick, commands, controls: {}, workspaceApi };
   const samples = [];
   const record = row => { samples.push(row); print(row); };
-  print({ version, rounds, unit: 'ms', order: 'cold then warm', startup: 'separate', hooks: 'included in total' });
+  print({ version, rounds, quick: !!opts.quick, unit: 'ms', order: 'cold then warm', startup: 'separate', hooks: 'included in total' });
   try {
     for (let n = 0; n < rounds; n++) {
       for (const [command, script] of Object.entries(commands)) {

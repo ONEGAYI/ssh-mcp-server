@@ -89,6 +89,88 @@ async function fixture(t, run, { useClient = false } = {}) {
 const start = (call, command = 'sleep 60') => call('remote_bash', { intent: 'run', command });
 const ids = ({ tasks }) => tasks.map(task => task.jobId).sort();
 
+it('quick v5 commands return the first output page without extra SSH calls or implicit ack', async t => {
+  await fixture(t, async ({ connect, remote, record }) => {
+    const send = remote.call;
+    const chunk = (data, totalBytes) => {
+      const bytes = Buffer.from(data);
+      return { data: bytes.toString('base64'), startOffset: 0, nextOffset: bytes.length,
+        totalBytes: totalBytes ?? bytes.length, hasMore: bytes.length < totalBytes };
+    };
+    remote.call = async (action, request, options) => {
+      const result = await send(action, request, options);
+      if (action !== 'task_start' || !request.quick) return result;
+      const { jobId } = request;
+      remote.complete(jobId, { exitCode: 7 });
+      return { ...remote.tasks.get(jobId), requestHash: 'private', workerPid: 123, outputTruncated: true,
+        reason: 'OUTPUT_LIMIT', output: { jobId, state: 'exited', terminal: true,
+          stdout: chunk('结果'), stderr: chunk([0xff], 2) } };
+    };
+    for (const host of ['codex', 'zcode']) {
+      const call = await connect(host);
+      const index = remote.calls.length;
+      const result = await call('remote_bash', { intent: 'run', command: 'exit 7', quick: true });
+      const { jobId } = result;
+      assert.deepEqual(result, { jobId, state: 'exited', exitCode: 7, binding: 'alpha',
+        reason: 'OUTPUT_LIMIT', outputTruncated: true, stdout: { text: '结果' },
+        stderr: { data: '/w==', nextOffset: 1, hasMore: true } });
+      // A previous pending call may have scheduled independent workspace maintenance.
+      const calls = remote.calls.slice(index).filter(c => c.action !== 'maintenance');
+      assert.deepEqual(calls.map(c => c.action), ['task_register', 'task_start']);
+      assert.equal(calls[0].request.quick, undefined);
+      assert.deepEqual(calls[1].request, { protocol: 2, jobId, quick: true });
+      const saved = await record(jobId);
+      assert.equal(saved.quick, undefined);
+      assert.equal(saved.output, undefined);
+      assert.deepEqual(ids(await call('remote_pending')), [jobId]);
+      assert.equal((await call('remote_ack', { jobId })).acknowledged, true);
+      assert.deepEqual(ids(await call('remote_pending')), []);
+    }
+  });
+});
+
+it('v5 single ack validates the terminal result in one remote exchange and refuses a wrong receipt', async t => {
+  await fixture(t, async ({ connect, remote }) => {
+    const call = await connect('codex');
+    const { jobId } = await start(call);
+    const original = remote.call;
+    const offset = remote.calls.length;
+    remote.complete(jobId);
+    remote.call = async (...args) => {
+      const result = await original(...args);
+      if (args[0] === 'ack_batch') result[0].jobId = 'wrong-id';
+      return result;
+    };
+    await call('remote_ack', { jobId }, 'INVALID_HELPER_RESPONSE');
+    assert.deepEqual(ids(await call('remote_pending')), [jobId]);
+    remote.call = original;
+    assert.deepEqual(await call('remote_ack', { jobId }), { jobId, acknowledged: true });
+    assert.deepEqual(remote.actions().slice(offset).filter(a => a !== 'maintenance'), ['ack_batch', 'ack_batch']);
+  });
+});
+
+it('quick misses keep the ordinary handoff, including a mismatched output and a slow command', async t => {
+  await fixture(t, async ({ connect, remote }) => {
+    const call = await connect('codex');
+    const plain = await start(call);
+    assert.equal('quick' in remote.calls[1].request, false);
+    const args = { intent: 'run', command: 'sleep 60', quick: true };
+    const slow = await call('remote_bash', args);
+    assert.deepEqual(slow, { ...plain, jobId: slow.jobId });
+    const send = remote.call;
+    remote.call = async (...args) => {
+      const result = await send(...args);
+      if (args[0] !== 'task_start') return result;
+      const empty = { data: '', startOffset: 0, nextOffset: 0, totalBytes: 0, hasMore: false };
+      return { ...result, state: 'exited', exitCode: 0, output: {
+        jobId: 'another-job', terminal: true, state: 'exited', stdout: empty, stderr: empty } };
+    };
+    const stale = await call('remote_bash', args);
+    assert.deepEqual(stale, { ...plain, jobId: stale.jobId });
+    assert.deepEqual(remote.actions(), Array(3).fill(['task_register', 'task_start']).flat());
+  });
+});
+
 // Exercise the v5 MCP handlers with the real task protocol and no SSH credentials.
 // Advance only the plugin's foreground timer, not the SDK or the service.
 for (const host of ['zcode', 'codex']) {
@@ -377,6 +459,7 @@ it('both v5 directories discourage habitual waits and help distinguishes host wa
       const description = name => tools.find(tool => tool.name === name).description;
       assert.match(description('remote_wait'), /once.*blocking.*start.*10s/i);
       assert.match(description('remote_wait'), /never poll/i);
+      assert.match(description('remote_bash'), /quick.*remote_ack/);
       assert.doesNotMatch(description('remote_bash'), /remote_wait/);
       assert.match(description('remote_bash'), /yield.*sleep/i);
       assert.match(description('remote_bash'), host === 'codex' ? /passive/i : /idle/i);
@@ -555,7 +638,7 @@ it('same session and binding names cannot share tasks across hosts, projects, ho
     const batch = await codex('remote_ack', { jobIds: [a, b, c, a] });
     assert.deepEqual(batch.acknowledged, [a, c]);
     assert.deepEqual(batch.failed.map(row => [row.jobId, row.code]), [[b, 'TASK_SCOPE_MISMATCH']]);
-    assert.deepEqual(remote.calls.filter(x => x.action === 'ack_batch').map(x => x.request.jobIds), [[a, c]]);
+    assert.deepEqual(remote.calls.filter(x => x.action === 'ack_batch').map(x => x.request.jobIds), [[b], [a, c]]);
     assert.deepEqual(ids(await codex('remote_pending')), []);
     assert.deepEqual(ids(await zcode('remote_pending')), []);
   });
@@ -636,7 +719,7 @@ it('only known ZCode legacy tasks can be recovered and mixed with new results on
     const batch = await zcode('remote_ack', { jobIds: [second, fresh, unknown.jobId] });
     assert.deepEqual(batch.acknowledged, [second, fresh]);
     assert.deepEqual(batch.failed.map(x => x.jobId), [unknown.jobId]);
-    assert.deepEqual(remote.calls.filter(x => x.action === 'ack_batch').map(x => x.request.jobIds), [[second, fresh]]);
+    assert.deepEqual(remote.calls.filter(x => x.action === 'ack_batch').map(x => x.request.jobIds), [[first], [second, fresh]]);
     assert.deepEqual(ids(await zcode('remote_pending')), []);
   });
 });

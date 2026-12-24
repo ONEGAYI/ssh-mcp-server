@@ -2,6 +2,27 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixedCommands, summarize, eventTiming, localEvent } from '../scripts/probes/v5-latency.mjs';
 
+test('short-command probe records inline hits, charges a miss to the original job and never resubmits', async () => {
+  const { readCommand } = await import('../scripts/probes/v5-latency.mjs');
+  for (const hit of [true, false]) {
+    const calls = [], row = {};
+    const call = async (tool, args) => {
+      calls.push([tool, args]);
+      const done = { jobId: 'once', state: 'exited', exitCode: 0, stdout: { text: 'ok' } };
+      if (tool === 'bash') return hit ? done : { jobId: 'once', state: 'starting', observing: true };
+      if (tool === 'wait') return { task: done };
+      if (tool === 'output') return done;
+      throw new Error('unexpected call');
+    };
+    const output = await readCommand(call, 'echo ok', row, true);
+    assert.equal(output.stdout.text, 'ok');
+    assert.equal(row.quickHit, hit);
+    assert.equal(calls[0][1].quick, true);
+    assert.deepEqual(calls.map(c => c[0]), hit ? ['bash'] : ['bash', 'wait', 'output']);
+    for (const [, args] of calls.slice(1)) assert.equal(args.jobId, 'once');
+  }
+});
+
 test('latency probe only measures fixed read-only commands inside the selected workspace', () => {
   assert.deepEqual(fixedCommands('unit_test_cases/'), { echo: 'echo ok', ls: "ls -1 -- 'unit_test_cases/'" });
   for (const bad of ['../other', '/home', 'a/../b', '$(cmd)', 'x; echo injection', "a'b", '']) {

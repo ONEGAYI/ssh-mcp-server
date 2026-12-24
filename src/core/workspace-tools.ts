@@ -352,7 +352,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     z.object(scope({ jobId: jobId.optional(), jobIds: z.array(jobId).min(1).max(50).optional() }))
       .refine(input => (input.jobId === undefined) !== (input.jobIds === undefined), "Supply exactly one of jobId or jobIds"),
     async ({ input, sessionId: owner, context, signal: requestSignal }) => {
-      if (input.jobId !== undefined) {
+      if (!plugin && input.jobId !== undefined) {
         const record = await own(context, owner, input.jobId);
         await context.runtime.tasks.acknowledge(input.jobId, owner, requestSignal, record.origin);
         return { acknowledged: true, jobId: input.jobId };
@@ -360,7 +360,17 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       // Leave five seconds for the reply under a 30s host deadline. Batch
       // confirmation never waits for routine maintenance or per-job status.
       const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(25_000)]);
-      return context.runtime.tasks.acknowledgeBatch(input.jobIds, owner, signal, undefined, context.origin, legacyZcode(context, owner));
+      // The batch protocol checks ownership locally and returns the validated
+      // terminal state with the remote receipt. No separate status round trip.
+      const result = await context.runtime.tasks.acknowledgeBatch(input.jobIds ?? [input.jobId],
+        owner, signal, undefined, context.origin, legacyZcode(context, owner));
+      if (input.jobId === undefined) return result;
+      if (result.failed.length) throw result.failed[0];
+      if (result.acknowledged[0] !== input.jobId) {
+        signal.throwIfAborted();
+        throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Missing acknowledgement");
+      }
+      return { acknowledged: true, jobId: input.jobId };
     }, false);
 }
 

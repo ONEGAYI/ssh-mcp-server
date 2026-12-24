@@ -63,7 +63,8 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
   close(): Promise<void>;
 } {
   const toolNames = new Set<string>();
-  const bash = "Start a persistent command. Keep jobId; observing=true means background tracking. Work or yield (end turn); never sleep, poll or restart an uncertain launch. "
+  const bash = "Start a persistent command. Use quick=true for short commands. If exited, use inline output (remote_output for hasMore), then remote_ack after handling. "
+    + "Otherwise keep jobId; observing=true means background tracking. Work or yield (end turn); never sleep, poll or restart an uncertain launch. "
     + (options.host === "zcode"
       ? "Stop can retry handoff. An authorized extension can notify the idle session."
       : "opted_in confirms authorization at handoff only; delivery is rechecked. Otherwise assume passive recovery: report pending work and resume in this thread.");

@@ -1,5 +1,4 @@
 import { codexHookIdentity, registerCodexCall } from "../services/codex-identity.js";
-import { prewarmForBinding } from "../services/plugin-preflight.js";
 
 // Codex has no Stop hook. Start the detached host here, not in the MCP's
 // Windows process job. Only inspect the local profile; no SSH in this hook.
@@ -12,7 +11,9 @@ async function prepareService(event: NonNullable<Awaited<ReturnType<typeof regis
   if (tool !== "mcp__ssh_mcp_workspace__remote_bash" &&
       !(transfer && (action === undefined || action === "start" || action === "resume" || action === "status" || action === "cancel"))) return;
   const identity = await codexHookIdentity(event).catch(() => undefined);
-  if (identity && await prewarmForBinding({ host: "codex", cwd: identity.cwd }, binding) === "unavailable") {
+  if (!identity) return;
+  const { prewarmForBinding } = await import("../services/plugin-preflight.js");
+  if (await prewarmForBinding({ host: "codex", cwd: identity.cwd }, binding) === "unavailable") {
     process.stderr.write("SSH MCP: background service unavailable. Use the tool receipt; resume on the next prompt, do not poll.\n");
   }
 }

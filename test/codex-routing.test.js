@@ -67,6 +67,30 @@ async function fixture(t) {
   return { a, b, home, plugin, env, register, connect };
 }
 
+test('Codex reuses only the Windows process SID, not the project pin or directory ACL', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const { ChildProcess } = await import('node:child_process');
+  const { registerCodexCall, codexHookIdentity, claimCodexCall } = await import('../build/services/codex-identity.js');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'codex-sid-')));
+  const prev = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = root;
+  t.after(async () => {
+    if (prev === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prev;
+    await rm(root, { recursive: true, force: true });
+  });
+  const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
+  const event = hook(root);
+  await registerCodexCall(event);
+  await codexHookIdentity(event);
+  await claimCodexCall('remote_bindings', metadata(event));
+  await assert.rejects(codexHookIdentity({ ...event, cwd: tmpdir() }), { code: 'CODEX_WORKSPACE_CONFLICT' });
+  const commands = spawn.mock.calls.map(c => c.arguments[0].file.toLowerCase());
+  assert.equal(commands.filter(p => p.endsWith('whoami.exe')).length, 1);
+  assert.equal(commands.filter(p => p.endsWith('icacls.exe')).length, 2);
+});
+
 test('Codex PreToolUse still returns within its hook budget if the service accepts but never answers hello', async t => {
   const { a, env, plugin } = await fixture(t);
   const { createServer } = await import('node:net');

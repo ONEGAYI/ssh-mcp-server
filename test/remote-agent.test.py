@@ -243,6 +243,51 @@ class RemoteAgentTest(unittest.TestCase):
         observed.assert_called_once_with(target)
         self.assertEqual(json.loads(target.read_text()), {'a': 1, 'b': 2})
 
+    def test_quick_output_uses_existing_pages_and_never_restarts_or_acknowledges(self):
+        job_id = self.call('task_register', {'protocol': 2, 'cwd': str(self.root),
+                           'command': 'printf x >> count; printf "%05000d" 1; printf bad >&2; exit 7'})['result']['jobId']
+        ref = {'jobId': job_id, 'protocol': 2}
+        result = self.call('task_start', dict(ref, quick=True))['result']
+        self.assertEqual(result['state'], 'exited')
+        self.assertEqual(result['exitCode'], 7)
+        self.assertEqual(result['output'], self.call('output', dict(ref, maxBytes=4096))['result'])
+        self.assertTrue(result['output']['stdout']['hasMore'])
+        self.assertEqual(result['output']['stdout']['nextOffset'], 4096)
+        self.assertEqual(base64.b64decode(result['output']['stderr']['data']), b'bad')
+        self.assertNotIn('output', self.call('status', ref)['result'])
+        self.assertNotIn('output', self.call('task_start', ref)['result'])
+        self.assertEqual(self.call('task_start', dict(ref, quick=True))['result']['exitCode'], 7)
+        self.assertEqual((self.root / 'count').read_text(), 'x')
+        self.assertFalse((self.root / 'state' / 'jobs' / job_id / 'ack.json').exists())
+
+    def test_quick_launch_waits_for_worker_exit_without_timed_process_polling(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import agent
+        root = self.root / 'state'
+        root.mkdir()
+        job_id = agent.task_register(root, {'protocol': 2, 'cwd': str(self.root), 'command': 'true'})['jobId']
+        original = subprocess.Popen.wait
+
+        def no_poll(proc, timeout=None):
+            code = original(proc)
+            self.assertIsNone(timeout, 'do not use Popen.wait timeout/backoff on the fast path')
+            return code
+
+        with mock.patch.object(subprocess.Popen, 'wait', no_poll):
+            result = agent.task_start(root, {'protocol': 2, 'jobId': job_id, 'quick': True})
+        self.assertEqual(result['exitCode'], 0)
+
+    def test_quick_window_does_not_bound_or_kill_the_command(self):
+        job_id = self.call('task_register', {'protocol': 2, 'cwd': str(self.root),
+                           'command': 'sleep 1; echo ok'})['result']['jobId']
+        ref = {'jobId': job_id, 'protocol': 2}
+        result = self.call('task_start', dict(ref, quick=True))['result']
+        self.assertIn(result['state'], ('starting', 'running'))
+        self.assertNotIn('output', result)
+        self.assertEqual(self.wait_exit(job_id)['exitCode'], 0)
+        page = self.call('output', ref)['result']
+        self.assertEqual(base64.b64decode(page['stdout']['data']), b'ok\n')
+
     def test_protocol_v2_registers_before_executing_and_rejects_unregistered_ids(self):
         registered = self.call('task_register', {'protocol': 2, 'cwd': str(self.root),
                                                  'command': 'printf once >> v2-counter'})

@@ -56,6 +56,8 @@ export interface TaskStartOptions {
   onStartFailure?: (cause: unknown) => void;
   signal?: AbortSignal;
   onDispatch?: (jobId: string) => void;
+  /** Opt in to a bounded first page on the initial dispatch, never on replay. */
+  onQuickResult?: (result: RemoteTask) => void;
 }
 
 export interface TaskRecord extends TaskRequest {
@@ -230,7 +232,9 @@ export class TaskService {
     let dispatched = false;
     try {
       checkStart();
-      await this.remote.call("task_start", { protocol: 2, jobId: record.jobId }, {
+      const started = await this.remote.call<RemoteTask>("task_start", {
+        protocol: 2, jobId: record.jobId, ...(options.onQuickResult && { quick: true }),
+      }, {
         onPhase: progress("task_start"),
         beforeSend: () => {
           checkStart();
@@ -239,6 +243,10 @@ export class TaskService {
         },
       });
       await atomicJson(join(directory, "started.json"), { confirmed: true });
+      if (options.onQuickResult && started?.jobId === record.jobId && started.state === "exited") {
+        traceWorker(started);
+        options.onQuickResult(started);
+      }
     } catch (cause) {
       options.onStartFailure?.(cause);
       // Before the transport writes stdin, neither cancellation nor a failed

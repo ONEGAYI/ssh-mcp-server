@@ -280,6 +280,13 @@ ZCode / Codex 插件的 `remote_search`（搜内容）与 `remote_find`（找文
 
 全量仍排除 `.git`，遵守目录权限和扫描预算。详见[搜索与分页](docs/design/usage.md#search-scope)。
 
+### 短命令直接看结果
+
+在 Codex 和 ZCode 插件中，查路径、看版本等短命令建议用 `remote_bash({ "intent": "查看当前目录", "command": "pwd", "quick": true })`。
+
+- 返回 `exited`：直接看退出码和输出，空流省略。仅在 `hasMore: true` 时按该流的 `nextOffset` 续读。处理后再 `remote_ack`，不必先查状态。
+- 返回 `starting`：同一任务继续在后台运行，保留 `jobId`，不要重发。构建、长测试等直接省略 `quick`。
+
 ### 后台构建与完成回传
 
 两个插件都在命令执行前用 `PreToolUse` 按需启动服务。以本次 `remote_bash` 的 `observing` 判断任务是否已被接管，不用启动前的服务状态猜测。收到 `nextAction: "work_or_yield"`，有独立工作就继续，否则汇报进度并结束回合，不用 `sleep` 或循环查状态。

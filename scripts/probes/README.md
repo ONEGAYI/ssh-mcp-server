@@ -27,12 +27,15 @@ $common = @('--bundle', $pack, '--workspace', 'D:\test\.ssh-mcp-workspace.json',
             '--ssh', 'centos7', '--list', 'unit_test_cases/', '--rounds', '3')
 & "$pack\runtime\node.exe" .\scripts\probes\v5-latency.mjs @common > single.jsonl 2> single.err
 "EXIT=$LASTEXITCODE"
+& "$pack\runtime\node.exe" .\scripts\probes\v5-latency.mjs @common --quick > quick.jsonl 2> quick.err
+"EXIT=$LASTEXITCODE"
 & "$pack\runtime\node.exe" .\scripts\probes\v5-latency.mjs @common --events > events.jsonl 2> events.err
 "EXIT=$LASTEXITCODE"
 ```
 
 - 固定执行 `echo ok` 和 `ls -1 -- <相对目录>`。可省略 `--list` 以列当前根目录；选小目录，不能有跨页、非文本文件名或两次不同的列表。可选 `--ssh-config` 指定 OpenSSH 配置。直连每次新建连接，禁用复用。用命令退出码和相同输出校验两条通路，报告不含目录内容。
 - 单发：冷态为全新插件进程和等待服务的首次命令，热态在同一进程紧接着再次执行；`startupMs` 单列 MCP 握手。`toOutputMs` 从首次 PreToolUse 前到取得输出；`totalMs` 还包括确认。`hookMs` 已包含在全流程，勿再相加，按工具拆为 `bashHookMs`、`waitHookMs` 等。只短观察一次，若超时则改读本机服务事件，记录 `waitTimedOut`。
+- `--quick`：需要支持 `quick` 的候选插件。与默认单发使用同一计时起点、输出比对和显式确认。`quickHit` 表示是否在启动回执中拿到退出码和输出；未命中时按原编号走单发流程，计时不重置。测试目录列表须不超过 4096 字节；不能与 `--events` 混用。
 - `--events`：每端并发提交两条，直接观察私有服务账本，不发 `remote_wait`。从同一批提交开始到启动回执为 `receiptMs`，读到匹配事件为 `eventMs`，只计启动钩子。用远端自身时差和本地请求起止时间估算终态到本地可见的区间 `minLagMs`–`maxLagMs`。这不是桌面通知送达时间。若到 60 秒仍未见事件，样本失败，不自动重发。
 - 使用真实插件入口和钩子，构造宿主事件；不请求模型，不含模型思考、窗口调度和桌面唤醒。脚本仅对子进程开启 `SSH_MCP_PERF_TRACE=1`。支持该开关的候选构建向 stderr 写 `SSH_MCP_PERF` 计时行，脚本整理进报告；已发布的 v5.1.2 可测外层但没有内层追踪。普通工具回包中不增加性能字段。
 

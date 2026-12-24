@@ -28,6 +28,27 @@ function outputView(value: Payload): Payload {
   return Buffer.byteLength(JSON.stringify(result)) <= 64 * 1024 ? result : value;
 }
 
+/** Project the optional task_start page only. Never forward the raw task record. */
+export function quickReceipt(jobId: string, binding: string, task: unknown) {
+  if (!isPayload(task) || task.jobId !== jobId || task.state !== "exited" || !Number.isInteger(task.exitCode)) return;
+  const output = task.output;
+  if (!isPayload(output) || output.jobId !== jobId || output.state !== task.state || output.terminal !== true) return;
+  const result: Payload = { jobId, binding, state: task.state, exitCode: task.exitCode };
+  if (typeof task.reason === "string") result.reason = task.reason;
+  if (task.outputTruncated === true) result.outputTruncated = true;
+  if (task.cancelRequested === true) result.cancelRequested = true;
+  const page = outputView(output);
+  for (const name of ["stdout", "stderr"]) {
+    const chunk = page[name];
+    if (chunk === undefined && isPayload(output[name])) continue; // empty stream
+    if (!isPayload(chunk) || chunk.startOffset !== 0 || typeof chunk.hasMore !== "boolean") return;
+    const { text, data, nextOffset, hasMore } = chunk;
+    if (typeof text !== "string" && typeof data !== "string") return;
+    result[name] = { text, data, ...(hasMore && { hasMore, nextOffset }) };
+  }
+  return result;
+}
+
 function discoveryView(value: Payload): Payload {
   const page = { ...value };
   if (Array.isArray(page.matches)) {
