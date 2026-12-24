@@ -2,6 +2,23 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.1.3] - 2026-12-24
+
+短命令可以在一次 `remote_bash` 调用中拿到退出码和输出，长任务保留原有的持久登记与恢复流程。[功能与审查修复 #116](https://github.com/ONEGAYI/ssh-mcp-server/pull/116)
+
+### 使用方式
+
+- Codex 和 ZCode 插件：例如 `remote_bash({ "intent": "查看当前目录", "command": "pwd", "quick": true })`。若返回 `exited`，直接处理结果，再调用 `remote_ack`。标准输出和错误流各最多 4096 字节，未读完按 `nextOffset` 续读。
+- 远端仅在新启动时额外观察最多 200 毫秒。若返回 `starting`，沿用原 `jobId`，不要重复执行。构建等长任务省略 `quick`。
+
+### 性能与可靠性
+
+- 在现有 SSH 连接中短时复用 Python 解释器，无新增监听端口。已确认项目归属和服务状态的钩子不重复加载冷启动模块。单条确认减少一次 SSH 往返。
+- 短日志共享实测额度。首次建立窗口仍需计量，后续减少历史文件扫描；并发写入不重复计费，额度耗尽仍可取消和执行超时。
+- 加固断线退避、传输故障后的连接退役、短命令回执和异常交接提示。仅显式设置 `SSH_MCP_PERF_TRACE=1` 时向 stderr 写入耗时，不在普通回包中增加追踪信息。
+
+> **升级提示**：先排空任务和传输，退出宿主、停止共用状态目录的 MCP、CLI 和等待服务，备份后统一升级。重启并新开会话。真实桌面与 CentOS 7 仍待[现场验收](https://github.com/ONEGAYI/ssh-mcp-server/issues/98)。
+
 ## [5.1.2] - 2026-12-22
 
 ZCode 和 Codex 的 `remote_bash` 启动失败时，现在能看到卡在哪一步、命令是否已派发，以及能否重试。[修复与审查 #113](https://github.com/ONEGAYI/ssh-mcp-server/pull/113) · [发布准备 #114](https://github.com/ONEGAYI/ssh-mcp-server/pull/114) · [下载 v5.1.2 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.2)
