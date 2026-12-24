@@ -204,6 +204,19 @@ export async function readAckFile(taskDirectory: string, jobId: string): Promise
   }
 }
 
+// Only a confirmed early channel launch competes with the foreground
+// result page. Unreadable, old or future receipts never defer observation.
+async function remainingFirstPageMs(directory: string, clock: ObservationClock): Promise<number> {
+  try {
+    const receipt = JSON.parse(await readFile(join(directory, "started.json"), "utf8"));
+    if (receipt?.confirmed !== true || !Number.isSafeInteger(receipt.quickLaunchedAt)) return 0;
+    const elapsed = clock.now() - receipt.quickLaunchedAt;
+    return elapsed >= 0 && elapsed < 200 ? 200 - elapsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function taskDirectoryFor(config: WorkspaceConfig, jobId: string): string {
   return join(identityStateDirectory(config.localStateDir, config.identity), "tasks", jobId);
 }
@@ -780,6 +793,12 @@ export class TaskObservationEngine {
         }
       } else {
         entry.reconciled = true;
+      }
+      // Registration, identity and replay checks already ran. Defer only the
+      // first status query; a local ack can make that SSH request unnecessary.
+      if (record.dispatchGuarded && ack.state === "missing") {
+        const remaining = await remainingFirstPageMs(taskDirectory, this.clock);
+        if (remaining) return { nextDelayMs: remaining };
       }
     }
     if (this.stopping) return { nextDelayMs: this.pollIntervalMs };

@@ -39,6 +39,7 @@ $common = @('--bundle', $pack, '--workspace', 'D:\test\.ssh-mcp-workspace.json',
 - [Windows 可选热钩子实验](../../docs/design/resident-hook.md)：清单选择轻量启动器时，`bashHookPath` 和适用的 `ackHookPath` 区分 `cold`（走原 Node 钩子）与 `resident`（复用现有 MCP）。未确认或缺失标记按失败处理，不把回退算成热钩子命中。
 - `--events`：每端并发提交两条，直接观察私有服务账本，不发 `remote_wait`。从同一批提交开始到启动回执为 `receiptMs`，读到匹配事件为 `eventMs`，只计启动钩子。用远端自身时差和本地请求起止时间估算终态到本地可见的区间 `minLagMs`–`maxLagMs`。这不是桌面通知送达时间。若到 60 秒仍未见事件，样本失败，不自动重发。
 - 使用真实插件入口和钩子，构造宿主事件；不请求模型，不含模型思考、窗口调度和桌面唤醒。脚本仅对子进程开启 `SSH_MCP_PERF_TRACE=1`。支持该开关的候选构建向 stderr 写 `SSH_MCP_PERF` 计时行，脚本整理进报告；已发布的 v5.1.2 可测外层但没有内层追踪。普通工具回包中不增加性能字段。
+- 实验分支的 `recordSyncMs`（本机记录写入与同步）和 `handoffWallMs`（写入收件箱到服务交接结束）可分别与登记、首屏等待重叠，不与阶段时长相加。`ms.task_record`、`ms.handoff` 分别表示收到登记回执、启动调用结束后尚需等待的时间。
 
 ## ZCode 原生后台与恢复钩子
 

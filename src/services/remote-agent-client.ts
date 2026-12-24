@@ -5,7 +5,9 @@ import type { TaskFrame } from "./task-channel.js";
 
 export type ExchangePhase = "ssh_connect" | "helper_install" | "exchange";
 
-interface ExchangeOptions {
+export interface ExchangeOptions {
+  onLaunched?: () => void;
+  onAssigned?: (jobId: string) => void;
   taskSession?: boolean;
   timeoutMs?: number;
   beforeSend?: () => void;
@@ -143,7 +145,7 @@ export class RemoteAgentClient {
     const response = await this.transport.executeInputCommand(command, input, this.options.connectionName, {
       ...(options.taskSession && !this.options.helperSourcePath &&
         (action === "task_register" || action === "task_start" || action === "ack_batch") &&
-        { taskFrame: { command: prefix + " 'task_channel'", action } }),
+        { taskFrame: { command: prefix + " 'task_channel'", action, onLaunched: options.onLaunched, onAssigned: options.onAssigned } }),
       ...(options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs }),
       ...(options.onPhase && { onConnecting: (active: boolean) => options.onPhase!(active ? "ssh_connect" : "exchange") }),
       ...(options.signal || options.beforeSend ? {

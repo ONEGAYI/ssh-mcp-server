@@ -150,6 +150,36 @@ it('v5 single ack validates the terminal result in one remote exchange and refus
   });
 });
 
+it('a matching launch hands off before the quick result and survives loss of the result frame', async t => {
+  await fixture(t, async ({ connect, remote, stateDir, record }) => {
+    const call = await connect('codex');
+    let release, notify;
+    const waiting = new Promise(resolve => { release = resolve; });
+    const confirmed = new Promise(resolve => { notify = resolve; });
+    const send = remote.call;
+    remote.call = async (action, args, options) => {
+      const result = await send(action, args, options);
+      if (action !== 'task_start') return result;
+      assert.equal((await record(args.jobId)).dispatchGuarded, true);
+      assert.equal((await readTaskObservations({ stateDir })).registrations.length, 0);
+      options.onLaunched?.();
+      notify(args.jobId);
+      await waiting;
+      throw Object.assign(new Error('lost final page'), { code: 'COMMAND_STATE_UNKNOWN' });
+    };
+    const response = call('remote_bash', { command: 'echo ok', intent: 'once', quick: true });
+    const jobId = await Promise.race([confirmed, response.then(() => assert.fail('returned before launch'))]);
+    try {
+      await waitUntil(async () => (await readTaskObservations({ stateDir })).registrations.length === 1, 1500);
+    } finally {
+      release();
+    }
+    assert.equal((await response).jobId, jobId);
+    assert.equal((await record(jobId)).dispatchGuarded, true);
+    assert.deepEqual(remote.actions(), ['task_register', 'task_start']);
+  });
+});
+
 it('quick receipts keep recovery failures, suppress handled output and reject broken cursors', async t => {
   await fixture(t, async ({ connect, remote, stateDir }) => {
     const call = await connect('codex');
@@ -500,6 +530,9 @@ it('opt-in latency tracing preserves the plugin wire view and never collects use
       assert.deepEqual(lines.map(row => row.tool), ['remote_bash', 'remote_wait', 'remote_output', 'remote_ack']);
       assert.ok(lines.every(row => row.host === host && row.totalMs >= 0));
       assert.ok(lines[0].ms.task_register >= 0 && lines[0].ms.task_start >= 0 && lines[0].ms.handoff >= 0);
+      for (const key of ['recordSyncMs', 'handoffWallMs']) {
+        assert.ok(lines[0][key] > 0 && lines[0][key] <= lines[0].totalMs, key);
+      }
       assert.equal(lines[1].workerMs, 250);
       assert.equal(lines[1].workerStartupMs, 500);
       assert.equal(lines[1].snapshots, 1);

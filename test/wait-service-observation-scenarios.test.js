@@ -1,7 +1,7 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readdir, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WaitService } from '../build/services/wait-service-server.js';
 import {
@@ -25,6 +25,50 @@ import {
   withRoot,
   writeWorkspace,
 } from './fixtures/wait-service-observation.mjs';
+
+it('a confirmed first page gets one bounded head start; ack avoids SSH and a missing ack resumes the same job', async () => {
+  await withRoot('first-page', async ({ root }) => {
+    const { TaskObservationEngine } = await import('../build/services/wait-service-observation.js');
+    const { TaskService } = await import('../build/services/task-service.js');
+    const { identityStateDirectory, loadWorkspaceConfig } = await import('../build/config/workspace.js');
+    const profile = await writeWorkspace(root);
+    const config = await loadWorkspaceConfig(profile);
+    const remote = fakeRemote();
+    const tasks = new TaskService({ async call(action, args, options) {
+      options.beforeSend?.();
+      const result = await remote.call(action, args);
+      if (action === 'task_start') options.onLaunched();
+      return result;
+    } }, config.localStateDir, config.identity);
+    const record = await tasks.start({ sessionId: 'sess-1', command: 'echo ok', cwd: '/work' },
+      { signal: new AbortController().signal, onConfirmed() {}, onQuickResult() {} });
+    const dir = join(identityStateDirectory(config.localStateDir, config.identity), 'tasks', record.jobId);
+    const receipt = JSON.parse(await readFile(join(dir, 'started.json'), 'utf8'));
+    assert.ok(Number.isSafeInteger(receipt.quickLaunchedAt));
+    const registration = registrationFor(profile, record);
+    const entry = () => ({ registration, connection: 'unknown', retryDelayMs: 0 });
+    let now = receipt.quickLaunchedAt + 40;
+    const observer = new TaskObservationEngine({ stateDir: join(root, 'service'),
+      createRuntime: runtimeFactory(remote).createRuntime, clock: { now: () => now, setTimeout, clearTimeout } });
+    try {
+      const live = entry();
+      assert.deepEqual(await observer.observeOnce(live), { nextDelayMs: 160 });
+      assert.deepEqual(remote.actions(), ['task_register', 'task_start']);
+      now = receipt.quickLaunchedAt + 200;
+      await observer.observeOnce(live);
+      await observer.observeOnce(entry()); // expired after restart
+      now = receipt.quickLaunchedAt - 1;
+      await observer.observeOnce(entry()); // clock moved backwards
+      assert.deepEqual(remote.actions().slice(2), ['status', 'status', 'status']);
+      now = receipt.quickLaunchedAt + 50;
+      const handled = entry();
+      assert.deepEqual(await observer.observeOnce(handled), { nextDelayMs: 150 });
+      await writeFile(join(dir, 'ack.json'), JSON.stringify({ jobId: record.jobId, acknowledgedAt: new Date().toISOString() }));
+      assert.equal(await observer.observeOnce(handled), 'done');
+      assert.equal(remote.actions().length, 5);
+    } finally { await observer.stop(); }
+  });
+});
 
 it('fresh running tasks get one early recheck, never a faster recurring poll', async () => {
   await withRoot('quick-check', async ({ root }) => {

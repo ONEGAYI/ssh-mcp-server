@@ -186,7 +186,7 @@ def handshake(root, request):
     return {'protocol': state['protocol'], 'status': 'active', 'activatedAt': state['activatedAt']}
 
 
-def task_register(root, request):
+def task_register(root, request, assignment_id=None):
     require_protocol(request)
     normalized = validate_task_request(request)
     ensure_protocol_active(root)
@@ -197,6 +197,11 @@ def task_register(root, request):
         path.mkdir(mode=0o700)
     except FileExistsError:
         raise AgentError('REQUEST_CONFLICT', 'Task identifier was already assigned')
+    if assignment_id is not None:
+        # Only the final reply confirms persistence. No command or recovery
+        # observer is authorized by this provisional identifier.
+        emit({'id': assignment_id, 'assigned': job_id})
+        sys.stdout.flush()
     registration = dict(normalized, jobId=job_id, schemaVersion=1, requestHash=request_digest(normalized),
                         registeredAt=time.time())
     atomic_json(path / 'registration.json', registration)
@@ -250,7 +255,7 @@ def fork_worker(root, job_id, log):
         os._exit(1)
 
 
-def task_start(root, request, channel=False):
+def task_start(root, request, channel=False, launch_id=None):
     require_protocol(request)
     job_id = request.get('jobId')
     path = job_path(root, job_id)
@@ -324,6 +329,12 @@ def task_start(root, request, channel=False):
                 done = child.stdin
         launched = describe(root, job_id)
 
+    # Optional early receipt on the framed channel only. No replay, rejection
+    # or cancellation path above may announce a new launch.
+    if channel and launch_id is not None:
+        emit({'id': launch_id, 'launched': job_id})
+        sys.stdout.flush()
+
     # Wait only for our own newly spawned worker, outside the launch lock.
     # This budget never changes the execution timeout or the detached session.
     if quick:
@@ -389,6 +400,32 @@ def start(root, request):
         return describe(root, job_id)
 
 
+def publish_running(path, state):
+    """One worker-local writer. No thread lives in the channel that forks."""
+    from threading import Thread
+    failure = []
+
+    def publish():
+        try:
+            atomic_json(path, state)
+        except Exception as error:
+            failure.append(error)
+
+    writer = Thread(target=publish)
+    try:
+        writer.start()
+    except RuntimeError:  # A tight per-user process limit: stay synchronous.
+        atomic_json(path, state)
+        return None
+
+    def finish():
+        writer.join()
+        if failure:
+            raise failure[0]
+
+    return finish
+
+
 def worker(root, job_id, channel=False):
     path = job_path(root, job_id)
     # Never run a second worker for the same task, including after a crash.
@@ -409,8 +446,16 @@ def worker(root, job_id, channel=False):
                                        env=dict(os.environ, **request['env']), stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, close_fds=True)
             state.update(pid=process.pid, processIdentity=process_identity(process.pid))
-            atomic_json(path / 'state.json', state)
-            code, reason, truncated = collect_process(root, process, path, request, stdout, stderr)
+            finish = None
+            if channel:
+                finish = publish_running(path / 'state.json', dict(state))
+            else:
+                atomic_json(path / 'state.json', state)
+            try:
+                code, reason, truncated = collect_process(root, process, path, request, stdout, stderr, finish)
+            finally:
+                if finish:
+                    finish()  # including empty logs and collector errors
         state.update(state='cancelled' if reason == 'CANCELLED' else 'exited', exitCode=code,
                      completedAt=time.time(), outputTruncated=truncated)
         if reason:
@@ -426,17 +471,18 @@ def worker(root, job_id, channel=False):
     atomic_json(path / 'state.json', state)
 
 
-def log_allowance(root, first_chunk_bytes, job_id, written):
+def log_allowance(root, first_chunk_bytes, job_id, written, before_scan=None):
     # Preserve the established fail-open behavior for an unavailable ledger:
     # do not discard diagnostics, and retry accounting at the next block.
     try:
         import ledger
-        return ledger.log_allowance(root, 0 < first_chunk_bytes <= ledger.SHORT_LOG_BYTES, job_id, written)
+        return ledger.log_allowance(root, 0 < first_chunk_bytes <= ledger.SHORT_LOG_BYTES,
+                                    job_id, written, before_scan=before_scan)
     except Exception:
         return LOG_QUOTA_CHECK_BYTES
 
 
-def collect_process(root, process, path, request, stdout, stderr):
+def collect_process(root, process, path, request, stdout, stderr, finish_running=None):
     selector = selectors.DefaultSelector()
     selector.register(process.stdout, selectors.EVENT_READ, stdout)
     selector.register(process.stderr, selectors.EVENT_READ, stderr)
@@ -481,7 +527,11 @@ def collect_process(root, process, path, request, stdout, stderr):
                 # A descendant may retain a pipe after the main command has exited.
                 truncated = True
                 break
-            for key, _ in selector.select(0.05):
+            events = selector.select(0.05)
+            if not events and finish_running:
+                finish_running()
+                finish_running = None
+            for key, _ in events:
                 data = os.read(key.fileobj.fileno(), 65536)
                 if not data:
                     selector.unregister(key.fileobj)
@@ -497,7 +547,12 @@ def collect_process(root, process, path, request, stdout, stderr):
                         if written:
                             stdout.flush()
                             stderr.flush()
-                        grant = log_allowance(root, len(data) if not written else 0, path.name, written)
+                        grant = log_allowance(root, len(data) if not written else 0, path.name, written, finish_running)
+                        # Permit the independent ledger sync to overlap the
+                        # running snapshot. Both must commit before log bytes.
+                        if finish_running:
+                            finish_running()
+                            finish_running = None
                         if not grant:
                             quota_blocked = True
                             truncated = True
@@ -671,6 +726,10 @@ def read_task_frame(source):
 
 def task_channel(root):
     """Short-lived, one request at a time on an existing SSH exec channel."""
+    # Load worker libraries once while the channel is single-threaded.
+    # Threads are created only in the detached worker after starting bash.
+    import ledger
+    import threading
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # reap detached workers
     original = root.stat()
     floor = 0
@@ -693,9 +752,11 @@ def task_channel(root):
             return
         try:
             if action == 'task_register':
-                result = task_register(root, request)
+                notify = request.get('notifyAssignment') is True
+                result = task_register(root, request, assignment_id=seq if notify else None)
             elif action == 'task_start' and request.get('quick') is True:
-                result = task_start(root, request, channel=True)
+                notify = request.get('notifyLaunch') is True
+                result = task_start(root, request, channel=True, launch_id=seq if notify else None)
             elif action == 'ack_batch' and len(request.get('jobIds', [])) == 1:
                 result = acknowledge_batch(root, request)
             else:

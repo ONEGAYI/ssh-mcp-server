@@ -3,6 +3,8 @@ import { ToolError } from "../utils/tool-error.js";
 
 export interface TaskFrame {
   command: string;
+  onLaunched?: () => void;
+  onAssigned?: (jobId: string) => void;
   action: "task_register" | "task_start" | "ack_batch";
 }
 
@@ -14,7 +16,8 @@ export class TaskChannel {
   private stream?: ClientChannel;
   private id = 0;
   private timer?: NodeJS.Timeout;
-  private pending?: { resolve: (reply: Reply) => void; reject: (error: Error) => void };
+  private pending?: { resolve: (reply: Reply) => void; reject: (error: Error) => void;
+    jobId?: string; onLaunched?: () => void; onAssigned?: (jobId: string) => void };
   private output = "";
   private bytes = 0;
   private closed = false;
@@ -26,12 +29,18 @@ export class TaskChannel {
   get busy() { return !!this.pending; }
   get expired() { return !this.busy && this.expires <= Date.now(); }
 
-  exchange(action: TaskFrame["action"], input: Buffer, timeout: number, beforeSend?: () => void): Promise<Reply> {
+  exchange({ action, onLaunched, onAssigned }: TaskFrame, input: Buffer, timeout: number,
+    beforeSend?: () => void): Promise<Reply> {
     const id = ++this.id;
-    const line = JSON.stringify([id, action, JSON.parse(input.toString("utf8"))]) + "\n";
+    const request = JSON.parse(input.toString("utf8"));
+    const notify = action === "task_start" && request.quick === true && typeof request.jobId === "string" && onLaunched;
+    if (notify) request.notifyLaunch = true;
+    const assign = action === "task_register" && onAssigned;
+    if (assign) request.notifyAssignment = true;
+    const line = JSON.stringify([id, action, request]) + "\n";
     return new Promise((resolve, reject) => {
       clearTimeout(this.timer);
-      this.pending = { resolve, reject };
+      this.pending = { resolve, reject, ...(assign && { onAssigned }), ...(notify && { jobId: request.jobId, onLaunched }) };
       this.timer = setTimeout(() => this.close(new ToolError("COMMAND_TIMEOUT",
         "Task channel timed out; its remote outcome may be unknown", true)), timeout);
       const write = () => {
@@ -70,17 +79,40 @@ export class TaskChannel {
     }
     if (stderr) return;
     this.output += chunk.toString("latin1");
-    if (!this.output.includes("\n")) return;
-    const match = /^SSH_MCP_V1 ([A-Za-z0-9+/]+={0,2})\n$/.exec(this.output);
-    try {
-      if (!match || JSON.parse(Buffer.from(match[1], "base64").toString("utf8")).id !== this.id) throw new Error();
-    } catch {
-      this.close(new ToolError("INVALID_HELPER_RESPONSE", "Unexpected task channel frame", false));
+    for (;;) {
+      const end = this.output.indexOf("\n");
+      if (end < 0) return;
+      const line = this.output.slice(0, end);
+      this.output = this.output.slice(end + 1);
+      const match = /^SSH_MCP_V1 ([A-Za-z0-9+/]+={0,2})$/.exec(line);
+      try {
+        if (!match) throw new Error();
+        const frame = JSON.parse(Buffer.from(match[1], "base64").toString("utf8"));
+        if (frame.id !== this.id) throw new Error();
+        if ("assigned" in frame) {
+          if (!pending.onAssigned || typeof frame.assigned !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(frame.assigned) ||
+              Object.keys(frame).length !== 2) throw new Error();
+          const prepare = pending.onAssigned;
+          pending.onAssigned = undefined;
+          prepare(frame.assigned);
+          continue;
+        }
+        if ("launched" in frame) {
+          if (!pending.onLaunched || frame.launched !== pending.jobId || Object.keys(frame).length !== 2) throw new Error();
+          const confirm = pending.onLaunched;
+          pending.onLaunched = undefined;
+          confirm();
+          continue;
+        }
+        if (this.output) throw new Error();
+      } catch {
+        this.close(new ToolError("INVALID_HELPER_RESPONSE", "Unexpected task channel frame", false));
+        return;
+      }
+      this.idle();
+      pending.resolve({ stdout: Buffer.from(line + "\n", "latin1"), stderr: "", exitCode: 0 });
       return;
     }
-    const stdout = Buffer.from(this.output, "latin1");
-    this.idle();
-    pending.resolve({ stdout, stderr: "", exitCode: 0 });
   }
 
   private idle() {

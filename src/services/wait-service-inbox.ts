@@ -1,6 +1,6 @@
 import { isTaskOrigin, type TaskOrigin } from "./task-origin.js";
 import { createHash, randomUUID } from "node:crypto";
-import { link, open, readFile, readdir, unlink } from "node:fs/promises";
+import { link, lstat, open, readFile, readdir, unlink } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   chmodPrivateFile,
@@ -221,9 +221,26 @@ export async function writeTaskObservationRegistration(
   const validated = parseTaskObservationRegistration(registration);
   if (!validated) throw new Error("Invalid task observation registration");
   const paths = taskObservationInboxPaths(options);
-  await ensureWaitServiceDirectories(paths);
   const target = taskObservationPath(paths, validated.registrationId);
+  await ensureWaitServiceDirectories(paths);
   const serialized = JSON.stringify(validated);
+  const checkExisting = async () => {
+    if (!(await lstat(target)).isFile()) {
+      throw new WaitServiceError("SERVICE_REGISTRATION_CONFLICT", "Registration must be a regular file");
+    }
+    const existing = parseTaskObservationRegistration(JSON.parse(await readFile(target, "utf8")));
+    if (JSON.stringify(existing) !== serialized) {
+      throw new WaitServiceError("SERVICE_REGISTRATION_CONFLICT", "Registration already exists for this task");
+    }
+  };
+  // The MCP normally published this exact durable inode before calling IPC.
+  // Compare the entire validated registration, not just the stable ID.
+  try {
+    await checkExisting();
+    return { registration: validated, path: target };
+  } catch (error) {
+    if (!isMissingError(error)) throw error;
+  }
   const temporary = `${target}.${randomUUID()}.tmp`;
   try {
     const handle = await open(temporary, "wx", 0o600);
@@ -242,9 +259,8 @@ export async function writeTaskObservationRegistration(
         const fault = error as NodeJS.ErrnoException;
         if (fault.code === "EEXIST") {
           try {
-            const existing = parseTaskObservationRegistration(JSON.parse(await readFile(target, "utf8")));
-            if (JSON.stringify(existing) === serialized) break;
-            throw new WaitServiceError("SERVICE_REGISTRATION_CONFLICT", "Registration already exists for this task");
+            await checkExisting();
+            break;
           } catch (readError) {
             if (isMissingError(readError) && attempt < 4) continue;
             throw readError;

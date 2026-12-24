@@ -6,8 +6,8 @@ import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { SERVER_CONFIG } from "../config/server.js";
-import { launchTrace } from "../services/performance-trace.js";
-import type { TaskStartStage } from "../services/task-service.js";
+import { launchTrace, launchWallTrace } from "../services/performance-trace.js";
+import type { TaskRecord, TaskStartStage } from "../services/task-service.js";
 import { createConfiguredWorkspaceRuntime } from "../services/workspace-runtime.js";
 import { FileService } from "../services/file-service.js";
 import { sameOrigin, type TaskOrigin } from "../services/task-origin.js";
@@ -299,6 +299,85 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         : context.runtime.config.remoteRoot;
       const runtime = context.runtime;
       const trace = launchTrace();
+      const measure = launchWallTrace();
+      const handoff = (record: TaskRecord) => measure("handoffWallMs", async () => {
+        let registration: Record<string, unknown>;
+        let warning: string | undefined;
+        let observing = false;
+        let codexWakeEligible: boolean | undefined;
+        const registrationId = taskObservationRegistrationId(context.runtime.config.workspaceId, record.jobId);
+        try {
+          const observation = createTaskObservationRegistration({
+            profilePath: selected.profilePath,
+            workspaceId: context.runtime.config.workspaceId,
+            bindingName: selected.bindingName ?? undefined,
+            sessionId: ownerSession,
+            origin: record.origin,
+            jobId: record.jobId,
+            intent: input.intent,
+            createdAt: record.createdAt,
+          });
+          const written = await writeTaskObservationRegistration(observation);
+          registration = { status: "recorded", registrationId: observation.registrationId, path: written.path };
+          try {
+            const serviceClient = await connectWaitService({
+              clientType: "mcp",
+              connectTimeoutMs: 300,
+              requestTimeoutMs: MCP_REGISTER_TASK_TIMEOUT_MS,
+            });
+            try {
+              const serviceResult = await serviceClient.registerTask(observation);
+              observing = serviceResult.observing;
+              codexWakeEligible = serviceResult.codexWakeEligible;
+              registration = { ...registration, service: { status: serviceResult.status } };
+            } finally {
+              serviceClient.close();
+            }
+          } catch (serviceError) {
+            const fault = serviceError as {
+              code?: string;
+              message?: string;
+              details?: Record<string, unknown>;
+            } | undefined;
+            const unavailableCodes = new Set([
+              "SERVICE_UNAVAILABLE",
+              "SERVICE_TOKEN_UNAVAILABLE",
+              "SERVICE_DISCONNECTED",
+              "SERVICE_REQUEST_TIMEOUT",
+            ]);
+            if (fault?.code && unavailableCodes.has(fault.code)) {
+              if (context.origin) registration.service = { status: "unavailable", code: fault.code,
+                ...(hostSession && fault.message && { message: fault.message }) };
+            } else {
+              const code = typeof fault?.code === "string" && fault.code
+                ? fault.code
+                : "SERVICE_NOTIFICATION_FAILED";
+              const message = typeof fault?.message === "string" && fault.message
+                ? fault.message
+                : "The shared wait service rejected the live task registration";
+              registration = {
+                ...registration,
+                service: {
+                  status: "error",
+                  code,
+                  message,
+                  ...(fault?.details && Object.keys(fault.details).length > 0 ? { details: fault.details } : {}),
+                },
+              };
+              warning = `Task ${record.jobId} started and its inbox registration was recorded, but the shared wait service did not accept the live registration (${code}: ${message}). The task is still available by jobId; the service will pick up the inbox registration when it is available.`;
+            }
+          }
+        } catch (error) {
+          const fault = error as { code?: string; message?: string } | undefined;
+          const message = typeof fault?.message === "string" && fault.message
+            ? fault.message
+            : "Could not write the task observation registration";
+          registration = { status: "failed", registrationId, code: "INBOX_WRITE_FAILED", message };
+          warning = `Task ${record.jobId} started, but its shared wait service observation registration was not written (${message}). The task is still available by jobId via remote_status/remote_output; do not assume the service is observing it.`;
+        }
+        return { registration, warning, observing, codexWakeEligible };
+      });
+      let early: ReturnType<typeof handoff> | undefined;
       let quickResult: unknown;
       const record = await runtime.start({
         origin: context.origin,
@@ -313,85 +392,13 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         signal: launch.signal,
         onStage: stage => { launch.stage = stage; trace?.(stage); },
         onDispatch: id => { launch.dispatched = id; },
+        onConfirmed: hostSession && input.quick === true ? record => { early = handoff(record); } : undefined,
         onQuickResult: hostSession && input.quick === true ? result => { quickResult = result; } : undefined,
         onStartFailure: context.onExchangeFailure,
       }).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent, { pluginReceipt: hostSession }, context.origin));
       launch.stage = "handoff";
       trace?.("handoff");
-      let registration: Record<string, unknown>;
-      let warning: string | undefined;
-      let observing = false;
-      let codexWakeEligible: boolean | undefined;
-      const registrationId = taskObservationRegistrationId(context.runtime.config.workspaceId, record.jobId);
-      try {
-        const observation = createTaskObservationRegistration({
-          profilePath: selected.profilePath,
-          workspaceId: context.runtime.config.workspaceId,
-          bindingName: selected.bindingName ?? undefined,
-          sessionId: ownerSession,
-          origin: record.origin,
-          jobId: record.jobId,
-          intent: input.intent,
-          createdAt: record.createdAt,
-        });
-        const written = await writeTaskObservationRegistration(observation);
-        registration = { status: "recorded", registrationId: observation.registrationId, path: written.path };
-        try {
-          const serviceClient = await connectWaitService({
-            clientType: "mcp",
-            connectTimeoutMs: 300,
-            requestTimeoutMs: MCP_REGISTER_TASK_TIMEOUT_MS,
-          });
-          try {
-            const serviceResult = await serviceClient.registerTask(observation);
-            observing = serviceResult.observing;
-            codexWakeEligible = serviceResult.codexWakeEligible;
-            registration = { ...registration, service: { status: serviceResult.status } };
-          } finally {
-            serviceClient.close();
-          }
-        } catch (serviceError) {
-          const fault = serviceError as {
-            code?: string;
-            message?: string;
-            details?: Record<string, unknown>;
-          } | undefined;
-          const unavailableCodes = new Set([
-            "SERVICE_UNAVAILABLE",
-            "SERVICE_TOKEN_UNAVAILABLE",
-            "SERVICE_DISCONNECTED",
-            "SERVICE_REQUEST_TIMEOUT",
-          ]);
-          if (fault?.code && unavailableCodes.has(fault.code)) {
-            if (context.origin) registration.service = { status: "unavailable", code: fault.code,
-              ...(hostSession && fault.message && { message: fault.message }) };
-          } else {
-            const code = typeof fault?.code === "string" && fault.code
-              ? fault.code
-              : "SERVICE_NOTIFICATION_FAILED";
-            const message = typeof fault?.message === "string" && fault.message
-              ? fault.message
-              : "The shared wait service rejected the live task registration";
-            registration = {
-              ...registration,
-              service: {
-                status: "error",
-                code,
-                message,
-                ...(fault?.details && Object.keys(fault.details).length > 0 ? { details: fault.details } : {}),
-              },
-            };
-            warning = `Task ${record.jobId} started and its inbox registration was recorded, but the shared wait service did not accept the live registration (${code}: ${message}). The task is still available by jobId; the service will pick up the inbox registration when it is available.`;
-          }
-        }
-      } catch (error) {
-        const fault = error as { code?: string; message?: string } | undefined;
-        const message = typeof fault?.message === "string" && fault.message
-          ? fault.message
-          : "Could not write the task observation registration";
-        registration = { status: "failed", registrationId, code: "INBOX_WRITE_FAILED", message };
-        warning = `Task ${record.jobId} started, but its shared wait service observation registration was not written (${message}). The task is still available by jobId via remote_status/remote_output; do not assume the service is observing it.`;
-      }
+      const { registration, warning, observing, codexWakeEligible } = await (early ?? handoff(record));
       if (hostSession) {
         const receipt = startReceipt(record.jobId, selected.binding, context.origin?.host,
           observing, codexWakeEligible, registration);

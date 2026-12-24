@@ -3,14 +3,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { identityStateDirectory } from "../config/workspace.js";
-import { RemoteAgentError, type ExchangePhase } from "./remote-agent-client.js";
+import { RemoteAgentError, type ExchangeOptions, type ExchangePhase } from "./remote-agent-client.js";
 import { mapStateFiles, StateFileIndex } from "./local-state-index.js";
-import { traceStage, traceWorker } from "./performance-trace.js";
+import { launchWallTrace, traceStage, traceWorker } from "./performance-trace.js";
 import { boundedCommandPreview } from "./wait-service-events.js";
 
 interface RemoteCaller {
   call<T = Record<string, unknown>>(action: string, request: Record<string, unknown>,
-    options?: { beforeSend?: () => void; onPhase?: (phase: ExchangePhase) => void; taskSession?: boolean }): Promise<T>;
+    options?: ExchangeOptions): Promise<T>;
 }
 
 interface AckFailure {
@@ -56,6 +56,7 @@ export interface TaskStartOptions {
   onStartFailure?: (cause: unknown) => void;
   signal?: AbortSignal;
   onDispatch?: (jobId: string) => void;
+  onConfirmed?: (record: TaskRecord) => void;
   /** Opt in to a bounded first page on the initial dispatch, never on replay. */
   onQuickResult?: (result: RemoteTask) => void;
 }
@@ -95,22 +96,30 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
 
+async function syncJson(temporary: string, value: unknown): Promise<void> {
+  const handle = await open(temporary, "wx", 0o600);
+  try { await handle.writeFile(JSON.stringify(value)); await handle.sync(); }
+  finally { await handle.close(); }
+}
+
+async function publishJson(temporary: string, path: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temporary, path);
+      return;
+    } catch (error) {
+      const fault = error as NodeJS.ErrnoException;
+      if (process.platform !== "win32" || (fault.code !== "EPERM" && fault.code !== "EBUSY") || attempt === 4) throw error;
+      await new Promise(resolveDelay => setTimeout(resolveDelay, 25 * 2 ** attempt));
+    }
+  }
+}
+
 async function atomicJson(path: string, value: unknown): Promise<void> {
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
-    const handle = await open(temporary, "wx", 0o600);
-    try { await handle.writeFile(JSON.stringify(value)); await handle.sync(); }
-    finally { await handle.close(); }
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await rename(temporary, path);
-        break;
-      } catch (error) {
-        const fault = error as NodeJS.ErrnoException;
-        if (process.platform !== "win32" || (fault.code !== "EPERM" && fault.code !== "EBUSY") || attempt === 4) throw error;
-        await new Promise(resolveDelay => setTimeout(resolveDelay, 25 * 2 ** attempt));
-      }
-    }
+    await syncJson(temporary, value);
+    await publishJson(temporary, path);
   } finally { await unlink(temporary).catch(error => { if (!isMissing(error)) throw error; }); }
 }
 
@@ -199,6 +208,7 @@ export class TaskService {
     }
     if (!request.sessionId || request.sessionId.includes("\0")) throw new RemoteAgentError("INVALID_SESSION", "A real owner session identifier is required");
     const { signal, onStage } = options;
+    const measure = launchWallTrace();
     const progress = (action: "task_register" | "task_start") => {
       onStage?.(action);
       return onStage && ((phase: ExchangePhase) => onStage(phase === "exchange" ? action : phase));
@@ -207,42 +217,86 @@ export class TaskService {
       if (signal?.aborted) throw new RemoteAgentError("START_NOT_SENT", "Request ended before task_start; no execution was requested");
     };
     checkStart();
-    // Register before executing: the remote side durably assigns the task
-    // identifier first, so a lost response cannot anchor a duplicate retry.
-    // Any failure here (parameter validation, drain gate, connection loss)
-    // leaves no local record and has caused no execution side effect.
-    const registration = await this.remote.call<{ jobId: string }>("task_register", {
-      protocol: 2, command: request.command, cwd: request.cwd, env: request.env ?? {},
-      executionTimeoutMs: request.executionTimeoutMs, maxOutputBytes: request.maxOutputBytes,
-    }, { beforeSend: checkStart, onPhase: progress("task_register"), taskSession: !!options.onQuickResult });
-    checkStart();
-    if (!registration?.jobId || typeof registration.jobId !== "string") {
-      throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Registration did not return a task identifier");
+    // Assignment is a hint, not a durable registration. Only the matching
+    // prepared reply can publish a record and authorize the later send gate.
+    // Readers only open job directories, never these private staging files.
+    let stage: { record: TaskRecord; temporary: string; ready: Promise<void> } | undefined;
+    const makeRecord = (jobId: string): TaskRecord => ({ ...request, env: request.env ?? {},
+      schemaVersion: request.origin ? 2 : 1, protocol: 2, jobId, workspaceId: this.workspaceId,
+      createdAt: new Date().toISOString() });
+    const prepare = (jobId: string) => {
+      this.taskPath(jobId); // Reject unsafe identifiers before any local I/O.
+      const temporary = join(this.directory, `.register-${randomUUID()}.tmp`);
+      const record = makeRecord(jobId);
+      const ready = measure("recordSyncMs", async () => {
+        await mkdir(this.directory, { recursive: true, mode: 0o700 });
+        await syncJson(temporary, { ...record, dispatchGuarded: true });
+      });
+      void ready.catch(() => {}); // Joined before publishing or discarding.
+      stage = { record, temporary, ready };
+    };
+    let record: TaskRecord;
+    try {
+      const registration = await this.remote.call<{ jobId: string; state: string }>("task_register", {
+        protocol: 2, command: request.command, cwd: request.cwd, env: request.env ?? {},
+        executionTimeoutMs: request.executionTimeoutMs, maxOutputBytes: request.maxOutputBytes,
+      }, { beforeSend: checkStart, onPhase: progress("task_register"), taskSession: !!options.onQuickResult,
+        onAssigned: signal && options.onQuickResult ? prepare : undefined });
+      checkStart();
+      if (!registration?.jobId || typeof registration.jobId !== "string" ||
+          (stage && (stage.record.jobId !== registration.jobId || registration.state !== "prepared"))) {
+        throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Missing or mismatched task registration");
+      }
+      onStage?.("task_record");
+      record = stage?.record ?? makeRecord(registration.jobId);
+      const dir = this.taskPath(record.jobId);
+      if (stage) {
+        await stage.ready;
+        checkStart();
+        await mkdir(dir, { mode: 0o700 });
+        await publishJson(stage.temporary, join(dir, "record.json"));
+        stage = undefined;
+      } else {
+        await measure("recordSyncMs", async () => {
+          await mkdir(dir, { recursive: true, mode: 0o700 });
+          await atomicJson(join(dir, "record.json"), signal ? { ...record, dispatchGuarded: true } : record);
+        });
+      }
+    } finally {
+      if (stage) {
+        await stage.ready.catch(() => {});
+        await unlink(stage.temporary).catch(error => { if (!isMissing(error)) throw error; });
+      }
     }
-    onStage?.("task_record");
-    const record: TaskRecord = { ...request, env: request.env ?? {}, schemaVersion: request.origin ? 2 : 1, protocol: 2,
-      jobId: registration.jobId, workspaceId: this.workspaceId, createdAt: new Date().toISOString() };
     const directory = this.taskPath(record.jobId);
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    // Registration is durable on both sides before the first execution side effect.
-    // A second MCP/CLI may discover record.json while the channel is opening.
-    // The guard must already be durable before that record becomes visible.
     const recordPath = join(directory, "record.json");
-    await atomicJson(recordPath, signal ? { ...record, dispatchGuarded: true } : record);
     let dispatched = false;
+    let confirmation: Promise<void> | undefined;
+    const confirm = (quickLaunchedAt?: number) => confirmation ??= atomicJson(
+      join(directory, "started.json"), { confirmed: true, quickLaunchedAt },
+    ).then(() => options.onConfirmed?.(record));
     try {
       checkStart();
       const started = await this.remote.call<RemoteTask>("task_start", {
         protocol: 2, jobId: record.jobId, ...(options.onQuickResult && { quick: true }),
       }, {
         onPhase: progress("task_start"), taskSession: !!options.onQuickResult,
+        onLaunched: options.onConfirmed && options.onQuickResult ? () => {
+          if (dispatched) void confirm(Date.now()).catch(() => {}); // Joined below, including disk errors.
+        } : undefined,
         beforeSend: () => {
           checkStart();
           dispatched = true;
           options.onDispatch?.(record.jobId);
         },
+      }).catch(error => {
+        if (!confirmation) throw error;
+        // Only the optional result page was lost. Keep the durable dispatch
+        // guard, retire the transport and use the original job's handoff.
+        options.onStartFailure?.(error);
+        return undefined;
       });
-      await atomicJson(join(directory, "started.json"), { confirmed: true });
+      await confirm();
       if (options.onQuickResult && started?.jobId === record.jobId && started.state === "exited") {
         traceWorker(started);
         options.onQuickResult(started);

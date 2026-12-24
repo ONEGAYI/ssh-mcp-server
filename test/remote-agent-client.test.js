@@ -28,6 +28,20 @@ async function channelFixture(t, overrides = {}) {
         if (input.mode === 'drop') return this.close();
         if (input.mode === 'stall') return;
         const buf = response({ id: input.mode === 'stale' ? id - 1 : id, ok: true, result: { action } });
+        if (input.mode?.startsWith('assign')) {
+          if (input.mode !== 'assign-extra') assert.equal(input.notifyAssignment, true);
+          const notice = response({ id, assigned: input.mode === 'assign-unsafe' ? '../job' : 'job' });
+          this.emit('data', notice.subarray(0, 2));
+          this.emit('data', Buffer.concat([notice.subarray(2), ...(input.mode === 'assign-twice' ? [notice] : []), buf]));
+          return;
+        }
+        if (['launched', 'wrong', 'double'].includes(input.mode)) {
+          assert.equal(input.notifyLaunch, true);
+          const launch = response({ id, launched: input.mode === 'wrong' ? 'foreign' : input.jobId });
+          this.emit('data', launch.subarray(0, 4));
+          this.emit('data', Buffer.concat([launch.subarray(4), ...(input.mode === 'double' ? [launch] : []), buf]));
+          return;
+        }
         this.emit('data', buf.subarray(0, 7));
         this.emit('data', buf.subarray(7));
       },
@@ -71,6 +85,33 @@ it('hot task channel discards stale, disconnected and timed out frames without r
     assert.equal(commands.length, index + 1);
     assert.equal(streams.at(-1).closed, true);
   }
+});
+
+it('an assignment frame is opt-in, path-safe and delivered only once before the final reply', async t => {
+  const { call } = await channelFixture(t);
+  const ids = [];
+  const options = { onAssigned: id => ids.push(id) };
+  assert.deepEqual(await call('task_register', { mode: 'assign' }, options), { action: 'task_register' });
+  assert.deepEqual(ids, ['job']);
+  for (const mode of ['assign-extra', 'assign-unsafe', 'assign-twice']) {
+    await assert.rejects(call('task_register', { mode }, mode === 'assign-extra' ? {} : options),
+      { code: 'INVALID_HELPER_RESPONSE' });
+  }
+  assert.deepEqual(ids, ['job', 'job']);
+});
+
+it('a launch frame must match the in-flight job and cannot consume the final output frame', async t => {
+  const { call, frames } = await channelFixture(t);
+  let launched = 0;
+  const options = { onLaunched: () => { launched++; } };
+  const args = { jobId: 'job', quick: true, mode: 'launched' };
+  assert.deepEqual(await call('task_start', args, options), { action: 'task_start' });
+  assert.equal(launched, 1);
+  await assert.rejects(call('task_start', { ...args, mode: 'wrong' }, options), { code: 'INVALID_HELPER_RESPONSE' });
+  assert.equal(launched, 1);
+  await assert.rejects(call('task_start', { ...args, mode: 'double' }, options), { code: 'INVALID_HELPER_RESPONSE' });
+  assert.equal(launched, 2);
+  assert.equal(frames.length, 3);
 });
 
 it('single ack uses a channel only when warm; a busy channel never queues a second launch', async t => {
