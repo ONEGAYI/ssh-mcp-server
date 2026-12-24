@@ -127,6 +127,45 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertEqual(ended['reason'], 'EXECUTION_TIMEOUT')
         self.assertLess(ended['exitCode'], 0)
 
+    def test_task_channel_bounds_a_partial_frame_and_handles_split_input(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import agent
+        read, write = os.pipe()
+        with os.fdopen(read, 'rb') as source, os.fdopen(write, 'wb', buffering=0) as sink:
+            sink.write(b'[1,"task')
+            with mock.patch.object(agent.select, 'select', side_effect=[([source], [], []), ([], [], [])]) as poll:
+                self.assertIsNone(agent.read_task_frame(source))
+                self.assertEqual(poll.call_count, 2)
+            sink.write(b'[1,"task_register",{}]\n')
+            self.assertEqual(agent.read_task_frame(source), b'[1,"task_register",{}]\n')
+
+    def test_quota_block_does_not_disable_cancellation_or_execution_deadline(self):
+        ledger = self.root / 'state' / 'ledger'
+        ledger.mkdir(parents=True)
+        (ledger / 'policy.json').write_text(json.dumps({'spaceLimitBytes': 1}))
+        for mode, expected in [('timeout', 'EXECUTION_TIMEOUT'), ('cancel', 'CANCELLED')]:
+            with self.subTest(mode=mode):
+                spec = {'jobId': mode, 'cwd': str(self.root), 'command': 'printf blocked; sleep 2'}
+                if mode == 'timeout':
+                    spec['executionTimeoutMs'] = 350
+                else:
+                    spec['command'] = 'printf blocked; sleep .25; touch ready; sleep 2'
+                self.assertTrue(self.call('start', spec)['ok'])
+                deadline = time.monotonic() + 6
+                if mode == 'cancel':
+                    while not (self.root / 'ready').exists() and time.monotonic() < deadline:
+                        time.sleep(.025)
+                    self.assertTrue((self.root / 'ready').exists())
+                    self.assertTrue(self.call('cancel', {'jobId': mode})['ok'])
+                while time.monotonic() < deadline:
+                    state = self.call('status', {'jobId': mode})['result']
+                    if state['state'] in ('exited', 'cancelled', 'interrupted'):
+                        break
+                    time.sleep(.05)
+                self.assertEqual(state.get('reason'), expected)
+                self.assertTrue(state['outputTruncated'])
+                self.assertLess(state['exitCode'], 0)
+
     def test_output_budget_bounds_persisted_bytes_and_reports_the_reason(self):
         started = self.call('start', {'jobId': 'job-budget', 'cwd': str(self.root),
                                      'command': "printf '%2048s' x; sleep 30", 'maxOutputBytes': 1024})

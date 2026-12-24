@@ -426,12 +426,12 @@ def worker(root, job_id, channel=False):
     atomic_json(path / 'state.json', state)
 
 
-def log_allowance(root, first_chunk_bytes):
+def log_allowance(root, first_chunk_bytes, job_id, written):
     # Preserve the established fail-open behavior for an unavailable ledger:
     # do not discard diagnostics, and retry accounting at the next block.
     try:
         import ledger
-        return ledger.log_allowance(root, 0 < first_chunk_bytes <= ledger.SHORT_LOG_BYTES)
+        return ledger.log_allowance(root, 0 < first_chunk_bytes <= ledger.SHORT_LOG_BYTES, job_id, written)
     except Exception:
         return LOG_QUOTA_CHECK_BYTES
 
@@ -463,10 +463,9 @@ def collect_process(root, process, path, request, stdout, stderr):
             elif finished_at is None:
                 finished_at = now
             try:
-                # STORAGE_LIMIT only stops persisting log bytes (the child keeps
-                # running and its output keeps draining, spec 7.2); every other
-                # recorded reason (cancel, timeout, output budget) stops the task.
-                if reason and reason != 'STORAGE_LIMIT' and stopped_at is None:
+                # Log storage exhaustion never suppresses cancellation or the
+                # execution deadline. Keep it separate from termination causes.
+                if reason and stopped_at is None:
                     os.killpg(process.pid, signal.SIGTERM)
                     stopped_at = now
                 elif stopped_at is not None and now - stopped_at >= 1 and not killed:
@@ -498,11 +497,10 @@ def collect_process(root, process, path, request, stdout, stderr):
                         if written:
                             stdout.flush()
                             stderr.flush()
-                        grant = log_allowance(root, len(data) if not written else 0)
+                        grant = log_allowance(root, len(data) if not written else 0, path.name, written)
                         if not grant:
                             quota_blocked = True
                             truncated = True
-                            reason = reason or 'STORAGE_LIMIT'
                             break
                         next_quota_check = written + grant
                     size = min(len(data) - offset, next_quota_check - written,
@@ -510,7 +508,7 @@ def collect_process(root, process, path, request, stdout, stderr):
                     key.data.write(data[offset:offset + size])
                     offset += size
                     written += size
-        return process.wait(), reason, truncated
+        return process.wait(), reason or ('STORAGE_LIMIT' if quota_blocked else None), truncated
     finally:
         selector.close()
         process.stdout.close()
@@ -651,14 +649,34 @@ def cleanup(root, request):
     return {'purgedJobs': purged, 'retentionDays': days}
 
 
+def read_task_frame(source):
+    """One in-flight frame; bound the whole read, not just the first byte."""
+    deadline = time.monotonic() + 60
+    data = bytearray()
+    limit = 1024 * 1024
+    while len(data) < limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([source], [], [], remaining)[0]:
+            return None
+        chunk = os.read(source.fileno(), min(65536, limit - len(data)))
+        if not chunk:
+            return None
+        data.extend(chunk)
+        if b'\n' in chunk:
+            if chunk.count(b'\n') != 1 or not chunk.endswith(b'\n'):
+                return None
+            return bytes(data)
+    return None
+
+
 def task_channel(root):
     """Short-lived, one request at a time on an existing SSH exec channel."""
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # reap detached workers
     original = root.stat()
     floor = 0
-    while select.select([sys.stdin], [], [], 60)[0]:
-        line = sys.stdin.buffer.readline(1024 * 1024 + 1)
-        if not line.endswith(b'\n') or len(line) > 1024 * 1024:
+    while True:
+        line = read_task_frame(sys.stdin.buffer)
+        if line is None:
             return
         seq, action, request = json.loads(line.decode('utf8'))
         if type(seq) is not int or seq <= floor or not isinstance(request, dict):

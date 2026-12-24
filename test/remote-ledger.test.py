@@ -108,7 +108,37 @@ class RemoteLedgerTest(unittest.TestCase):
             clock.monotonic.side_effect = [1, 1.08]
             self.assertEqual(ledger.measure_state_bytes(self.state), expected + 3)
 
-    def test_short_logs_share_one_bounded_window_and_do_not_walk_history_on_first_output(self):
+    def test_log_window_requires_measurement_on_upgrade_and_is_revoked_at_limit(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        self.state.mkdir()
+        limit = ledger.DEFAULT_SPACE_LIMIT_BYTES
+        with mock.patch.object(ledger, 'measure_state_bytes', return_value=limit) as walk:
+            self.assertEqual(ledger.log_allowance(self.state, True), 0)
+            walk.return_value = 0
+            self.assertEqual(ledger.log_allowance(self.state, True), 4096)
+            walk.return_value = limit
+            self.assertEqual(ledger.usage(self.state)['usedBytes'], limit)
+            self.assertEqual(ledger.log_allowance(self.state, True), 0)
+
+    def test_log_writers_cannot_claim_the_same_final_bytes(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        self.set_limit(7)
+        for name in ('one', 'two'):
+            (self.state / 'jobs' / name).mkdir(parents=True)
+        def grant(name):
+            return ledger.log_allowance(self.state, True, name, 0)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sizes = list(pool.map(grant, ['one', 'two']))
+        self.assertEqual(sorted(sizes), [0, 7])
+        job = ['one', 'two'][sizes.index(7)]
+        (self.state / 'jobs' / job / 'stdout').write_bytes(b'12345')
+        summary = ledger.usage(self.state)
+        self.assertEqual(summary['usedBytes'], 7)
+        self.assertEqual(summary['reservedBytes'], 2)
+
+    def test_short_logs_share_one_bounded_window_after_one_initial_scan(self):
         sys.path.insert(0, str(HELPER.parent))
         import ledger
         self.state.mkdir()
@@ -116,24 +146,24 @@ class RemoteLedgerTest(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=4) as pool:
                 sizes = list(pool.map(lambda _: ledger.log_allowance(self.state, True), range(8)))
             self.assertEqual(sizes, [4096] * 8)
-            walk.assert_not_called()
+            self.assertEqual(walk.call_count, 1)
             window = self.state / 'ledger' / 'log-window.json'
             self.assertEqual(json.loads(window.read_text())['remaining'], 1024 * 1024 - 8 * 4096)
             # One whole block left across *all* workers, not one per process.
-            window.write_text('{"remaining":4096}')
+            window.write_text('{"remaining":4096,"grants":{}}')
             walk.return_value = ledger.DEFAULT_SPACE_LIMIT_BYTES + 1
             with ThreadPoolExecutor(max_workers=2) as pool:
                 sizes = list(pool.map(lambda _: ledger.log_allowance(self.state, True), range(2)))
             self.assertEqual(sorted(sizes), [0, 4096])
-            self.assertEqual(walk.call_count, 1)
+            self.assertEqual(walk.call_count, 2)
             self.assertEqual(ledger.log_allowance(self.state, True), 0)
             # Recovery after cleanup requires a new measurement; no cached denial.
             walk.return_value = 0
             self.assertEqual(ledger.log_allowance(self.state, True), 4096)
-            self.assertEqual(walk.call_count, 3)
+            self.assertEqual(walk.call_count, 4)
             window.write_text('{"remaining":9999999999}')
             self.assertEqual(ledger.log_allowance(self.state, True), 4096)
-            self.assertEqual(walk.call_count, 4)
+            self.assertEqual(walk.call_count, 5)
 
     def test_short_logs_respect_explicit_limits_reservations_and_exact_large_blocks(self):
         sys.path.insert(0, str(HELPER.parent))
@@ -142,14 +172,14 @@ class RemoteLedgerTest(unittest.TestCase):
         with mock.patch.object(ledger, 'measure_state_bytes', return_value=0) as walk:
             self.assertEqual(ledger.log_allowance(self.state, True), 4096)
             self.assertEqual(ledger.log_allowance(self.state, False), 1024 * 1024)
-            self.assertEqual(walk.call_count, 1)
+            self.assertEqual(walk.call_count, 2)
             self.set_limit(7)
             self.assertEqual(ledger.log_allowance(self.state, True), 7)
             walk.return_value = 7
             self.assertEqual(ledger.log_allowance(self.state, True), 0)
             self.set_limit(ledger.DEFAULT_SPACE_LIMIT_BYTES)
             self.assertEqual(ledger.log_allowance(self.state, True), 1024 * 1024)
-            self.assertEqual(walk.call_count, 4)
+            self.assertEqual(walk.call_count, 5)
             (self.state / 'ledger' / 'policy.json').unlink()
             data = ledger.empty_ledger()
             data['reservations']['test'] = {'bytes': ledger.DEFAULT_SPACE_LIMIT_BYTES}

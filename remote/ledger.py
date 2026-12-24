@@ -181,10 +181,18 @@ def save(root, ledger):
         raise
 
 
-def _sums(root, ledger):
+def _sums(root, ledger, window=None):
+    # Any independent quota measurement supersedes fast-path credit, e.g.
+    # when a transfer is reserved or an explicit report finds a full disk.
+    if window is None:
+        window = _log_window(root)
+        if window.get('remaining'):
+            window['remaining'] = 0
+            atomic_json(ledger_directory(root) / 'log-window.json', window)
+    outstanding = _outstanding_logs(root, window)
     state_bytes = measure_state_bytes(root)
     temp_bytes = sum(entry.get('bytes', 0) for entry in ledger['resources'].values())
-    reserved_bytes = sum(entry.get('bytes', 0) for entry in ledger['reservations'].values())
+    reserved_bytes = outstanding + sum(entry.get('bytes', 0) for entry in ledger['reservations'].values())
     return {'stateBytes': state_bytes, 'tempBytes': temp_bytes, 'reservedBytes': reserved_bytes,
             'usedBytes': state_bytes + temp_bytes + reserved_bytes}
 
@@ -203,43 +211,64 @@ SHORT_LOG_BYTES = 4096
 LOG_BLOCK_BYTES = 1024 * 1024
 
 
-def log_allowance(root, short):
-    """Bytes permitted before the next check, shared by stdout and stderr.
+def _log_window(root):
+    try:
+        value = read_json(ledger_directory(root) / 'log-window.json')
+        if isinstance(value, dict) and isinstance(value.get('grants'), dict):
+            return value
+    except (OSError, ValueError):
+        pass
+    # Missing, pre-upgrade or damaged credit is never proof of free space.
+    return {'remaining': 0, 'grants': {}}
 
-    Only the first small block can use the default-policy window. Its initial
-    credit is bounded even on upgrade from an unmeasured historical directory.
-    Never cache quota denials or trust malformed window contents.
+
+def _outstanding_logs(root, window):
+    """Count only unspent bytes. Called under the ledger lock before a walk.
+    A worker cannot obtain another grant while this snapshot is being taken.
     """
+    total = 0
+    for job_id, grant in list(window['grants'].items()):
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', job_id) or not isinstance(grant, dict):
+            raise AgentError('LEDGER_UNAVAILABLE', 'Invalid log grant')
+        pid, identity = grant['pid'], grant['identity']
+        if not identity or process_identity(pid) != identity:
+            del window['grants'][job_id]
+            continue
+        path = root / 'jobs' / job_id
+        written = 0
+        for stream in ('stdout', 'stderr'):
+            try:
+                written += (path / stream).stat().st_size
+            except FileNotFoundError:
+                pass
+        total += max(0, grant['end'] - written)
+    return total
+
+
+def log_allowance(root, short, job_id=None, written=0):
+    """Debit shared measured credit or reserve an exact block under lock."""
     with ledger_lock(root):
         configured = _configured_limit(root)
         ledger = load(root)
-        window = ledger_directory(root) / 'log-window.json'
+        window = _log_window(root)
         eligible = short and configured is None and not ledger['resources'] and not ledger['reservations']
-        if eligible:
-            try:
-                saved = read_json(window)
-                credit = saved.get('remaining') if isinstance(saved, dict) else 0
-            except FileNotFoundError:
-                credit = LOG_BLOCK_BYTES
-            except (OSError, ValueError):
-                credit = 0
-            if type(credit) is int and SHORT_LOG_BYTES <= credit <= LOG_BLOCK_BYTES:
-                try:
-                    atomic_json(window, {'remaining': credit - SHORT_LOG_BYTES})
-                    return SHORT_LOG_BYTES
-                except OSError:
-                    pass  # No fast admission without a committed debit.
-
-        free = (configured or DEFAULT_SPACE_LIMIT_BYTES) - _sums(root, ledger)['usedBytes']
-        grant = min(max(0, free), SHORT_LOG_BYTES if eligible else LOG_BLOCK_BYTES)
-        # Refresh only after a real scan. A full workspace stays on the exact
-        # path until space becomes available; large writes never mint credit.
-        if eligible or free - grant < LOG_BLOCK_BYTES:
-            remaining = max(0, min(LOG_BLOCK_BYTES, free) - grant) if eligible else 0
-            try:
-                atomic_json(window, {'remaining': remaining})
-            except OSError:
-                pass  # An auxiliary write failure cannot undo a measured denial.
+        credit = window.get('remaining')
+        if eligible and type(credit) is int and SHORT_LOG_BYTES <= credit <= LOG_BLOCK_BYTES:
+            grant = SHORT_LOG_BYTES
+            window['remaining'] -= grant
+        else:
+            free = (configured or DEFAULT_SPACE_LIMIT_BYTES) - _sums(root, ledger, window)['usedBytes']
+            grant = min(max(0, free), SHORT_LOG_BYTES if eligible else LOG_BLOCK_BYTES)
+            window['remaining'] = LOG_BLOCK_BYTES - grant if eligible and free >= LOG_BLOCK_BYTES else 0
+        if job_id and grant:
+            pid, identity = _holder()
+            if not identity:
+                return 0
+            window['grants'][job_id] = {'pid': pid, 'identity': identity, 'end': written + grant}
+        try:
+            atomic_json(ledger_directory(root) / 'log-window.json', window)
+        except OSError:
+            return 0  # Never release an uncommitted grant.
         return grant
 
 

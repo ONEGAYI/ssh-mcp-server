@@ -252,6 +252,27 @@ it('short observation rechecks a fresh task early only once, retaining normal ca
   assert.deepEqual(delays, [50, 500]);
 });
 
+it('early snapshot does not accelerate retryable transport failures', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'ssh-mcp-backoff-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const states = ['starting', 'lost', 'lost', 'exited'];
+  const service = new TaskService(fakeRemote({
+    wait_snapshot: ({ jobId }) => {
+      const state = states.shift();
+      if (state === 'lost') throw Object.assign(new Error('offline'), { retriable: true });
+      return { task: { jobId, state }, stdoutOffset: 0, stderrOffset: 0 };
+    },
+  }), dir, 'binding');
+  const task = await service.start({ sessionId: 'owner', command: 'echo ok', cwd: '/work' });
+  const delays = [], timer = setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    delays.push(ms);
+    return timer(fn, 1, ...args);
+  });
+  assert.equal((await service.wait(task.jobId, { snapshotOnly: true })).task.state, 'exited');
+  assert.deepEqual(delays, [50, 1000, 2000]);
+});
+
 it('wait timeout bounds observation even when a remote query remains pending', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'ssh-mcp-wait-'));
   const remote = fakeRemote({

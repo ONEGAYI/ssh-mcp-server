@@ -111,7 +111,8 @@ it('quick v5 commands return the first output page without extra SSH calls or im
       const index = remote.calls.length;
       const result = await call('remote_bash', { intent: 'run', command: 'exit 7', quick: true });
       const { jobId } = result;
-      assert.deepEqual(result, { jobId, state: 'exited', exitCode: 7, binding: 'alpha',
+      assert.match(result.warning, /handoff unconfirmed.*remote_ack/);
+      assert.deepEqual(result, { jobId, state: 'exited', exitCode: 7, binding: 'alpha', warning: result.warning,
         reason: 'OUTPUT_LIMIT', outputTruncated: true, stdout: { text: '结果' },
         stderr: { data: '/w==', nextOffset: 1, hasMore: true } });
       // A previous pending call may have scheduled independent workspace maintenance.
@@ -147,6 +148,65 @@ it('v5 single ack validates the terminal result in one remote exchange and refus
     assert.deepEqual(await call('remote_ack', { jobId }), { jobId, acknowledged: true });
     assert.deepEqual(remote.actions().slice(offset).filter(a => a !== 'maintenance'), ['ack_batch', 'ack_batch']);
   });
+});
+
+it('quick receipts keep recovery failures, suppress handled output and reject broken cursors', async t => {
+  await fixture(t, async ({ connect, remote, stateDir }) => {
+    const call = await connect('codex');
+    const send = remote.call;
+    const run = () => call('remote_bash', { command: 'echo ok', intent: 'test', quick: true });
+    let cursor = {};
+    remote.call = async (...args) => {
+      const reply = await send(...args);
+      if (args[0] !== 'task_start') return reply;
+      const stdout = { data: 'b2s=', startOffset: 0, nextOffset: 2, totalBytes: 2, hasMore: false, ...cursor };
+      const stderr = { data: '', startOffset: 0, nextOffset: 0, totalBytes: 0, hasMore: false };
+      return { ...reply, state: 'exited', exitCode: 0, output: {
+        jobId: reply.jobId, state: 'exited', terminal: true, stdout, stderr } };
+    };
+    const offline = await run();
+    assert.equal(offline.stdout.text, 'ok');
+    assert.match(offline.warning, /ack/i);
+    const live = t.mock.method(WaitServiceClient.prototype, 'registerTask', async () => ({
+      observing: false, status: 'acknowledged' }));
+    const service = new WaitService({ stateDir, processStartTime: 'test:quick-review',
+      observation: observationOptions(runtimeFactory(remote).createRuntime) });
+    try {
+      await service.start();
+      const handled = await run();
+      assert.equal(handled.nextAction, 'already_handled');
+      assert.equal(handled.stdout, undefined);
+      live.mock.mockImplementation(async () => ({ observing: true, status: 'observing' }));
+      const ok = await run();
+      assert.equal(ok.warning, undefined);
+      assert.deepEqual(ok.stdout, { text: 'ok' });
+      for (cursor of [{ nextOffset: -1 }, { nextOffset: 1 }, { hasMore: true },
+        { nextOffset: undefined, hasMore: true }, { totalBytes: 3 }, { data: '%%%' }]) {
+        assert.equal((await run()).state, 'starting');
+      }
+    } finally { await service.stop({ force: true }); }
+  });
+});
+
+it('acknowledgement timeout retires the failed connection but reports an unknown outcome', async t => {
+  await fixture(t, async ({ connect, remote }) => {
+    const clients = [];
+    const call = await connect('zcode');
+    t.mock.method(RemoteAgentClient.prototype, 'call', function (action, request, options) {
+      if (action === 'task_register') clients.push(this);
+      if (action === 'ack_batch') {
+        options.beforeSend();
+        throw Object.assign(new Error('internal'), { code: 'COMMAND_TIMEOUT' });
+      }
+      return remote.call(action, request, options);
+    });
+    const { jobId } = await start(call);
+    const fault = await call('remote_ack', { jobId }, 'ACK_OUTCOME_UNKNOWN');
+    assert.doesNotMatch(JSON.stringify(fault), /internal/);
+    await start(call);
+    assert.notEqual(clients[0], clients[1]);
+    assert.ok(ids(await call('remote_pending')).includes(jobId));
+  }, { useClient: true });
 });
 
 it('quick misses keep the ordinary handoff, including a mismatched output and a slow command', async t => {

@@ -37,6 +37,15 @@ export function quickReceipt(jobId: string, binding: string, task: unknown) {
   if (typeof task.reason === "string") result.reason = task.reason;
   if (task.outputTruncated === true) result.outputTruncated = true;
   if (task.cancelRequested === true) result.cancelRequested = true;
+  for (const name of ["stdout", "stderr"]) {
+    const chunk = output[name];
+    if (!isPayload(chunk) || chunk.startOffset !== 0 || typeof chunk.data !== "string") return;
+    const { data, nextOffset, totalBytes, hasMore } = chunk;
+    const bytes = Buffer.from(data, "base64");
+    if (bytes.length > 4096 || bytes.toString("base64") !== data || nextOffset !== bytes.length ||
+        typeof totalBytes !== "number" || !Number.isSafeInteger(totalBytes) || totalBytes < bytes.length ||
+        hasMore !== (bytes.length < totalBytes) || (hasMore && !nextOffset)) return;
+  }
   const page = outputView(output);
   for (const name of ["stdout", "stderr"]) {
     const chunk = page[name];

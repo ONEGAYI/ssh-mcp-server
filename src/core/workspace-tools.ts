@@ -34,6 +34,7 @@ export interface WorkspaceToolContext {
   maintain(): Promise<unknown>;
   /** Stop new leases without cancelling work still using this runtime. */
   retire?(): void;
+  onExchangeFailure?(error: unknown): void;
   release?(error?: unknown, maintenance?: Promise<unknown>): void;
 }
 
@@ -363,7 +364,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       // The batch protocol checks ownership locally and returns the validated
       // terminal state with the remote receipt. No separate status round trip.
       const result = await context.runtime.tasks.acknowledgeBatch(input.jobIds ?? [input.jobId],
-        owner, signal, undefined, context.origin, legacyZcode(context, owner));
+        owner, signal, undefined, context.origin, legacyZcode(context, owner), context.onExchangeFailure);
       if (input.jobId === undefined) return result;
       if (result.failed.length) throw result.failed[0];
       if (result.acknowledged[0] !== input.jobId) {

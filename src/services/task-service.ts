@@ -408,7 +408,8 @@ export class TaskService {
 
   /** One SSH dispatch. Only validated, owned registrations may leave the client. */
   async acknowledgeBatch(jobIds: string[], sessionId: string, signal: AbortSignal,
-    eligible?: (record: TaskRecord) => boolean, origin?: TaskOrigin, legacyZcode?: LegacyZcodeCheck) {
+    eligible?: (record: TaskRecord) => boolean, origin?: TaskOrigin, legacyZcode?: LegacyZcodeCheck,
+    onExchangeFailure?: (error: unknown) => void) {
     const ids = [...new Set(jobIds)];
     // Absent = not yet dispatched. Unknown = sent but no durable local receipt.
     const outcomes = new Map<string, true | AckFailure>();
@@ -461,6 +462,7 @@ export class TaskService {
           },
         });
       } catch (error) {
+        onExchangeFailure?.(error);
         // A lost response after stdin was sent cannot prove failure.
         for (const id of remoteIds) if (!outcomes.has(id) && !signal.aborted) fail(id, error);
         return;
@@ -600,7 +602,7 @@ export class TaskService {
           if (!(error as { retriable?: boolean })?.retriable) throw error;
           last = { jobId, state: "unknown", reason: "CONNECTION_UNAVAILABLE" };
           if (Date.now() >= deadline) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
-          retryDelay = Math.min(retryDelay * 2, 8000);
+          retryDelay = Math.min(Math.max(500, retryDelay) * 2, 8000);
         }
         if (options.snapshotOnly) traceStage("pause");
         await abortableDelay(Math.min(retryDelay, Math.max(0, deadline - Date.now())), signal);

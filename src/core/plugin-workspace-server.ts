@@ -179,6 +179,7 @@ class PluginRuntimePool {
     // Request-local cancellation and read grants never reach the cached transfer service.
     const files = origin ? new FileService(entry.context.runtime.remote, config, origin, signal) : entry.context.files;
     return { ...entry.context, files, retire: () => this.retire(entry),
+      onExchangeFailure: error => { if (runtimeFailure(error)) this.retire(entry); },
       release: (error, maintenance) => this.release(entry, error, maintenance) };
   }
 
@@ -313,7 +314,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         onStage: stage => { launch.stage = stage; trace?.(stage); },
         onDispatch: id => { launch.dispatched = id; },
         onQuickResult: hostSession && input.quick === true ? result => { quickResult = result; } : undefined,
-        onStartFailure: error => { if (runtimeFailure(error)) context.retire?.(); },
+        onStartFailure: context.onExchangeFailure,
       }).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent, { pluginReceipt: hostSession }, context.origin));
       launch.stage = "handoff";
       trace?.("handoff");
@@ -392,10 +393,16 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         warning = `Task ${record.jobId} started, but its shared wait service observation registration was not written (${message}). The task is still available by jobId via remote_status/remote_output; do not assume the service is observing it.`;
       }
       if (hostSession) {
+        const receipt = startReceipt(record.jobId, selected.binding, context.origin?.host,
+          observing, codexWakeEligible, registration);
         const inline = quickReceipt(record.jobId, selected.binding, quickResult);
-        if (inline) return toolSuccess(inline);
-        return toolSuccess(startReceipt(record.jobId, selected.binding, context.origin?.host,
-          observing, codexWakeEligible, registration));
+        if (!inline || receipt.nextAction === "already_handled") return toolSuccess(receipt);
+        if (!observing && receipt.nextAction !== "inspect_result") {
+          inline.warning = registration.status === "failed"
+            ? "INBOX_WRITE_FAILED: keep jobId; no handoff. Handle output, then remote_ack. Do not restart."
+            : "Service handoff unconfirmed. Keep jobId, handle output, then remote_ack. Do not restart.";
+        }
+        return toolSuccess(inline);
       }
       return toolSuccess({
         jobId: record.jobId,
