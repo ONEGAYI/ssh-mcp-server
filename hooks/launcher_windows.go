@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf16"
 	"unsafe"
 )
 
@@ -80,6 +82,47 @@ func connect(l lease, sid string) *os.File {
 	return os.NewFile(uintptr(h), l.Endpoint)
 }
 
+// Match String.trim and the JS UTF-16 intent limit, not UTF-8 byte length.
+func commandFields(args map[string]json.RawMessage) bool {
+	for _, key := range []string{"command", "intent"} {
+		var field string
+		if json.Unmarshal(args[key], &field) != nil || strings.TrimFunc(field, func(r rune) bool {
+			return r == '\uFEFF' || (r != '\u0085' && unicode.IsSpace(r))
+		}) == "" {
+			return false
+		}
+		if key == "intent" && (len(field) > 1500 || len(utf16.Encode([]rune(field))) > 500) {
+			return false
+		}
+	}
+	return true
+}
+
+// Only the launcher sees the batch. Send one identity frame or let Node
+// process the whole original event, never a subset of its commands.
+func canWarmBash(host string, raw json.RawMessage) bool {
+	var args map[string]json.RawMessage
+	if json.Unmarshal(raw, &args) != nil {
+		return false
+	}
+	commands, batch := args["commands"]
+	if !batch {
+		return host == "codex" || commandFields(args)
+	}
+	var items []json.RawMessage
+	if args["intent"] != nil || args["command"] != nil ||
+		json.Unmarshal(commands, &items) != nil || len(items) < 1 || len(items) > 4 {
+		return false
+	}
+	for _, item := range items {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(item, &fields) != nil || len(fields) != 2 || !commandFields(fields) {
+			return false
+		}
+	}
+	return true
+}
+
 // Keep only fields consumed by the host-specific validators. Anything
 // outside the narrow supported subset goes through the original handler.
 func metadata(host string, data []byte) []byte {
@@ -107,20 +150,11 @@ func metadata(host string, data []byte) []byte {
 		if tool != "mcp__ssh_mcp_workspace__remote_bash" && tool != "mcp__ssh_mcp_workspace__remote_ack" {
 			return nil
 		}
-	} else {
-		if tool != "mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash" {
-			return nil
-		}
-		var args map[string]json.RawMessage
-		if json.Unmarshal(input["tool_input"], &args) != nil {
-			return nil
-		}
-		for _, key := range []string{"command", "intent"} {
-			var field string
-			if json.Unmarshal(args[key], &field) != nil || strings.TrimSpace(field) == "" || (key == "intent" && len(field) > 500) {
-				return nil
-			}
-		}
+	} else if tool != "mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash" {
+		return nil
+	}
+	if tool != "mcp__ssh_mcp_workspace__remote_ack" && !canWarmBash(host, input["tool_input"]) {
+		return nil
 	}
 	body, err := json.Marshal(event)
 	if err != nil || len(body) > 32000 {
