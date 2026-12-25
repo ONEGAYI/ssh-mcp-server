@@ -28,24 +28,30 @@ function outputView(value: Payload): Payload {
   return Buffer.byteLength(JSON.stringify(result)) <= 64 * 1024 ? result : value;
 }
 
-/** Project the optional task_start page only. Never forward the raw task record. */
-export function quickReceipt(jobId: string, binding: string, task: unknown) {
-  if (!isPayload(task) || task.jobId !== jobId || task.state !== "exited" || !Number.isInteger(task.exitCode)) return;
-  const output = task.output;
-  if (!isPayload(output) || output.jobId !== jobId || output.state !== task.state || output.terminal !== true) return;
-  const result: Payload = { jobId, binding, state: task.state, exitCode: task.exitCode };
-  if (typeof task.reason === "string") result.reason = task.reason;
-  if (task.outputTruncated === true) result.outputTruncated = true;
-  if (task.cancelRequested === true) result.cancelRequested = true;
+/** Both inline receipts and batch reads start at byte zero on each stream. */
+export function validFirstPage(output: Payload): boolean {
   for (const name of ["stdout", "stderr"]) {
     const chunk = output[name];
-    if (!isPayload(chunk) || chunk.startOffset !== 0 || typeof chunk.data !== "string") return;
+    if (!isPayload(chunk) || chunk.startOffset !== 0 || typeof chunk.data !== "string") return false;
     const { data, nextOffset, totalBytes, hasMore } = chunk;
     const bytes = Buffer.from(data, "base64");
     if (bytes.length > 4096 || bytes.toString("base64") !== data || nextOffset !== bytes.length ||
         typeof totalBytes !== "number" || !Number.isSafeInteger(totalBytes) || totalBytes < bytes.length ||
-        hasMore !== (bytes.length < totalBytes) || (hasMore && !nextOffset)) return;
+        hasMore !== (bytes.length < totalBytes) || (hasMore && !nextOffset)) return false;
   }
+  return true;
+}
+
+/** Project the optional task_start page only. Never forward the raw task record. */
+export function quickReceipt(jobId: string, binding: string, task: unknown) {
+  if (!isPayload(task) || task.jobId !== jobId || task.state !== "exited" || !Number.isInteger(task.exitCode)) return;
+  const output = task.output;
+  if (!isPayload(output) || output.jobId !== jobId || output.state !== task.state || output.terminal !== true
+      || !validFirstPage(output)) return;
+  const result: Payload = { jobId, binding, state: task.state, exitCode: task.exitCode };
+  if (typeof task.reason === "string") result.reason = task.reason;
+  if (task.outputTruncated === true) result.outputTruncated = true;
+  if (task.cancelRequested === true) result.cancelRequested = true;
   const page = outputView(output);
   for (const name of ["stdout", "stderr"]) {
     const chunk = page[name];
@@ -103,7 +109,9 @@ function transferView(name: string, value: Payload): Payload {
 export function payloadView(name: string, value: unknown, input: Record<string, any>): unknown {
   if (!isPayload(value)) return value;
   switch (name) {
-    case "remote_output": return input.format === "base64" ? value : outputView(value);
+    case "remote_output":
+      if (input.format === "base64") return value;
+      return Array.isArray(value.results) ? { results: value.results.map(outputView) } : outputView(value);
     case "remote_upload":
     case "remote_download": return transferView(name, value);
     case "remote_transfer_pending": {

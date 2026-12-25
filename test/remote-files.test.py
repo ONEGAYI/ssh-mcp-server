@@ -168,6 +168,32 @@ class RemoteFilesTest(unittest.TestCase):
         self.assertTrue(next_edit['ok'], next_edit)
         self.assertEqual(path.read_text(), 'ALPHA\nBETA\n')
 
+    def test_parallel_read_windows_merge_only_inside_the_same_session(self):
+        path = self.work / 'shared.txt'
+        path.write_text('alpha\nbeta\ngamma\n')
+        gate = Barrier(3)
+
+        def read(spec):
+            session, line = spec
+            gate.wait(timeout=5)
+            return self.call('file_read', {'path': path.name, 'fromLine': line, 'toLine': line},
+                             session=session)['result']
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            first, third, middle = pool.map(read, [('session-one', 1), ('session-one', 3), ('session-two', 2)])
+        self.assertEqual(first['readToken'], third['readToken'])
+        self.assertNotEqual(first['readToken'], middle['readToken'])
+        self.assertEqual([page['text'] for page in (first, third, middle)], ['alpha\n', 'gamma\n', 'beta\n'])
+        for session, unread in [('session-one', 'beta'), ('session-two', 'alpha')]:
+            denied = self.call('file_edit', {'path': path.name,
+                               'edits': [{'oldText': unread, 'newText': 'lost'}]}, session=session)
+            self.assertEqual(denied['error']['code'], 'READ_REQUIRED')
+        edited = self.call('file_edit', {'path': path.name, 'readToken': first['readToken'],
+                           'edits': [{'oldText': 'alpha', 'newText': 'ALPHA'},
+                                     {'oldText': 'gamma', 'newText': 'GAMMA'}]})
+        self.assertTrue(edited['ok'], edited)
+        self.assertEqual(path.read_text(), 'ALPHA\nbeta\nGAMMA\n')
+
     def test_concurrent_read_record_creation_publishes_one_complete_winner(self):
         sys.path.insert(0, str(HELPER.parent))
         from common import atomic_json, read_json

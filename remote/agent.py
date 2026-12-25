@@ -604,6 +604,13 @@ def output(root, request):
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1048576:
         raise AgentError('INVALID_LIMIT', 'maxBytes must be between 1 and 1048576')
     result = {'jobId': request['jobId'], 'state': state['state'], 'terminal': state['state'] in TERMINAL}
+    if request.get('includeOutcome') is True:
+        if state.get('jobId') != request['jobId']:
+            raise AgentError('TASK_SCOPE_MISMATCH', 'Remote task identity mismatch')
+        # Same observation as the page, without exposing the full worker record.
+        for key in ('exitCode', 'reason', 'error', 'outputTruncated', 'cancelRequested'):
+            if key in state:
+                result[key] = state[key]
     for name in ('stdout', 'stderr'):
         offset = request.get(name + 'Offset', 0)
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:

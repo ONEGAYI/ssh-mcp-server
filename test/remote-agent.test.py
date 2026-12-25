@@ -72,6 +72,33 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertEqual(base64.b64decode(output['result']['stderr']['data']), b'warning\n')
         self.assertTrue(output['result']['terminal'])
 
+    def test_output_includes_only_requested_outcome_from_one_snapshot(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import agent
+        root = self.root / 'state'
+        path = root / 'jobs' / 'job-output'
+        path.mkdir(parents=True)
+        request = {'jobId': 'job-output', 'maxBytes': 4096}
+        state = {'jobId': 'job-output', 'state': 'exited', 'exitCode': -15, 'reason': 'OUTPUT_LIMIT',
+                 'outputTruncated': True, 'workerPid': 123, 'completedAt': 42}
+        (path / 'state.json').write_text(json.dumps(state))
+        (path / 'stdout').write_bytes(b'x' * 4097)
+        (path / 'stderr').write_bytes(b'two')
+        original = agent.output(root, request)
+        self.assertEqual(set(original), {'jobId', 'state', 'terminal', 'stdout', 'stderr'})
+        with mock.patch.object(agent, 'describe', wraps=agent.describe) as describe:
+            snapshot = agent.output(root, dict(request, includeOutcome=True))
+            describe.assert_called_once_with(root, 'job-output')
+        self.assertEqual(snapshot, dict(original, exitCode=-15, reason='OUTPUT_LIMIT',
+                                        outputTruncated=True, cancelRequested=False))
+        self.assertEqual(snapshot['stdout']['nextOffset'], 4096)
+        self.assertTrue(snapshot['stdout']['hasMore'])
+        self.assertFalse(snapshot['stderr']['hasMore'])
+        (path / 'state.json').write_text(json.dumps(dict(state, jobId='other')))
+        with self.assertRaises(agent.AgentError) as raised:
+            agent.output(root, dict(request, includeOutcome=True))
+        self.assertEqual(raised.exception.code, 'TASK_SCOPE_MISMATCH')
+
     def test_wait_snapshot_observes_state_and_offsets_without_stream_data(self):
         path = self.root / 'state' / 'jobs' / 'job-snapshot'
         path.mkdir(parents=True)
