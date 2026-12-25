@@ -14,7 +14,10 @@ export function assertPluginDirectory(tools, t, host) {
   assert.ok(bytes <= 20 * 1024);
   for (const previous of [...baseline.setup, ...baseline.plugin]) {
     const tool = tools.find(entry => entry.name === previous.name);
-    assert.deepEqual(tool.annotations, previous.annotations);
+    const pluginReads = ['remote_read', 'remote_list', 'remote_find', 'remote_search', 'remote_pending', 'remote_output'];
+    assert.deepEqual(tool.annotations, pluginReads.includes(previous.name)
+      ? { readOnlyHint: true, destructiveHint: false }
+      : previous.annotations, previous.name);
     const expected = constraints(previous.inputSchema);
     if (previous.name === 'remote_setup') {
       expected.properties.action.enum.push('migrate_codex', 'catalog', 'inspect_global', 'update_global', 'reset_global', 'reset');
@@ -24,13 +27,31 @@ export function assertPluginDirectory(tools, t, host) {
       expected.properties.migration = { type: 'string', enum: ['apply', 'rollback'] };
     }
     if (previous.name === 'remote_bash') {
+      const { intent, command } = expected.properties;
+      expected.if = { required: ['commands'] };
+      expected.then = { properties: { command: false, intent: false } };
+      expected.else = { required: ['intent', 'command'] };
+      expected.properties.commands = { type: 'array', minItems: 1, maxItems: 4,
+        items: { type: 'object', properties: { intent, command },
+          required: ['intent', 'command'], additionalProperties: false } };
+      delete expected.required;
+      assert.match(tool.description, /commands.*parallel/i);
       expected.properties.quick = { type: 'boolean' };
       expected.properties.background = { type: 'boolean' };
     }
     if (previous.name === 'remote_workspace') expected.properties.verbose = { type: 'boolean' };
     if (previous.name === 'remote_output') {
       expected.properties.format = { type: 'string', enum: ['auto', 'base64'] };
+      delete expected.required;
+      // The old default still applies to single pages; it must not be injected into a batch.
+      delete expected.properties.maxBytes.default;
+      expected.if = { required: ['jobIds'] };
+      expected.then = { properties: { jobId: false, stdoutOffset: false, stderrOffset: false, tail: false, maxBytes: false } };
+      expected.else = { required: ['jobId'] };
+      expected.properties.jobIds = { type: 'array', minItems: 1, maxItems: 4, uniqueItems: true,
+        items: { ...expected.properties.jobId, pattern: '^[A-Za-z0-9_-]+$' } };
       assert.match(tool.description, /UTF-8/);
+      assert.match(tool.description, /jobIds/);
     }
     if (['remote_search', 'remote_find'].includes(previous.name)) {
       assert.match(tool.description, /respectGitignore=false/);

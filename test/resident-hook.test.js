@@ -74,9 +74,11 @@ test('native launcher uses the pinned MCP, never grants unpaired ownership, and 
     const raw = (id, path = cwd) => ({ session_id: 'thread', tool_use_id: id, turn_id: 'turn', hook_event_name: 'PreToolUse', cwd: path,
       tool_name: (codex ? 'mcp__ssh_mcp_workspace__' : 'mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__') + 'remote_bash',
       tool_input: { intent: 'do-not-store-intent', command: 'do-not-store-command', env: { name: 'do-not-store-secret' } } });
-    const invoke = async (id, path = cwd, override = {}) => {
+    const batch = { commands: [{ intent: '测'.repeat(500), command: 'do-not-store-command' },
+      { intent: 'do-not-store-intent', command: 'true' }], env: { name: 'do-not-store-secret' } };
+    const invoke = async (id, path = cwd, override = {}, tool_input = raw(id).tool_input) => {
       const child = promisify(execFile)(exe, args, { cwd, env: { ...env, ...override }, timeout: 5000, windowsHide: true });
-      child.child.stdin.end(JSON.stringify(raw(id, path)));
+      child.child.stdin.end(JSON.stringify({ ...raw(id, path), tool_input }));
       const { stdout, stderr } = await child;
       assert.deepEqual(JSON.parse(stdout), {});
       assert.doesNotMatch(stderr, /do-not-store|thread|project/);
@@ -100,6 +102,15 @@ test('native launcher uses the pinned MCP, never grants unpaired ownership, and 
       assert.match(await invoke('next'), /HOOK_PATH resident/);
       const reply = await call('next');
       assert.equal(reply.code, first.code);
+      assert.match(await invoke('batch', cwd, {}, batch), /HOOK_PATH resident/);
+      // Claim by host call ID: the hook pairs once, not per command.
+      assert.equal((await call('batch')).code, first.code);
+      if (codex) assert.equal((await call('batch')).code, 'CODEX_CALL_SPENT');
+      for (const [index, invalid] of [
+        { ...batch, intent: 'mixed' }, { commands: [] }, { commands: Array(5).fill(batch.commands[0]) },
+        { commands: [...batch.commands, { ...batch.commands[1], cwd: '.' }] },
+        { commands: [...batch.commands, { intent: 'check', command: ' ' }] },
+      ].entries()) assert.match(await invoke('invalid-' + index, cwd, {}, invalid), /HOOK_PATH cold/);
       if (codex) {
         assert.equal((await call('next')).code, 'CODEX_CALL_SPENT');
         // Codex counts decoded characters, not UTF-8 bytes. A large non-ASCII
@@ -135,6 +146,31 @@ test('native launcher uses the pinned MCP, never grants unpaired ownership, and 
       const path = join(dir, entry, 'lease.json');
       const original = await readFile(path, 'utf8');
       const lease = JSON.parse(original);
+      // Capture the actual authenticated frame. An explicit decline before
+      // registration permits exactly one fallback to Node.
+      const pipe = '\\\\.\\pipe\\ssh-mcp-hook-' + randomUUID();
+      let frame = '';
+      const decline = createServer(peer => {
+        peer.write(Buffer.alloc(32));
+        peer.setEncoding('utf8').on('data', chunk => {
+          frame += chunk;
+          if (frame.endsWith('\n')) peer.end('0');
+        });
+      });
+      decline.listen(pipe);
+      await once(decline, 'listening');
+      try {
+        await writeFile(path, JSON.stringify({ ...lease, endpoint: pipe, pid: process.pid }));
+        assert.match(await invoke('decline', cwd, {}, batch), /HOOK_PATH cold/);
+        const { session_id, hook_event_name, tool_name, tool_use_id, turn_id } = raw('decline');
+        assert.deepEqual(JSON.parse(frame.slice(65)), {
+          session_id, hook_event_name, tool_name, cwd, ...(codex && { tool_use_id, turn_id }),
+        });
+        assert.equal((await call('decline')).code, first.code);
+      } finally {
+        decline.close();
+        await writeFile(path, original);
+      }
       if (codex) {
         for (const sent of [false, true]) {
           const endpoint = '\\\\.\\pipe\\ssh-mcp-hook-' + randomUUID();

@@ -59,6 +59,7 @@
 - `docs/design/plugin-wake-service.md` / `plugin-wake-service-tickets.md` / `plugin-wake-service-acceptance.md`：ZCode 插件化共享等待服务规格（#62–#70 已在集成分支实现，待审查/真实环境验收/合入发布）、票据与集成状态快照、真实 ZCode Desktop 4.2.1 / CentOS 7 验收清单与本地回归记录。
 - `docs/design/wake-single-flight.md`：ZCode 唯一主动唤醒、宿主操作追踪、全局 Prompt 摘要及被动恢复。
 - `docs/design/v5-dual-plugin-spec.md` / `v5-dual-plugin-tickets.md`：v5.0.0 双宿主插件、共享 MCP 与原会话唤醒的目标规格和实施票据（#80–#98）；`docs/design/wake-lab/` 收录立项前的实验与反例，非成品验收。
+- `docs/design/parallel-bash.md`：双端插件批量并行启动、独立任务恢复、批量输出和只读注解契约；`src/core/batch-reply.ts` 处理批量首屏体积，回环验收见 `scripts/probes/v5-field.mjs --batch`。
 - `docs/design/lean-workflow-plan.md`：插件轻量回包、单次短观察和按绑定或单次切换的搜索忽略规则；`src/core/task-view.ts`、`src/core/payload-view.ts` 分别处理插件任务和文件、日志、传输视图。
 - `GLOSSARY.md`：工作区、绑定、任务、完成事件、共享等待服务、唤醒账本与插件 hook 等领域术语。
 - `docs/adr/`：已确认的远端兼容约束、ZCode 后台 Shell 回传（已被 ADR-0014 取代）、文件写保护范围，以及非交互任务断线恢复要求；`0014` 记录 ZCode 插件优先与共享等待服务决策（已实现，待验收）。

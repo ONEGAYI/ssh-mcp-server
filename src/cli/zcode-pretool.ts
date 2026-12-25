@@ -3,6 +3,7 @@
 import { isAbsolute } from "node:path";
 import { pinZcodeProject, zcodeProject } from "../services/zcode-identity.js";
 import { serviceAlreadyWarm } from "../services/warm-preflight.js";
+import { canWarmBash, prewarmForBinding } from "../services/plugin-preflight.js";
 import type { PluginHookDeps } from "./plugin-hook.js";
 
 type JsonRecord = Record<string, unknown>;
@@ -80,12 +81,10 @@ export async function runPreToolUseInput(raw: JsonRecord, deps: PluginHookDeps =
   if (deps.host === "codex" || !isRecord(raw)
       || pickHookString(raw, "tool_name", "toolName") !== "mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash") return;
   const args = raw.tool_input ?? raw.toolInput;
-  if (!isRecord(args) || typeof args.intent !== "string" || !args.intent.trim() || args.intent.length > 500
-      || typeof args.command !== "string" || !args.command.trim()) return;
+  if (!isRecord(args) || !canWarmBash("zcode", args)) return;
   const input = await parseZcodeInput(raw, "PreToolUse", deps);
   if (input) {
     if (input.pinned && await serviceAlreadyWarm(deps.env)) return;
-    const { prewarmForBinding } = await import("../services/plugin-preflight.js");
     await prewarmForBinding({ host: "zcode", cwd: input.cwd, sessionId: input.sessionId }, args.binding, deps);
   }
 }

@@ -2,7 +2,8 @@ import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/
 import { z } from "zod";
 import { traceStage } from "../services/performance-trace.js";
 import { taskView } from "./task-view.js";
-import { payloadView } from "./payload-view.js";
+import { batchReply } from "./batch-reply.js";
+import { payloadView, validFirstPage } from "./payload-view.js";
 import { join, relative } from "node:path";
 import { canWakeZcode, identityStateDirectory } from "../config/workspace.js";
 import { FileService } from "../services/file-service.js";
@@ -129,13 +130,19 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     ...(options.bindingSchema && { binding: options.bindingSchema }),
   });
 
+  const parallelReads = new Set(["remote_read", "remote_list", "remote_find", "remote_search", "remote_output", "remote_pending"]);
   const register = (name: string, description: string, schema: z.ZodRawShape | z.ZodObject<any>,
     action: (args: WorkspaceToolActionArgs) => Promise<unknown>, online = true) => {
-    server.registerTool(name, { description, inputSchema: schema }, async (rawInput: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
+    const config = { description, inputSchema: schema,
+      ...(plugin && parallelReads.has(name) && { annotations: { readOnlyHint: true, destructiveHint: false } }) };
+    server.registerTool(name, config, async (rawInput: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
       let context: WorkspaceToolContext | undefined;
       let maintain = false;
       let failure: unknown;
       try {
+        if (plugin && name === "remote_output" && rawInput.jobIds) {
+          return await outputBatch(rawInput, extra);
+        }
         context = await options.resolveContext(rawInput, extra);
         const session = options.resolveSessionId(rawInput, extra);
         const input: Record<string, any> = { ...rawInput, sessionId: session };
@@ -157,7 +164,8 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
               ...(rawInput.binding !== undefined ? { binding: rawInput.binding } : {}),
             } } : undefined };
         }
-        return toolSuccess(plugin ? payloadView(name, taskView(name, result), rawInput) : result);
+        const view = plugin ? payloadView(name, taskView(name, result), rawInput) : result;
+        return toolSuccess(view);
       }
       catch (error) {
         failure = error;
@@ -283,12 +291,78 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     return async item => canWakeZcode(config, item)
       && (!context.origin || (await (proof ??= collect())).has(item.jobId));
   };
-  const own = async (context: WorkspaceToolContext, owner: string, job: string) => {
+  const own = async (context: WorkspaceToolContext, owner: string, job: string, legacy = legacyZcode(context, owner)) => {
     const record = await context.runtime.tasks.record(job);
-    if (record.sessionId !== owner || !await matchesTaskOrigin(record, context.origin, legacyZcode(context, owner))) {
+    if (record.sessionId !== owner || !await matchesTaskOrigin(record, context.origin, legacy)) {
       throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another conversation or host");
     }
     return record;
+  };
+  const outputBatch = async (input: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
+    // One foreground budget, including binding discovery and cold SSH setup.
+    const budget = 25_000;
+    const end = performance.now() + budget;
+    const deadline = AbortSignal.timeout(budget);
+    const signal = extra?.signal ? AbortSignal.any([extra.signal, deadline]) : deadline;
+    const jobIds: string[] = input.jobIds;
+    const rows: Record<string, unknown>[] = [];
+    let active: WorkspaceToolContext | undefined;
+    const read = async () => {
+      const context = await options.resolveContext(input, { ...extra, signal });
+      active = context;
+      try {
+        if (signal.aborted) return;
+        const owner = options.resolveSessionId(input, extra);
+        const legacy = legacyZcode(context, owner);
+        const { tasks, remote, config } = context.runtime;
+        const sshTimeout = config?.sshConfigs[config.connectionName].commandTimeoutMs;
+        traceStage("operation");
+        await Promise.all(jobIds.map(async (jobId, index) => {
+          try {
+            await own(context, owner, jobId, legacy);
+            if (signal.aborted) return;
+            // A rejected launch has no remote terminal state or log files.
+            const rejected = await tasks.rejection(jobId);
+            if (signal.aborted) return;
+            if (rejected) {
+              const { state, reason, errorCode } = rejected;
+              rows[index] = { index, jobId, state, terminal: true, reason, errorCode };
+              return;
+            }
+            const remaining = Math.ceil(end - performance.now());
+            if (remaining <= 0) return;
+            const page = await remote.call("output", { jobId, maxBytes: 4096, includeOutcome: true },
+              { signal, timeoutMs: Math.min(remaining, sshTimeout ?? budget) });
+            if (page?.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
+            if (typeof page.state !== "string" || typeof page.terminal !== "boolean" || !validFirstPage(page)) {
+              throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Invalid first output page");
+            }
+            rows[index] = { ...page, index };
+          } catch (error) {
+            if (signal.aborted && error === signal.reason) return;
+            context.onExchangeFailure?.(error);
+            rows[index] = { ...serializeToolError(error), index, jobId };
+          }
+        }));
+      } finally {
+        // The reads own the lease, even when the foreground has returned.
+        active = undefined;
+        context.release?.();
+      }
+    };
+    if (!signal.aborted) {
+      let stop!: () => void;
+      const interrupted = new Promise<void>(resolve => { stop = resolve; });
+      signal.addEventListener("abort", stop, { once: true });
+      try { await Promise.race([read(), interrupted]); }
+      finally { signal.removeEventListener("abort", stop); }
+    }
+    if (deadline.aborted) active?.retire?.();
+    const failure = deadline.aborted || !signal.aborted
+      ? { code: "COMMAND_TIMEOUT", message: "Output read timed out", retriable: true }
+      : { code: "REQUEST_CANCELLED", message: "Output read cancelled", retriable: false };
+    const results = jobIds.map((jobId, index) => rows[index] ?? { index, jobId, ...failure });
+    return batchReply(payloadView("remote_output", { results }, input) as { results: Record<string, unknown>[] });
   };
   const pendingEvents = new StateFileIndex<CompletionEvent>();
   register("remote_pending", "List this conversation's registered tasks whose results have not been acknowledged. No SSH required. Query nextOffset for more.",
@@ -328,11 +402,26 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     await own(context, owner, input.jobId);
     return context.runtime.tasks.status(input.jobId);
   }, false);
+  const offsets = { stdoutOffset: z.number().int().nonnegative().optional(),
+    stderrOffset: z.number().int().nonnegative().optional(), tail: z.boolean().optional() };
+  const maxBytes = z.number().int().min(1).max(16000);
+  const outputSchema = plugin ? z.strictObject(scope({
+    jobId: jobId.optional(), jobIds: z.array(jobId.regex(/^[A-Za-z0-9_-]+$/)).min(1).max(4)
+      .refine(ids => new Set(ids).size === ids.length, "Duplicate jobIds").optional().meta({ uniqueItems: true }),
+    format: z.enum(["auto", "base64"]).optional(), ...offsets, maxBytes: maxBytes.optional(),
+  })).refine(input => (input.jobId === undefined) !== (input.jobIds === undefined), "Supply exactly one of jobId or jobIds")
+    .refine(input => !input.jobIds || [input.stdoutOffset, input.stderrOffset, input.tail, input.maxBytes].every(x => x === undefined),
+      "Offsets, tail and maxBytes require a single jobId")
+    // Apply the single-page default only after rejecting explicit batch overrides.
+    .overwrite(input => input.jobId && input.maxBytes === undefined ? { ...input, maxBytes: 16000 } : input)
+    .meta({ if: { required: ["jobIds"] },
+      then: { properties: { jobId: false, stdoutOffset: false, stderrOffset: false, tail: false, maxBytes: false } },
+      else: { required: ["jobId"] } })
+    : { ...job(), ...offsets, maxBytes: maxBytes.default(16000) };
   register("remote_output", plugin
-    ? "Read stdout/stderr by byte offset or tail=true. UTF-8 text or base64 data; format=base64 forces raw chunks. Empty streams may be omitted."
+    ? "jobIds: first pages only (unique IDs). Use jobId for byte offsets, tail or maxBytes. UTF-8 text or base64 data; format=base64 forces raw chunks."
     : "Read task stdout/stderr as separate base64 chunks with byte cursors, or tail=true for the end of each log.",
-    { ...job(), ...(plugin && { format: z.enum(["auto", "base64"]).optional() }), stdoutOffset: z.number().int().nonnegative().optional(), stderrOffset: z.number().int().nonnegative().optional(), tail: z.boolean().optional(), maxBytes: z.number().int().min(1).max(16000).default(16000) },
-    async ({ input, sessionId: owner, context }) => {
+    outputSchema, async ({ input, sessionId: owner, context }) => {
       await own(context, owner, input.jobId);
       const { sessionId: _owner, format: _format, ...request } = input;
       const result = await context.runtime.remote.call("output", request);

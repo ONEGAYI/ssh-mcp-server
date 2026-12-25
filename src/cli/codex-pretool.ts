@@ -1,21 +1,23 @@
 import type { registerCodexCall } from "../services/codex-identity.js";
 import { windowsSid } from "../services/windows-sid.js";
 import { serviceAlreadyWarm } from "../services/warm-preflight.js";
+import { canWarmBash, prewarmForBinding } from "../services/plugin-preflight.js";
 
 // Codex has no Stop hook. Start the detached host here, not in the MCP's
 // Windows process job. Only inspect the local profile; no SSH in this hook.
 async function prepareService(event: NonNullable<Awaited<ReturnType<typeof registerCodexCall>>>, input: unknown) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return;
-  const { binding, action } = input as Record<string, unknown>;
+  const args = input as Record<string, unknown>;
+  const { binding, action } = args;
   if (binding !== undefined && typeof binding !== "string") return;
   const tool = event.tool_name;
   const transfer = tool === "mcp__ssh_mcp_workspace__remote_upload" || tool === "mcp__ssh_mcp_workspace__remote_download";
-  if (tool !== "mcp__ssh_mcp_workspace__remote_bash" &&
-      !(transfer && (action === undefined || action === "start" || action === "resume" || action === "status" || action === "cancel"))) return;
+  if (tool === "mcp__ssh_mcp_workspace__remote_bash") {
+    if (!canWarmBash("codex", args)) return;
+  } else if (!(transfer && (action === undefined || action === "start" || action === "resume" || action === "status" || action === "cancel"))) return;
   const { codexHookIdentity } = await import("../services/codex-identity.js");
   const identity = await codexHookIdentity(event).catch(() => undefined);
   if (!identity || (identity.pinned && await serviceAlreadyWarm())) return;
-  const { prewarmForBinding } = await import("../services/plugin-preflight.js");
   if (await prewarmForBinding({ host: "codex", cwd: identity.cwd }, binding) === "unavailable") {
     process.stderr.write("SSH MCP: background service unavailable. Use the tool receipt; resume on the next prompt, do not poll.\n");
   }

@@ -45,12 +45,14 @@ import {
 } from "./workspace-tools.js";
 
 import { startReceipt } from "./task-view.js";
+import { batchReply } from "./batch-reply.js";
 import { payloadView, quickReceipt } from "./payload-view.js";
 
-export const TASK_GUIDE = `remote_bash 启动后默认最多等 10 秒（全局 inlineWaitMs 可调），未完成就转后台。构建等长任务用 background=true 直接后台；若已 exited，直接处理退出码和输出，某流 hasMore=true 才用 remote_output 按 nextOffset 续读，处理后 remote_ack。若仍是 starting，沿用原 jobId，不重发。
+export const TASK_GUIDE = `remote_bash 单条传 intent 和 command；同一绑定下互不依赖的命令改传 commands: [{intent, command}, …]（1–4 条），公共参数放顶层。各用独立 Shell 和 jobId，按输入顺序看 results（index 从 0 开始）。有依赖就分步执行。失败只处理对应项，不重发整批。
+默认共用最多 10 秒首屏等待（全局 inlineWaitMs 可调），未完成就转后台。构建等长任务用 background=true 直接后台；若已 exited，直接处理退出码和输出，某流 hasMore=true 才用 remote_output 按 nextOffset 续读，处理后 remote_ack。若仍是 starting，沿用原 jobId，不重发。
 observing=true 表示服务已接管任务，不代表通知已送达。work_or_yield：继续独立工作，没事可做就汇报进度并结束本轮。不要用 sleep、循环命令或反复查服务状态等待。仅在下一步必须等结果或需核对启动回执时，用原 jobId 调用 remote_wait 一次（最多 10 秒）。超时就停止等待，不轮询，也不改刷 remote_status 或 remote_pending。没有其他工作时汇报进度，稍后在原会话继续。
 启动异常按 nextAction 处理：只有 retry_once 可按需重试一次；stop 停止，check_connection 先核对连接，check_status 只用原 jobId 查 remote_status，禁止重发。
-用 remote_output / remote_status 核对结果，处理后再 remote_ack（同绑定多项用 jobIds）。日志默认返回 text，非 UTF-8 或跨字符分块保留 Base64 data，按各流 nextOffset 续读。
+用 remote_output / remote_status 核对结果。remote_output 传 jobIds 可取同绑定 1–4 个任务的首屏快照，不等待完成。日志默认返回 text，非 UTF-8 或跨字符分块保留 Base64 data，续读用单个 jobId 和各流 nextOffset。处理完的终态任务再 remote_ack（同绑定多项用 jobIds）。
 remote_find / remote_search 默认按 .gitignore 过滤；单次 respectGitignore=false 可搜全量（仍排除 .git），覆盖绑定策略。检查 reason 和 nextCursor。`;
 
 function zcodeGuide(hostSession: boolean) {
@@ -65,7 +67,7 @@ function zcodeGuide(hostSession: boolean) {
 
 - 绑定：用 remote_bindings 查看当前工作区可见的绑定、默认选择与摘要。只有一个有效绑定时自动选中；存在多个绑定时必须用 binding（绑定名或 workspaceId）指定目标，工具会列出可用绑定并拒绝静默择一。需要绑定选择的工具都接受可选 binding 参数。
 - 会话：由请求元数据（_meta.session_id）确定会话身份；${hostSession ? "不要传 sessionId，缺少身份时请更新宿主或在目标项目新开会话" : "仅缺少元数据时才显式传 sessionId"}。子代理使用当前 session_id。不要猜测或借用其他会话的标识。
-- 远端命令：统一用 remote_bash，第一参数 intent 简述本次命令目的，第二参数 command 是远端 shell 命令。${hostSession ? "每次只启动一个持久任务。" : "remote_bash 默认登记并启动持久远端任务后立即返回 jobId，不在主回合等待完成。"}
+- 远端命令：统一用 remote_bash，第一参数 intent 简述本次命令目的，第二参数 command 是远端 shell 命令。${hostSession ? "每条命令启动一个持久任务。" : "remote_bash 默认登记并启动持久远端任务后立即返回 jobId，不在主回合等待完成。"}
 - 完成投递：${recovery}
 - 取消与恢复：remote_cancel 按 jobId 请求取消并核实状态；本机等待退出不是远端取消；unknown 状态不自动重跑；UserPromptSubmit 钩子离线注入恢复提示与待处理任务/事件/传输；继续对话时按原 jobId 或 transferId 查询，不要重复执行原命令或重新 start。
 - 服务状态：共享等待服务按需启动，空闲时可自动退出；remote_service 只读查询共享等待服务。action=status 返回服务运行状态；action=list 按当前绑定与会话范围列出服务观察中的任务摘要。启动/停止/清理服务只通过 CLI ssh-mcp-job service（ensure/status/list/stop/reap）；MCP 工具不提供写操作。
@@ -104,11 +106,34 @@ type Interruption = "timeout" | "cancelled";
 const LAUNCH_TIMEOUT_MS = 25_000;
 
 interface Launch {
-  signal: AbortSignal;
-  deadlineMs: number;
   stage: LaunchStage;
-  lease?: WorkspaceToolContext;
+  registered?: string;
   dispatched?: string;
+  result?: Record<string, unknown>;
+}
+
+interface LaunchScope {
+  context: WorkspaceToolContext;
+  selected: WorkspaceBindingSummary;
+  ownerSession: string;
+  signal: AbortSignal;
+  waitMs: number;
+  remainingWindow(): number;
+}
+
+// Mirror validate_task_request in remote/agent.py before a valid sibling
+// has a chance to start. Keep the existing single-command errors unchanged.
+function validateBatch(input: Record<string, any>, { runtime }: WorkspaceToolContext) {
+  if (input.cwd?.includes("\0")) throw new RemoteAgentError("INVALID_CWD", "Working directory must not contain NUL");
+  for (const [key, value] of Object.entries<string>(input.env ?? {})) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || value.includes("\0")) {
+      throw new RemoteAgentError("INVALID_ENV", "Environment must contain valid variable names and values without NUL");
+    }
+  }
+  for (const { command } of input.commands) {
+    if (command.includes("\0")) throw new RemoteAgentError("INVALID_COMMAND", "Command must not contain NUL");
+    runtime.ssh.assertCommandAllowed(command, runtime.config.connectionName);
+  }
 }
 
 function runtimeFailure(error: unknown) {
@@ -119,11 +144,11 @@ function runtimeFailure(error: unknown) {
     /^(SSH_CONNECTION_|COMMAND_(EXECUTION_ERROR|TIMEOUT|STATE_UNKNOWN)|HELPER_|INVALID_HELPER_RESPONSE)/.test(item?.code ?? ""));
 }
 
-function launchFailure(error: unknown, stage: LaunchStage, interruption?: Interruption) {
+function launchFailure(error: unknown, stage: LaunchStage, interruption?: Interruption): Record<string, unknown> {
   const fault = serializeToolError(error);
   const transport = runtimeFailure(error);
   const sent = fault.code === "START_UNCONFIRMED";
-  if (!sent && fault.code !== "START_NOT_SENT" && !transport) return toolFailure(error);
+  if (!sent && fault.code !== "START_NOT_SENT" && !transport) return fault;
   const reason = interruption ?? (transport?.code?.endsWith("_TIMEOUT") ? "timeout" : "failure");
   const retry = !sent && reason !== "cancelled" && transport?.retriable !== false
     && (reason === "timeout" || transport?.retriable === true);
@@ -134,11 +159,11 @@ function launchFailure(error: unknown, stage: LaunchStage, interruption?: Interr
     : retry ? "Command not started. Retry remote_bash once if still needed; do not loop."
     : "Command not started. Check the binding and remote_workspace before retrying.";
   const code = !sent && reason === "timeout" ? "START_NOT_SENT" : fault.code;
-  return { ...toolSuccess({
+  return {
     ...fault, code, stage, reason, retriable: retry, nextAction,
     ...(transport?.code && code !== transport.code && { transportCode: transport.code }),
     message: interruption ? message : `${fault.message} ${message}`,
-  }), isError: true as const };
+  };
 }
 
 // Unlike the wait service, a shared MCP may never reach global quiescence.
@@ -278,26 +303,29 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
   const intent = z.string().min(1).max(500)
     .refine(value => value.trim().length > 0, "intent must not be blank")
     .describe("Short purpose of this remote command");
-  const remoteBashSchema = z.object({
-    intent,
-    command: z.string().min(1)
-      .refine(value => value.trim().length > 0, "command must not be blank")
-      .describe("Remote shell command to execute"),
+  const command = z.string().min(1).refine(value => value.trim().length > 0, "command must not be blank");
+  const common = {
     binding,
     cwd: z.string().min(1).optional().describe("Working directory relative to remoteRoot; defaults to remoteRoot"),
     env: z.record(z.string(), z.string()).optional().describe("Extra environment variables"),
     executionTimeoutMs: z.number().int().positive().optional().describe("Remote execution timeout in milliseconds"),
     maxOutputBytes: z.number().int().positive().optional().describe("Remote output cap in bytes"),
-    ...(hostSession ? { background: z.boolean().optional(), quick: z.boolean().optional() } : { sessionId }),
-  });
-  const startBash = async (input: Record<string, any>, extra: WorkspaceToolRequestExtra, launch: Launch) => {
-    let fault: unknown;
+  };
+  const remoteBashSchema = hostSession ? z.strictObject({
+    intent: intent.optional().describe("Short purpose of this remote command"),
+    command: command.optional(),
+    commands: z.array(z.strictObject({ intent, command })).min(1).max(4).optional(),
+    ...common, background: z.boolean().optional(), quick: z.boolean().optional(),
+  }).refine(v => v.commands === undefined
+    ? v.intent !== undefined && v.command !== undefined
+    : v.intent === undefined && v.command === undefined, "Provide intent and command, or commands, not both")
+    .meta({ if: { required: ["commands"] }, then: { properties: { command: false, intent: false } },
+      else: { required: ["intent", "command"] } })
+    : z.object({ intent, command: command.describe("Remote shell command to execute"), ...common, sessionId });
+
+  const startOne = async (input: Record<string, any>, launch: Launch, scope: LaunchScope): Promise<Record<string, unknown>> => {
+    const { signal, context, selected, ownerSession, waitMs, remainingWindow } = scope;
     try {
-      const discovery = await discoverBindings(extra);
-      const selected = selectWorkspaceBinding(discovery, input.binding);
-      const ownerSession = resolveSessionId(input, extra);
-      const context = await runtimeFor(selected, launch.signal);
-      launch.lease = context;
       const cwd = input.cwd
         ? posix.resolve(context.runtime.config.remoteRoot, input.cwd)
         : context.runtime.config.remoteRoot;
@@ -382,15 +410,6 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         return { registration, warning, observing, codexWakeEligible };
       });
       let early: ReturnType<typeof handoff> | undefined;
-      // v5.1.3 callers can still opt out via quick:false. The new flag takes precedence.
-      const background = input.background ?? (input.quick === false);
-      const waitMs = hostSession && !background ? await readInlineWaitMs() : 0;
-      const sshTimeoutMs = runtime.config.sshConfigs[runtime.config.connectionName].commandTimeoutMs;
-      // Cold SSH setup and registration consume the same 25 s budget. Leave
-      // room for the result and service handoff, also on a one-shot exchange.
-      const remainingWindow = () => Math.max(0, Math.floor(Math.min(waitMs,
-        launch.deadlineMs - performance.now() - MCP_REGISTER_TASK_TIMEOUT_MS - 500,
-        (sshTimeoutMs ?? Infinity) - 1000)));
       let quickResult: unknown;
       const record = await runtime.start({
         origin: context.origin,
@@ -402,36 +421,51 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         executionTimeoutMs: input.executionTimeoutMs,
         maxOutputBytes: input.maxOutputBytes,
       }, {
-        signal: launch.signal,
+        signal,
         onStage: stage => { launch.stage = stage; trace?.(stage); },
+        onRegistered: id => { if (input.commands) launch.registered = id; },
         onDispatch: id => { launch.dispatched = id; },
         inlineWaitBudget: remainingWindow,
         onConfirmed: waitMs ? record => { early = handoff(record); } : undefined,
         onQuickResult: waitMs ? result => { quickResult = result; } : undefined,
         onStartFailure: context.onExchangeFailure,
-      }).catch(error => observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent, { pluginReceipt: hostSession }, context.origin));
+      }).catch(error => {
+        // Even a secondary local I/O failure (e.g. saving a rejection) cannot
+        // turn a dispatched job into a retryable or anonymous failure.
+        if (input.commands && launch.dispatched && !error?.jobId) {
+          error = Object.assign(new RemoteAgentError("START_UNCONFIRMED", "Failed to record the startup outcome."),
+            { jobId: launch.dispatched, cause: error });
+        }
+        return observeUnconfirmedStart(error, runtime.config, ownerSession, input.intent, { pluginReceipt: hostSession }, context.origin);
+      });
       launch.stage = "handoff";
       trace?.("handoff");
+      const inline = quickReceipt(record.jobId, selected.binding, quickResult);
+      // A sibling may still be launching when the deadline expires. A confirmed
+      // task remains usable even if the live service handoff has not returned.
+      if (input.commands) launch.result = {
+        ...(inline ?? { jobId: record.jobId, state: "starting", observing: false, nextAction: "work_or_yield" }),
+        warning: "Service handoff unconfirmed. Keep jobId; do not restart.",
+      };
       const { registration, warning, observing, codexWakeEligible } = await (early ?? handoff(record));
       if (hostSession) {
         const receipt = startReceipt(record.jobId, selected.binding, context.origin?.host,
           observing, codexWakeEligible, registration);
-        const inline = quickReceipt(record.jobId, selected.binding, quickResult);
-        if (!inline || receipt.nextAction === "already_handled") return toolSuccess(receipt);
+        if (!inline || receipt.nextAction === "already_handled") return receipt;
         // The owner can recover and ack this job while its result frame is
         // still in flight. Only a valid local receipt suppresses the page.
-        if (early && await runtime.tasks.isAcknowledged(record.jobId).catch(() => false)) {
-          return toolSuccess({ jobId: record.jobId, binding: selected.binding, state: "starting",
-            observing: false, nextAction: "already_handled" });
+        if (!input.commands && early && await runtime.tasks.isAcknowledged(record.jobId).catch(() => false)) {
+          return { jobId: record.jobId, binding: selected.binding, state: "starting",
+            observing: false, nextAction: "already_handled" };
         }
         if (!observing && receipt.nextAction !== "inspect_result") {
           inline.warning = registration.status === "failed"
             ? "INBOX_WRITE_FAILED: keep jobId; no handoff. Handle output, then remote_ack. Do not restart."
             : "Service handoff unconfirmed. Keep jobId, handle output, then remote_ack. Do not restart.";
         }
-        return toolSuccess(inline);
+        return inline;
       }
-      return toolSuccess({
+      return {
         jobId: record.jobId,
         state: "starting",
         binding: selected.binding,
@@ -441,12 +475,10 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         registration,
         ...(warning ? { warning } : {}),
         message: "Task started. The shared wait service can resume observation from the inbox when available. Keep this jobId; do not restart. Check remote_pending, read remote_output/remote_status, then remote_ack. Use remote_wait only for a short observation (<=10s).",
-      });
+      };
     } catch (error) {
-      fault = error;
-      return hostSession ? launchFailure(error, launch.stage) : toolFailure(error, input);
-    } finally {
-      launch.lease?.release?.(fault);
+      context.onExchangeFailure?.(error);
+      throw error;
     }
   };
 
@@ -461,26 +493,108 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     const deadlineMs = performance.now() + LAUNCH_TIMEOUT_MS;
     const deadline = AbortSignal.timeout(LAUNCH_TIMEOUT_MS);
     const signal = extra?.signal ? AbortSignal.any([extra.signal, deadline]) : deadline;
-    const launch: Launch = { signal, deadlineMs, stage: "discovery" };
+    const batch = hostSession && input.commands !== undefined;
+    const commands: { intent: string; command: string }[] = batch ? input.commands : [input];
+    const launches: Launch[] = commands.map(() => ({ stage: "discovery" }));
+    let context: WorkspaceToolContext | undefined;
+    let selected: WorkspaceBindingSummary | undefined;
+    const failure = (error: unknown, reason?: Interruption) => hostSession
+      ? { ...toolSuccess(launchFailure(error, launches[0].stage, reason)), isError: true as const }
+      : toolFailure(error, input);
+    const interruptedError = ({ dispatched, registered }: Launch) => dispatched
+      ? Object.assign(new RemoteAgentError("START_UNCONFIRMED",
+        "Launch sent; check remote_status with this jobId. Do not rerun the command."), { jobId: dispatched })
+      : Object.assign(new RemoteAgentError("START_NOT_SENT",
+        "Request ended before task_start; no execution was requested"), { jobId: registered });
+    const batchResult = async (binding: string, reason?: Interruption) => {
+      // Snapshot before any await: late handoffs must not replace the send-gate outcome.
+      const results: Record<string, unknown>[] = launches.map((launch, index) => {
+        const { binding: _, ...item } = launch.result ?? launchFailure(interruptedError(launch), launch.stage, reason);
+        return { index, ...(launch.registered && { jobId: launch.registered }), ...item };
+      });
+      const pages = results.filter(row => row.state === "exited");
+      if (pages.length && context) {
+        // An early page may have been consumed while another launch was pending.
+        // Recheck at delivery, including cancellation, without exceeding the foreground budget.
+        const { tasks } = context.runtime;
+        const remaining = Math.min(250, deadlineMs - performance.now());
+        const checked = new Map<string, boolean>();
+        if (remaining > 0) {
+          let timer: NodeJS.Timeout | undefined;
+          const limit = new Promise<void>(resolve => { timer = setTimeout(resolve, remaining); });
+          try {
+            await Promise.race([limit, Promise.all(pages.map(async ({ jobId }) => {
+              if (typeof jobId !== "string") return;
+              try { checked.set(jobId, await tasks.isAcknowledged(jobId)); }
+              catch { /* Unknown: return a recoverable receipt, not a duplicate page. */ }
+            }))]);
+          } finally { clearTimeout(timer); }
+        }
+        for (const { jobId, index } of pages) {
+          if (typeof jobId !== "string" || typeof index !== "number") continue;
+          const handled = checked.get(jobId);
+          if (handled !== false) results[index] = { index, jobId, state: "starting", observing: false,
+            nextAction: handled ? "already_handled" : "inspect_result" };
+        }
+      }
+      return batchReply({ binding, results });
+    };
     const stopped = () => {
-      const { stage, dispatched, lease } = launch;
       const reason = deadline.aborted ? "timeout" : "cancelled";
       // The slow request retains its lease for any late receipts. A subsequent
       // launch must not wait on the same hung SSH session or installation.
-      if (reason === "timeout" && stage !== "handoff" && stage !== "task_record") lease?.retire?.();
-      const error = dispatched
-        ? Object.assign(new RemoteAgentError("START_UNCONFIRMED",
-          "Launch sent; check remote_status with this jobId. Do not rerun the command."), { jobId: dispatched })
-        : new RemoteAgentError("START_NOT_SENT", "Request ended before task_start; no execution was requested");
-      return hostSession ? launchFailure(error, stage, reason) : toolFailure(error, input);
+      if (reason === "timeout" && launches.some(l => !l.result && l.stage !== "handoff" && l.stage !== "task_record")) {
+        context?.retire?.();
+      }
+      return batch && selected ? batchResult(selected.binding, reason) : failure(interruptedError(launches[0]), reason);
+    };
+    const startBash = async () => {
+      try {
+        const discovery = await discoverBindings(extra);
+        selected = selectWorkspaceBinding(discovery, input.binding);
+        const ownerSession = resolveSessionId(input, extra);
+        context = await runtimeFor(selected, signal);
+        const { config } = context.runtime;
+        if (batch) validateBatch(input, context);
+        const background = input.background ?? (input.quick === false);
+        const waitMs = hostSession && !background ? await readInlineWaitMs() : 0;
+        const sshTimeoutMs = config.sshConfigs[config.connectionName].commandTimeoutMs;
+        // TaskService asks just before task_start, after each durable registration.
+        // The first dispatch opens one window; subsequent jobs use only the remainder.
+        let firstDispatch: number | undefined;
+        const remainingWindow = () => {
+          const now = performance.now();
+          firstDispatch ??= now;
+          return Math.max(0, Math.floor(Math.min(waitMs - (now - firstDispatch),
+            deadlineMs - now - MCP_REGISTER_TASK_TIMEOUT_MS - 500, (sshTimeoutMs ?? Infinity) - 1000)));
+        };
+        if (signal.aborted) return stopped();
+        const scope = { context, selected, ownerSession, signal, waitMs, remainingWindow };
+        if (!batch) return toolSuccess(await startOne(input, launches[0], scope));
+        // Keep the shared lease until every operation settles, including any
+        // late handoffs. A failed transport retires it immediately for new calls.
+        await Promise.all(commands.map(async (item, index) => {
+          const launch = launches[index];
+          try {
+            launch.result = await startOne({ ...input, ...item }, launch, scope);
+          } catch (error) {
+            launch.result = launchFailure(error, launch.stage);
+          }
+        }));
+        return batchResult(selected.binding);
+      } catch (error) {
+        return failure(error);
+      } finally {
+        context?.release?.();
+      }
     };
     if (signal.aborted) return stopped();
     let stop!: () => void;
-    const interrupted = new Promise<ReturnType<typeof stopped>>(resolve => { stop = () => resolve(stopped()); });
+    const interrupted = new Promise<Awaited<ReturnType<typeof stopped>>>(resolve => { stop = () => resolve(stopped()); });
     signal.addEventListener("abort", stop, { once: true });
     try {
       return await Promise.race([
-        startBash(input, extra, launch),
+        startBash(),
         interrupted,
       ]);
     } finally { signal.removeEventListener("abort", stop); }
