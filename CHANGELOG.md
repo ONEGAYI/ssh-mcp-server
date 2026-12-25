@@ -2,6 +2,18 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.2.1] - 2026-12-25
+
+Codex 和 ZCode 现在会优先提示 Agent 用一次 `remote_bash` 调用并行提交同一绑定下的独立命令。[修复 #128](https://github.com/ONEGAYI/ssh-mcp-server/pull/128)
+
+### 使用提示
+
+- 例如，同时查看当前分支和最近提交时，把两条命令放进同一个 `commands` 数组。每批最多 4 条，每条有独立的 `jobId`。
+- 单条命令或需要上游输出的管道仍用 `intent` 和 `command`。有顺序依赖或写入冲突时分步执行。
+- ZCode 的 `remote_help` 已同步更新。命令执行方式、等待时间和确认流程保持不变。任务结束并处理完输出后，再用 `remote_ack` 确认。
+
+> **升级提示** 请先排空任务与传输，停用共用状态目录的旧进程并备份。统一更新后，重启宿主并新开会话，加载新版工具说明。真实桌面与 CentOS 7 仍待[现场验收](https://github.com/ONEGAYI/ssh-mcp-server/issues/98)。
+
 ## [5.2.0] - 2026-12-25
 
 一次调用即可并行运行最多 4 条独立命令。Codex 和 ZCode 都能按输入顺序取回结果，长任务继续使用各自的 `jobId`，无需等最慢的任务结束再处理其他结果。[功能与审查修复 #125](https://github.com/ONEGAYI/ssh-mcp-server/pull/125)
