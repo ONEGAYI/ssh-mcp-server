@@ -2,6 +2,35 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.2.0] - 2026-12-25
+
+一次调用即可并行运行最多 4 条独立命令。Codex 和 ZCode 都能按输入顺序取回结果，长任务继续使用各自的 `jobId`，无需等最慢的任务结束再处理其他结果。[功能与审查修复 #125](https://github.com/ONEGAYI/ssh-mcp-server/pull/125)
+
+### 并行启动
+
+向 `remote_bash` 传入：
+
+```json
+{
+  "commands": [
+    { "intent": "查看当前分支", "command": "git branch --show-current" },
+    { "intent": "查看最近提交", "command": "git log -1 --oneline" }
+  ]
+}
+```
+
+- 同一绑定内 1–4 条独立命令共用一次首屏窗口，默认最多 10 秒。整批传 `background: true` 可跳过等待。各项独立执行、取消、记录日志和恢复。
+- 单条仍用顶层 `intent` 和 `command`。有依赖的步骤按顺序执行。批量失败时只处理对应项，不要整批重发；派发结果不确定时按原编号核实。
+
+### 批量取回和确认
+
+- 用 `remote_output({ "jobIds": ["job_A", "job_B"] })` 读取 1–4 个任务的状态和首屏，替换为实际编号。需要续读时传单个 `jobId` 和对应流的字节游标。只确认已处理的终态结果：`remote_ack({ "jobIds": ["job_A", "job_B"] })`。
+- 远端读取、列目录、文件查找、内容搜索、任务输出与待办查询补充只读标记，允许宿主并发调度。命令仍保留原有审批和逐项策略检查。
+
+> **升级提示**：先排空在途任务与传输，停用共用状态目录的旧插件、MCP、CLI 和等待服务，备份后统一更新。重启宿主并新开会话，核对钩子信任。真实桌面调用与 CentOS 7 仍待[现场验收](https://github.com/ONEGAYI/ssh-mcp-server/issues/98)。
+
+[下载 Windows x64 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.2.0)
+
 ## [5.1.5] - 2026-12-24
 
 Codex 和 ZCode 默认等候命令首屏最多 10 秒，省去短任务额外的等待和取日志调用。两个插件都可通过内置 `setup` 技能用自然语言管理设置。[功能与审查修复 #122](https://github.com/ONEGAYI/ssh-mcp-server/pull/122) · [发布准备 #123](https://github.com/ONEGAYI/ssh-mcp-server/pull/123) · [下载 v5.1.5 离线包及原生插件](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.5)
