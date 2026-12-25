@@ -33,6 +33,21 @@ it('candidate registration keeps constraints and annotations in a 21-tool host-o
     assert.equal(JSON.parse(result.content[0].text).code, 'CALL_UNTRUSTED');
     assert.deepEqual(seen.pop(), [name, 'call']);
   }
+  // Verify the SDK's published schema survives compaction, including runtime refinements.
+  const item = { intent: 'workspace', command: 'pwd' };
+  for (const [name, args] of [['remote_bash', item], ['remote_bash', { commands: [item] }],
+    ['remote_output', { jobId: 'a' }], ['remote_output', { jobIds: ['a', 'b'] }]]) {
+    assert.equal(JSON.parse((await call(name, args)).content[0].text).code, 'CALL_UNTRUSTED');
+    assert.deepEqual(seen.pop(), [name, 'call']);
+  }
+  for (const args of [{}, { ...item, commands: [item] }, { commands: [{ ...item, binding: 'other' }] },
+    { commands: [item], sessionId: 'forged' }, { commands: [item, { ...item, command: ' ' }] }]) {
+    assert.equal((await call('remote_bash', args)).isError, true);
+  }
+  for (const args of [{}, { jobIds: ['a', 'a'] }, { jobId: 'a', jobIds: ['a'] },
+    { jobIds: ['a'], tail: true }, { jobIds: ['a'], maxBytes: 16000 }]) {
+    assert.equal((await call('remote_output', args)).isError, true);
+  }
   assert.equal((await call('remote_ack', { jobId: 'a', jobIds: ['a'] })).isError, true);
   assert.equal((await call('remote_setup', { policy: { limits: { invalid: 1 } } })).isError, true);
   assert.deepEqual(seen, []);

@@ -2,6 +2,10 @@
 
 这些程序验证接入条件，不是可直接用于开发工程的任务执行器。
 
+## 双端并行任务回环
+
+Windows 安装 WSL Ubuntu（普通用户）并在独立工作树构建后，运行 `node scripts/probes/v5-field.mjs --batch`。探针临时打包，用回环 SSH 对端校验固定输入，逐次 exec 调用 WSL 执行器。Codex 和 ZCode 各冷启动一次，取三条命令在远端记录的开始和结束时间，要求三段有公共交集；再重连，核对跨宿主拒绝、逆序取回、退出码和批量确认。该模式只测批量路径，不与 `--migration` 或 `--disconnect` 混用。
+
 ## SSH 延迟：先看已有任务，再做对照
 
 [慢盘复现、各阶段开销与双端测量结果](../../docs/design/ssh-latency.md)

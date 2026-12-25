@@ -377,6 +377,30 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 - 返回 `state: "starting"`，按后台任务处理。窗口结束不终止命令；不要为拿到快速结果再执行一次。长任务或不希望首屏带回输出时传 `background: true`，跳过等待。
 - 兼容 v5.1.3：只传 `quick: false` 仍直接后台，`quick: true` 与新默认行为相同。同时提供时以 `background` 为准。旧工作区入口的参数和回执不变。
 
+<a id="parallel-commands"></a>
+
+#### 一次提交多条独立命令
+
+在同一个绑定下检查分支和工作区，可以只调一次 `remote_bash`：
+
+```json
+{
+  "commands": [
+    { "intent": "查看分支", "command": "git branch --show-current" },
+    { "intent": "检查工作区", "command": "git status --short" }
+  ]
+}
+```
+
+`commands` 接受 1–4 项，每项只填 `intent` 和 `command`；不能再传顶层同名字段。可在顶层统一传 `binding`、`cwd`、`env`、`executionTimeoutMs`、`maxOutputBytes` 和 `background`。每条命令独立启动、单独计时和限额，不共享 Shell 状态。先生成再读取、修改同一文件等有依赖的操作请分步执行。单条调用仍使用顶层 `intent` 和 `command`，回执不变。
+
+按输入顺序读取 `results`（`index` 从 0 开始），逐条保留 `jobId`。没有整批编号。所有命令共用一段首屏等待窗口，不按条数累加；长任务可整批传 `background: true`。一条仍在运行不影响处理其他终态结果。检查非零退出码和每项的 `code`、`nextAction`；即使有失败也不要整批重发。涉及不确定派发时只查原编号，丢失回执则在原会话用 `remote_pending` 找回。
+
+- **一次取回**：`remote_output({ "jobIds": ["job_A", "job_B"] })`，示例编号换成实际值。同一绑定、同一会话内传 1–4 个不同编号，按输入顺序读取一次快照。检查每项的状态、已有退出码和输出。允许 `format: "base64"`；指定偏移、尾读或页长时用单条 `jobId`。
+- **续读与确认**：批量首屏每流最多 4096 字节。体积较大时可返回 Base64，或用 `hasMore: true` 和 `nextOffset: 0` 表示此流尚未读取；按各流字节游标单独续读。只确认已处理的终态：`remote_ack({ "jobIds": ["job_A", "job_B"] })`。若只想停止一条，用它自己的 `jobId` 调用 `remote_cancel`。
+
+两端插件还将 `remote_read`、`remote_list`、`remote_find`、`remote_search`、`remote_output` 和 `remote_pending` 标为只读，允许宿主并行调度。读取凭据和搜索游标仍按原规则隔离。普通多次 `remote_bash` 调用仍可能被宿主串行调度。
+
 <a id="inline-wait"></a>
 
 #### 全局首屏等待窗口

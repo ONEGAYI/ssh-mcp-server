@@ -47,11 +47,20 @@ function compactSchema(schema: z.ZodRawShape | z.ZodObject<any>) {
 }
 
 const descriptions: Record<string, string> = {
-  remote_setup: "No SSH. catalog lists settings by category. For user preferences inspect_global before update_global/reset_global. For current project bindings omit localRoot; creation defaults to this host, clients is a full list. Ask for remote directories and connection choices, never passwords or key contents. Inspect before update/reset/remove; reset one setting by key. remove and migrate_zcode need explicit approval. migrate_codex previews one project binding (bindingName, omit if unnamed); only with explicit approval pass migration=apply or rollback plus the current preview revision. A new target needs a new bindingName.",
-  remote_service: "Local diagnostics: status is a service snapshot, not a task receipt. Idle shutdown is normal. list is scoped to this conversation and binding. Do not poll.",
+  remote_setup: "Local only. catalog by category. inspect_global before update_global/reset_global; inspect before update/reset/remove. Reset by key. Omit localRoot here. New target: new bindingName; clients defaults to this host, supply full list. Ask for paths and connection, never secrets. remove and migrate_zcode require explicit approval. migrate_codex: preview one binding (omit bindingName if unnamed); apply/rollback only with approval and current preview revision.",
+  remote_help: "Local guide to bindings, file access, jobs, recovery and transfers.",
+  remote_bindings: "List this project's SSH bindings and default offline.",
+  remote_workspace: "Inspect scope and rules before editing; verbose for capabilities, includeStorage for space instead.",
+  remote_service: "Local status, not a job receipt. Idle shutdown is normal. list scopes to session and binding. Never poll.",
   remote_wait: "Observe once for a blocking dependency or uncertain start (<=10s). Never poll, even via status/pending.",
-  remote_pending: "Recover unacknowledged tasks offline. Page by nextOffset. Do not poll.",
-  remote_status: "Check an owned task by jobId. Never poll or rerun an unknown outcome.",
+  remote_pending: "Recover unacknowledged jobs offline. Page by nextOffset. Never poll.",
+  remote_status: "Check own jobId. Never poll or rerun an uncertain launch.",
+  remote_cancel: "Cancel one jobId; verify status. Transfers use action=cancel with transferId.",
+  remote_ack: "After handling terminal results, confirm by jobId OR jobIds. Check failed and unattempted.",
+  remote_transfer_pending: "Recover transferId offline. Registration, not progress. Page by nextOffset.",
+  remote_read: "Paged UTF-8 lines/bytes or Base64. Only returned ranges authorize edits. metadataOnly grants none. Continue with expectedVersion and returned cursors.",
+  remote_edit: "Atomic exact edits. Omit readToken for latest in file/session. No fallback on invalid tokens. Disjoint edits may rebase. Reread conflicts. rereadRequired=true means committed; reread, never replay.",
+  remote_write: "Create or replace (overwrite=true + metadataOnly expectedVersion). Supply text OR Base64 data; upload large files.",
 };
 
 function identityOf(extra: WorkspaceToolRequestExtra) {
@@ -68,11 +77,12 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
   let openingRelay = false;
   let closing = false;
   let stopRelay: (() => Promise<void>) | undefined;
-  const bash = "Persistent command. Inline results for up to 10 s by default after launch, then background. Use background=true for long work. If exited, read inline output (remote_output for hasMore), then remote_ack after handling. "
-    + "Otherwise keep jobId; observing=true means background tracking. Work or yield (end turn); never sleep, poll or restart an uncertain launch. "
+  const bash = "Use intent + command OR commands (1-4 independent {intent,command} in parallel, ordered results, one jobId each). "
+    + "Waits up to 10s by default; background=true skips. On exit handle output (remote_output if hasMore), then remote_ack. "
+    + "Keep pending IDs; observing=true means tracked. Work or yield; never sleep, poll or replay a batch or uncertain job. "
     + (options.host === "zcode"
-      ? "Stop can retry handoff. An authorized extension can notify the idle session."
-      : "opted_in confirms authorization at handoff only; delivery is rechecked. Otherwise assume passive recovery: report pending work and resume in this thread.");
+      ? "Stop retries handoff; authorized extension can notify when idle."
+      : "opted_in at handoff is rechecked; otherwise passive: resume in this thread.");
   const scoped: ToolRegistrar = {
     registerTool(name, config, handler) {
       server.registerTool(name, {

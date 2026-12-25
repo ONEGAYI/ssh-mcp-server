@@ -25,7 +25,7 @@
 
 1. **启动**：将本地双宿主包完整解压到固定目录（例如 `D:/Tools/ssh-mcp`），保存工作并完全退出 ZCode（含托盘），双击 `ZCode-Offline.cmd`。核对目录和版本后输入 `y`。安装器会核对来源、注册、缓存和实际工具目录。没有系统 Node 时，以后也从这里启动。
 2. **接入项目**：插件仅注册 `ssh-mcp-workspace`。在项目对话中调用 `remote_setup`（或先让 setup 技能引导）；它只在项目根生成 `.ssh-mcp-workspace.json` / `.ssh-mcp-workspace.<名称>.json` 与连接配置，**不向项目 `.zcode/config.json` 写 hook/MCP 条目**，不需要 ZCode 工作区 hook 信任；全新项目不会创建 `.zcode` 目录。
-3. **日常命令**：用 `remote_bash`（第一参数 `intent`，第二参数 `command`）发起远端命令，默认在启动后最多等 10 秒直接返回结果；未完成就以同一 `jobId` 继续运行。长任务传 `background: true`，不需要原生后台 Bash 挂等待器。共享等待服务持续观察任务，完成结果先积攒，扩展只在原会话空闲时主动提醒；读取 `remote_output`/`remote_status` 并处理结果后用 `remote_ack` 确认（多项用 `jobIds` 批量）。启动后不要循环等待；有其他工作就继续，结果就绪再核对。
+3. **日常命令**：用 `remote_bash` 发起远端命令（单条传 `intent` 和 `command`，并行传 `commands`），默认在启动后最多等 10 秒直接返回结果；未完成就以同一 `jobId` 继续运行。长任务传 `background: true`，不需要原生后台 Bash 挂等待器。共享等待服务持续观察任务，完成结果先积攒，扩展只在原会话空闲时主动提醒；读取 `remote_output`/`remote_status` 并处理结果后用 `remote_ack` 确认（多项用 `jobIds` 批量）。启动后不要循环等待；有其他工作就继续，结果就绪再核对。
 4. **授权与服务**：插件清单声明 `sessions.write` 扩展授权；首次使用按 ZCode 提示授权，拒绝时完成事件仍保留在账本，由恢复提示与 `remote_pending` 接管。`PreToolUse` 在 `remote_bash` 前按需拉起共享等待服务；`Stop` 与 `UserPromptSubmit` 在有待办时补接，状态目录为 `~/.ssh-mcp-agent/service/`，空闲 5 分钟自动退出；用 `ssh-mcp-job service status|list|stop|reap` 排查或管理，MCP 的 `remote_service` 只读。
 5. **会话恢复**：`UserPromptSubmit` 插件 hook 离线提供绑定和本会话的待办、完成事件、传输及必要的故障提示，不连 SSH；`SessionStart` 远端规则/技能注入沿用每绑定 `sessionStart` 开关，默认关闭。会话去激活后共享服务继续观察；冷会话唤醒是否拉起新轮仍待 ZCode 4.2.1 实测。
 6. **旧项目迁移**：若项目 `.zcode/config.json` 仍有旧 setup 写入的 `ssh-workspace-*` MCP 与 `recovery.js`/`session-start.js` hook，先调用 `remote_setup action="migrate_zcode"` 获取预览，再用返回的 `revision` 确认清理；只移除归属旧条目，保留空节点、外来/Codex/AGY 条目、旧 profile、任务/传输状态与 SSH 配置。手动入口见 `node scripts/setup-workspace.mjs --zcode-migration --local-root <项目绝对路径>`（加 `--revision <rev> [--apply]` 确认执行）。
@@ -296,6 +296,19 @@ ZCode / Codex 插件的 `remote_search`（搜内容）与 `remote_find`（找文
 
 - 返回 `exited`：直接看退出码和输出，空流省略。仅在 `hasMore: true` 时按该流的 `nextOffset` 续读。处理后再 `remote_ack`，不必先查状态。
 - 返回 `starting`：同一任务继续在后台运行，保留 `jobId`，不要重发。构建、长测试等用 `remote_bash({ "intent": "构建工程", "command": "make build", "background": true })` 跳过等待。
+
+**多条独立命令**：一次提交 1–4 条，插件内部并行执行，共用首屏等待窗口。比如查看分支和最近一次提交：
+
+```json
+{
+  "commands": [
+    { "intent": "查看分支", "command": "git branch --show-current" },
+    { "intent": "查看最近提交", "command": "git log -1 --oneline" }
+  ]
+}
+```
+
+`results` 与输入顺序一致，每条任务有自己的 `jobId`。用 `remote_output({ "jobIds": ["job_A", "job_B"] })` 一次取回多个结果，处理后用 `remote_ack` 批量确认。失败按项处理，不整批重发。详见[并行调用与续读](docs/design/usage.md#parallel-commands)。
 
 **全局调整等待时间**：直接告诉 Agent“把 SSH MCP 默认等待时间改为 5 秒”，或在本机用户目录的 `~/.ssh-mcp-settings.json` 中设置 `inlineWaitMs`。例如希望最多等待 5 秒：
 

@@ -16,6 +16,11 @@ import ssh2 from 'ssh2';
 import { hookCommand } from './v5-latency.mjs';
 
 const interrupt = process.argv.includes('--disconnect');
+const batchProbe = process.argv.includes('--batch');
+const parallelCommands = [0, 1, 2].map(i => ({
+  intent: 'overlap probe ' + i,
+  command: 'date +%s%N; sleep 2; date +%s%N; exit ' + i,
+}));
 const dropped = new Set();
 const wsl = ['-d', 'Ubuntu', '--exec', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin'];
 // The creator owns cleanup. EOF also releases it if the Windows caller exits.
@@ -100,11 +105,12 @@ async function peer(pack, remote) {
                 return;
               }
               if (action === 'ack_batch') {
-                assert.ok(Array.isArray(request.jobIds) && request.jobIds.length === 1);
-                assert.match(request.jobIds[0], /^[a-f0-9-]{36}$/);
+                assert.ok(Array.isArray(request.jobIds) && request.jobIds.length === (batchProbe ? 3 : 1));
+                for (const id of request.jobIds) assert.match(id, /^[a-f0-9-]{36}$/);
               }
               if (action === 'task_register') {
-                assert.ok([command(1), command(2), command(3)].includes(request.command));
+                const allowed = batchProbe ? parallelCommands.map(item => item.command) : [command(1), command(2), command(3)];
+                assert.ok(allowed.includes(request.command));
                 assert.equal(request.cwd, remote + '/a');
                 assert.deepEqual(request.env, {});
               }
@@ -158,7 +164,10 @@ function run(exe, args, options = {}) {
 async function check(root, pack, remote, config) {
   const cwd = join(root, '工程 A'), home = join(root, 'home'), sshConfigFile = join(home, 'ssh.json');
   await mkdir(home); await mkdir(cwd);
-  await writeFile(sshConfigFile, JSON.stringify({ lab: config }));
+  // This peer validates a whole request at EOF. Use single-shot exec channels
+  // for each command, never an unchecked bidirectional task_channel.
+  const lab = batchProbe ? { ...config, commandTemplate: '<command>' } : config;
+  await writeFile(sshConfigFile, JSON.stringify({ lab }));
   const node = join(pack, 'runtime/node.exe');
   const env = {
     SystemRoot: process.env.SystemRoot, PATH: join(pack, 'runtime'), HOME: home, USERPROFILE: home, CODEX_HOME: home,
@@ -261,6 +270,32 @@ async function check(root, pack, remote, config) {
     for (const host of ['codex', 'zcode']) {
       const other = hosts[host === 'codex' ? 'zcode' : 'codex'];
       const call = (name, args = {}) => hosts[host].call(name, { binding: 'a', ...args });
+      if (batchProbe) {
+        if (host === 'zcode') service('stop');
+        assert.equal(service('status').running, false);
+        const { results } = await call('remote_bash', { commands: parallelCommands });
+        checkColdStart(host, 'remote_bash');
+        assert.deepEqual(results.map(r => [r.index, r.state, r.exitCode]),
+          [[0, 'exited', 0], [1, 'exited', 1], [2, 'exited', 2]]);
+        const jobIds = results.map(r => r.jobId);
+        assert.equal(new Set(jobIds).size, 3);
+        const times = results.map(r => r.stdout.text.trim().split('\n').map(BigInt));
+        const lastStart = times.map(([start]) => start).reduce((a, b) => a > b ? a : b);
+        const firstEnd = times.map(([, end]) => end).reduce((a, b) => a < b ? a : b);
+        assert.ok(firstEnd > lastStart, 'remote execution intervals did not overlap');
+        await hosts[host].close();
+        hosts[host] = await connect(host);
+        const denied = await other.call('remote_output', { binding: 'a', jobIds });
+        assert.ok(denied.results.length === 3 && denied.results.every(r => r.code === 'TASK_SCOPE_MISMATCH'));
+        const pages = await call('remote_output', { jobIds: [...jobIds].reverse() });
+        assert.deepEqual(pages.results.map(r => [r.jobId, r.exitCode, r.stdout.text]),
+          [...results].reverse().map(r => [r.jobId, r.exitCode, r.stdout.text]));
+        assert.deepEqual((await call('remote_ack', { jobIds })).acknowledged, jobIds);
+        assert.deepEqual((await call('remote_pending')).tasks, []);
+        console.log(host, '3 independent jobs, common overlap (ms):', Number(firstEnd - lastStart) / 1e6,
+          'reconnect, scope, reverse output, ack, pending=0');
+        continue;
+      }
       if (!interrupt) {
         assert.equal((await hosts[host].call('remote_bindings')).bindings.length, 2);
         const path = host + '.txt';
