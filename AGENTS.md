@@ -32,7 +32,7 @@
 - [v5.1.4](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.4) 已发布（功能和审查修复 PR #119、发布准备 #120）：双端命令默认尝试 200 毫秒首屏，`background: true` 直接后台。Windows x64 正式包启用原生热钩子与 Node 冷回退，登记与交接并行。Node 全量 889 通过、25 跳过、1 项 Codex 跨绑定回执超时（原断言单独复测通过），WSL Python 266 项通过。离线包、公开原生 ZIP、双端隔离安装、六入口及 WSL 任务恢复通过，正式包热态 18/20 低于 100 ms；真实桌面和 CentOS 7 仍待 #98 人工验收。
 - [v5.1.5](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.1.5) 已发布（功能和审查修复 PR #122、发布准备 #123）：双端默认等候首屏最多 10 秒，setup 技能支持按分类查询、修改与恢复设置。Node 全量 902 通过、25 跳过、1 项 Windows 维护锁时序失败（原断言单独复测通过）；WSL Python 268 项通过。Windows x64 离线包、公开原生 ZIP、双端隔离安装、六入口握手与 WSL 回环 SSH 验证通过。双端均实测切换至 120 毫秒后恢复 10 秒，超窗沿用原任务。真实桌面与 CentOS 7 待 #98 人工验收。
 - [v5.2.0](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.2.0) 已发布（功能及审查修复 PR #125、发布准备 #126）：双端插件一次并行启动 1–4 条独立命令，按各自 `jobId` 批量取回和确认，六项只读工具允许并行。Node 全量 929 通过、25 跳过、1 项离线上传接管超时（原断言单独复测通过）；WSL Python 270 项通过。Windows x64 离线包、公开原生 ZIP、双端隔离安装、六入口握手、原生热钩子与 AGY 通过。WSL 回环三条 2 秒命令共同执行时间 Codex 1.95 秒、ZCode 1.94 秒，重连后逆序取回与批量确认通过。真实桌面与 CentOS 7 仍待 #98 人工验收。
-- v5.2.1 发布准备（修复 PR #128）：Codex 与 ZCode 默认引导同一绑定内的独立命令用一次 `commands` 并行提交，ZCode 的 `remote_help` 同步更新。双端定向测试 11 项通过，正式回归与 Windows x64 成品验收待记录。真实桌面与 CentOS 7 待 #98 人工验收。
+- [v5.2.1](https://github.com/ONEGAYI/ssh-mcp-server/releases/tag/v5.2.1) 已发布（修复 PR #128、发布准备 #129）：双端插件默认引导同一绑定内的独立命令用一次 `commands` 并行提交，ZCode 的 `remote_help` 同步更新。Windows Node 首轮 830 通过、28 跳过，规范化临时目录后失败项串行复测 97/97 通过。Linux Python 270 项通过，补充 Node 检查剩一项旧版迁移断言在基线同样复现。Windows x64 离线包、公开市场 ZIP、双端隔离安装、六入口握手、原生冷热钩子与 AGY 运行时已核验。真实桌面与 CentOS 7 待 #98 人工验收。
 - 保留边界：用户已人工验收通过（2026-09-14，覆盖 v2.0.0 全部功能）；审查记档项在 issues #23–#26 跟踪；远端 Windows 适配在 #4 跟踪；无 root 与旧 glibc 约束不变。
 - 需求、术语和调查记录统一放在 `docs/design/`；已确认且难以逆转的架构决策放在 `docs/adr/`，按需创建。
 - 未确认的建议必须标明待定；客户端支持、远端环境未经实测不得写成既成事实。
