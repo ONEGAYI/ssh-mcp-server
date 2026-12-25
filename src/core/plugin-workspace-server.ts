@@ -45,6 +45,7 @@ import {
 } from "./workspace-tools.js";
 
 import { startReceipt } from "./task-view.js";
+import { batchReply } from "./batch-reply.js";
 import { payloadView, quickReceipt } from "./payload-view.js";
 
 export const TASK_GUIDE = `remote_bash 单条传 intent 和 command；同一绑定下互不依赖的命令改传 commands: [{intent, command}, …]（1–4 条），公共参数放顶层。各用独立 Shell 和 jobId，按输入顺序看 results（index 从 0 开始）。有依赖就分步执行。失败只处理对应项，不重发整批。
@@ -500,7 +501,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
       ? Object.assign(new RemoteAgentError("START_UNCONFIRMED",
         "Launch sent; check remote_status with this jobId. Do not rerun the command."), { jobId: dispatched })
       : new RemoteAgentError("START_NOT_SENT", "Request ended before task_start; no execution was requested");
-    const batchResult = (binding: string, reason?: Interruption) => toolSuccess({
+    const batchResult = (binding: string, reason?: Interruption) => batchReply({
       binding,
       results: launches.map((launch, index) => {
         const { binding: _, ...item } = launch.result ?? launchFailure(interruptedError(launch), launch.stage, reason);

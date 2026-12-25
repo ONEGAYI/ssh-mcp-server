@@ -2,6 +2,7 @@ import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/
 import { z } from "zod";
 import { traceStage } from "../services/performance-trace.js";
 import { taskView } from "./task-view.js";
+import { batchReply } from "./batch-reply.js";
 import { payloadView, validFirstPage } from "./payload-view.js";
 import { join, relative } from "node:path";
 import { canWakeZcode, identityStateDirectory } from "../config/workspace.js";
@@ -160,7 +161,11 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
               ...(rawInput.binding !== undefined ? { binding: rawInput.binding } : {}),
             } } : undefined };
         }
-        return toolSuccess(plugin ? payloadView(name, taskView(name, result), rawInput) : result);
+        const view = plugin ? payloadView(name, taskView(name, result), rawInput) : result;
+        if (plugin && name === "remote_output" && input.jobIds) {
+          return batchReply(view as { results: Record<string, unknown>[] });
+        }
+        return toolSuccess(view);
       }
       catch (error) {
         failure = error;
