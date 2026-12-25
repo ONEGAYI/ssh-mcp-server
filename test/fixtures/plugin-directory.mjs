@@ -9,8 +9,9 @@ function constraints(schema) {
 
 export function assertPluginDirectory(tools, t, host) {
   assert.equal(tools.length, 21);
+  assert.equal(new Set(tools.map(tool => tool.name)).size, 21);
   const bytes = Buffer.byteLength(JSON.stringify(tools));
-  t.diagnostic(`${host}: ${bytes} UTF-8 bytes`);
+  t.diagnostic(`${host}: ${tools.length} tools, ${bytes} UTF-8 bytes`);
   assert.ok(bytes <= 20 * 1024);
   for (const previous of [...baseline.setup, ...baseline.plugin]) {
     const tool = tools.find(entry => entry.name === previous.name);
@@ -35,7 +36,11 @@ export function assertPluginDirectory(tools, t, host) {
         items: { type: 'object', properties: { intent, command },
           required: ['intent', 'command'], additionalProperties: false } };
       delete expected.required;
-      assert.match(tool.description, /commands.*parallel/i);
+      assert.match(tool.description, /on exit.*output.*remote_output.*hasMore.*then remote_ack/i);
+      assert.match(tool.description, /^Default.*independent.*same-binding.*one commands batch.*1-4 parallel/i);
+      assert.match(tool.description, /no \|.*chains.*waits.*serial calls/i);
+      assert.match(tool.description, /single job.*data pipeline.*intent \+ command/i);
+      assert.match(tool.description, /serialize dependencies.*conflicting writes/i);
       expected.properties.quick = { type: 'boolean' };
       expected.properties.background = { type: 'boolean' };
     }

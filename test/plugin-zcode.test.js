@@ -1,5 +1,6 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
+import { assertPluginDirectory } from './fixtures/plugin-directory.mjs';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -96,15 +97,15 @@ it('one ZCode stdio serves static setup, project-specific discovery and work wit
   const pid = transport.pid;
   assert.ok(pid);
   const { tools } = await client.listTools();
-  const bytes = Buffer.byteLength(JSON.stringify(tools));
-  t.diagnostic(`ZCode tools/list: ${tools.length} tools, ${bytes} UTF-8 bytes`);
-  assert.equal(new Set(tools.map(tool => tool.name)).size, 21);
-  assert.ok(bytes <= 20480);
   const question = body(await call('remote_setup'));
   assert.equal(question.status, 'needs_input');
   assert.ok(question.questions.length && question.questions.every(q => !q.fields.includes('localRoot')));
   assert.doesNotMatch(JSON.stringify(question), /hiddenLibraryName/);
-  assert.match(body(await call('remote_help')).guide, /ZCode/);
+  const { guide } = body(await call('remote_help'));
+  assert.match(guide, /ZCode/);
+  assert.match(guide, /远端命令：.*同一绑定.*独立命令.*默认.*一次 commands.*并行/);
+  assert.doesNotMatch(guide, /第一参数 intent/);
+  assertPluginDirectory(tools, t, 'ZCode tools/list');
   const child = meta(a, 'child', { runtime_scope: 'subagent', root_session_id: 'parent' });
   const other = meta(b, 'other');
   assert.deepEqual(body(await call('remote_bindings', other)).bindings, []);
