@@ -49,6 +49,7 @@ async function fixture(t, host, run) {
         async start({ jobId }) { return { jobId, state: 'starting' }; },
       };
       t.mock.method(RemoteAgentClient.prototype, 'call', async function(action, request, options) {
+        if (action === 'task_start') remote.beforeDispatch?.();
         options.beforeSend();
         if (action === 'task_register') {
           const jobId = 'job-' + registrations.push(request);
@@ -207,6 +208,29 @@ it('keeps the dispatched id if local recovery bookkeeping fails', async t => {
     assert.equal(row.retriable, false);
     assert.equal(row.code, 'START_UNCONFIRMED');
     assert.equal(row.nextAction, 'check_status');
+  });
+});
+
+it('returns the durable id without claiming dispatch when cancelled at the send gate', async t => {
+  await fixture(t, 'codex', async ({ call, remote, starts }) => {
+    const stop = new AbortController();
+    const saved = Promise.withResolvers();
+    const save = TaskService.prototype.saveRejection;
+    t.mock.method(TaskService.prototype, 'saveRejection', async function(jobId, error) {
+      const ok = await save.call(this, jobId, error);
+      saved.resolve(await this.rejection(jobId));
+      return ok;
+    });
+    remote.beforeDispatch = () => stop.abort();
+    const { results: [row] } = await call({ commands: [cmd('a')] }, stop.signal);
+    const rejection = await saved.promise;
+    assert.equal(rejection.jobId, 'job-1');
+    assert.equal(rejection.errorCode, 'START_NOT_SENT');
+    assert.equal(row.jobId, rejection.jobId);
+    assert.equal(row.code, 'START_NOT_SENT');
+    assert.equal(row.nextAction, 'stop');
+    assert.equal(row.retriable, false);
+    assert.equal(starts.length, 0);
   });
 });
 

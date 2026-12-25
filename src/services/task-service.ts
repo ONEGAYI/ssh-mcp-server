@@ -31,6 +31,7 @@ export interface RemoteTask {
   jobId: string;
   state: "prepared" | "starting" | "running" | "exited" | "cancelled" | "interrupted" | "unknown";
   exitCode?: number;
+  errorCode?: string;
   completedAt?: number;
   reason?: string;
   cancelRequested?: boolean;
@@ -56,6 +57,8 @@ export interface TaskStartOptions {
   /** Notify the pool before any local recovery writes can stall. */
   onStartFailure?: (cause: unknown) => void;
   signal?: AbortSignal;
+  /** Local ownership record has been published; this does not imply a send. */
+  onRegistered?: (jobId: string) => void;
   onDispatch?: (jobId: string) => void;
   onConfirmed?: (record: TaskRecord) => void;
   /** Evaluate after registration and record sync, just before dispatch. */
@@ -271,6 +274,7 @@ export class TaskService {
         await unlink(stage.temporary).catch(error => { if (!isMissing(error)) throw error; });
       }
     }
+    options.onRegistered?.(record.jobId);
     const directory = this.taskPath(record.jobId);
     const recordPath = join(directory, "record.json");
     let dispatched = false;
@@ -342,7 +346,8 @@ export class TaskService {
     return true;
   }
 
-  private async rejection(jobId: string): Promise<RemoteTask | undefined> {
+  /** Read only after checking ownership. A local rejection supersedes remote prepared. */
+  async rejection(jobId: string): Promise<RemoteTask | undefined> {
     try { return JSON.parse(await readFile(join(this.taskPath(jobId), "rejected.json"), "utf8")); }
     catch (error) { if (!isMissing(error)) throw error; return undefined; }
   }

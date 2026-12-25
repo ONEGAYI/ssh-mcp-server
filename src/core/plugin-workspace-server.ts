@@ -107,6 +107,7 @@ const LAUNCH_TIMEOUT_MS = 25_000;
 
 interface Launch {
   stage: LaunchStage;
+  registered?: string;
   dispatched?: string;
   result?: Record<string, unknown>;
 }
@@ -420,6 +421,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
       }, {
         signal,
         onStage: stage => { launch.stage = stage; trace?.(stage); },
+        onRegistered: id => { if (input.commands) launch.registered = id; },
         onDispatch: id => { launch.dispatched = id; },
         inlineWaitBudget: remainingWindow,
         onConfirmed: waitMs ? record => { early = handoff(record); } : undefined,
@@ -497,15 +499,17 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     const failure = (error: unknown, reason?: Interruption) => hostSession
       ? { ...toolSuccess(launchFailure(error, launches[0].stage, reason)), isError: true as const }
       : toolFailure(error, input);
-    const interruptedError = ({ dispatched }: Launch) => dispatched
+    const interruptedError = ({ dispatched, registered }: Launch) => dispatched
       ? Object.assign(new RemoteAgentError("START_UNCONFIRMED",
         "Launch sent; check remote_status with this jobId. Do not rerun the command."), { jobId: dispatched })
-      : new RemoteAgentError("START_NOT_SENT", "Request ended before task_start; no execution was requested");
+      : Object.assign(new RemoteAgentError("START_NOT_SENT",
+        "Request ended before task_start; no execution was requested"), { jobId: registered });
     const batchResult = (binding: string, reason?: Interruption) => batchReply({
       binding,
       results: launches.map((launch, index) => {
         const { binding: _, ...item } = launch.result ?? launchFailure(interruptedError(launch), launch.stage, reason);
-        return { index, ...item };
+        // Keep the durable identity even if persisting the rejection itself failed.
+        return { index, ...(launch.registered && { jobId: launch.registered }), ...item };
       }),
     });
     const stopped = () => {
