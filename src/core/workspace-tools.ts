@@ -140,6 +140,9 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       let maintain = false;
       let failure: unknown;
       try {
+        if (plugin && name === "remote_output" && rawInput.jobIds) {
+          return await outputBatch(rawInput, extra);
+        }
         context = await options.resolveContext(rawInput, extra);
         const session = options.resolveSessionId(rawInput, extra);
         const input: Record<string, any> = { ...rawInput, sessionId: session };
@@ -162,9 +165,6 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
             } } : undefined };
         }
         const view = plugin ? payloadView(name, taskView(name, result), rawInput) : result;
-        if (plugin && name === "remote_output" && input.jobIds) {
-          return batchReply(view as { results: Record<string, unknown>[] });
-        }
         return toolSuccess(view);
       }
       catch (error) {
@@ -298,6 +298,75 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     }
     return record;
   };
+  const outputBatch = async (input: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
+    // One foreground budget, including binding discovery and cold SSH setup.
+    const budget = 25_000;
+    const end = performance.now() + budget;
+    const deadline = AbortSignal.timeout(budget);
+    const signal = extra?.signal ? AbortSignal.any([extra.signal, deadline]) : deadline;
+    const jobIds: string[] = input.jobIds;
+    const rows: Record<string, unknown>[] = [];
+    let active: WorkspaceToolContext | undefined;
+    const read = async () => {
+      const context = await options.resolveContext(input, { ...extra, signal });
+      active = context;
+      try {
+        if (signal.aborted) return;
+        const owner = options.resolveSessionId(input, extra);
+        const legacy = legacyZcode(context, owner);
+        const { tasks, remote, config } = context.runtime;
+        const sshTimeout = config?.sshConfigs[config.connectionName].commandTimeoutMs;
+        traceStage("operation");
+        await Promise.all(jobIds.map(async (jobId, index) => {
+          try {
+            await own(context, owner, jobId, legacy);
+            if (signal.aborted) return;
+            // A rejected launch has no remote terminal state or log files.
+            const rejected = await tasks.rejection(jobId);
+            if (signal.aborted) return;
+            if (rejected) {
+              const { state, reason, errorCode } = rejected;
+              if (rejected.jobId !== jobId || state !== "interrupted" || reason !== "START_REJECTED") {
+                throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid local rejection");
+              }
+              rows[index] = { index, jobId, state, terminal: true, reason, errorCode };
+              return;
+            }
+            const remaining = Math.ceil(end - performance.now());
+            if (remaining <= 0) return;
+            const page = await remote.call("output", { jobId, maxBytes: 4096, includeOutcome: true },
+              { signal, timeoutMs: Math.min(remaining, sshTimeout ?? budget) });
+            if (page?.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
+            if (typeof page.state !== "string" || typeof page.terminal !== "boolean" || !validFirstPage(page)) {
+              throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Invalid first output page");
+            }
+            rows[index] = { ...page, index };
+          } catch (error) {
+            if (signal.aborted && error === signal.reason) return;
+            context.onExchangeFailure?.(error);
+            rows[index] = { ...serializeToolError(error), index, jobId };
+          }
+        }));
+      } finally {
+        // The reads own the lease, even when the foreground has returned.
+        active = undefined;
+        context.release?.();
+      }
+    };
+    if (!signal.aborted) {
+      let stop!: () => void;
+      const interrupted = new Promise<void>(resolve => { stop = resolve; });
+      signal.addEventListener("abort", stop, { once: true });
+      try { await Promise.race([read(), interrupted]); }
+      finally { signal.removeEventListener("abort", stop); }
+    }
+    if (deadline.aborted) active?.retire?.();
+    const failure = deadline.aborted || !signal.aborted
+      ? { code: "COMMAND_TIMEOUT", message: "Output read timed out", retriable: true }
+      : { code: "REQUEST_CANCELLED", message: "Output read cancelled", retriable: false };
+    const results = jobIds.map((jobId, index) => rows[index] ?? { index, jobId, ...failure });
+    return batchReply(payloadView("remote_output", { results }, input) as { results: Record<string, unknown>[] });
+  };
   const pendingEvents = new StateFileIndex<CompletionEvent>();
   register("remote_pending", "List this conversation's registered tasks whose results have not been acknowledged. No SSH required. Query nextOffset for more.",
     scope({ offset: z.number().int().nonnegative().default(0) }), async ({ input, sessionId: owner, context }) => {
@@ -352,29 +421,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
   register("remote_output", plugin
     ? "jobIds: first pages only (unique IDs). Use jobId for byte offsets, tail or maxBytes. UTF-8 text or base64 data; format=base64 forces raw chunks."
     : "Read task stdout/stderr as separate base64 chunks with byte cursors, or tail=true for the end of each log.",
-    outputSchema, async ({ input, sessionId: owner, context, signal }) => {
-      if (plugin && input.jobIds) {
-        const legacy = legacyZcode(context, owner);
-        const results = await Promise.all(input.jobIds.map(async (jobId: string, index: number) => {
-          try {
-            await own(context, owner, jobId, legacy);
-            signal.throwIfAborted();
-            const page = await context.runtime.remote.call("output", { jobId, maxBytes: 4096, includeOutcome: true }, { signal });
-            if (page?.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
-            if (typeof page.state !== "string" || typeof page.terminal !== "boolean" || !validFirstPage(page)) {
-              throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Invalid first output page");
-            }
-            return { ...page, index };
-          } catch (error) {
-            // The shared lease is held until every sibling finishes, even on transport failure.
-            context.onExchangeFailure?.(error);
-            const failure = signal.aborted && error === signal.reason
-              ? new RemoteAgentError("REQUEST_CANCELLED", "Output read cancelled before dispatch") : error;
-            return { ...serializeToolError(failure), index, jobId };
-          }
-        }));
-        return { results };
-      }
+    outputSchema, async ({ input, sessionId: owner, context }) => {
       await own(context, owner, input.jobId);
       const { sessionId: _owner, format: _format, ...request } = input;
       const result = await context.runtime.remote.call("output", request);
