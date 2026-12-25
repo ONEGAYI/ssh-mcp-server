@@ -79,9 +79,10 @@ export function registerCandidatePluginTools(server: McpServer, options: Candida
   let openingRelay = false;
   let closing = false;
   let stopRelay: (() => Promise<void>) | undefined;
-  const bash = "Use intent + command for one job OR prefer commands for independent work (1-4 parallel {intent,command} items; ordered results; separate jobIds). "
-    + "Waits up to 10s by default; background=true skips. On exit handle output (remote_output if hasMore), then remote_ack. "
-    + "Keep pending IDs; observing=true means tracked. Work or yield; never sleep, poll or replay a batch or uncertain job. "
+  const bash = "Default for independent same-binding jobs: one commands batch (1-4 parallel), no |, chains, waits or serial calls. "
+    + "Single job or true data pipeline: intent + command. Serialize dependencies and conflicting writes. "
+    + "Ordered results, own jobIds. Default wait <=10s; background=true skips. On exit handle output (remote_output if hasMore), then remote_ack. "
+    + "Keep IDs; observing=true: tracked. Work/yield. Never sleep, poll or replay a batch or uncertain job. "
     + (options.host === "zcode"
       ? "Stop can retry handoff; authorized extension can notify when idle."
       : "opted_in at handoff is rechecked; otherwise passive: resume in this thread.");

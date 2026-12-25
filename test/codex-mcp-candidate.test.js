@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { assertPluginDirectory } from './fixtures/plugin-directory.mjs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -50,9 +51,7 @@ test('one installed-root Codex entry serves static tools in either era and fails
           assert.deepEqual(discovery.supportedVersions, ['2026-07-28']);
         }
         const { tools } = await call('tools/list');
-        assert.equal(new Set(tools.map(tool => tool.name)).size, 21);
-        assert.equal(tools.length, 21);
-        assert.ok(Buffer.byteLength(JSON.stringify(tools)) <= 20480);
+        assertPluginDirectory(tools, t, `Codex tools/list (${legacy ? 'legacy' : 'modern'})`);
         assert.ok(tools.every(tool => !tool.inputSchema.properties?.sessionId));
         assert.ok(!JSON.stringify(tools).includes(JSON.stringify(root).slice(1, -1)));
         const invoke = name => call('tools/call', { name, arguments: {} });

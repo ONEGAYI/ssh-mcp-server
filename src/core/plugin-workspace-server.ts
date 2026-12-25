@@ -67,7 +67,7 @@ function zcodeGuide(hostSession: boolean) {
 
 - 绑定：用 remote_bindings 查看当前工作区可见的绑定、默认选择与摘要。只有一个有效绑定时自动选中；存在多个绑定时必须用 binding（绑定名或 workspaceId）指定目标，工具会列出可用绑定并拒绝静默择一。需要绑定选择的工具都接受可选 binding 参数。
 - 会话：由请求元数据（_meta.session_id）确定会话身份；${hostSession ? "不要传 sessionId，缺少身份时请更新宿主或在目标项目新开会话" : "仅缺少元数据时才显式传 sessionId"}。子代理使用当前 session_id。不要猜测或借用其他会话的标识。
-- 远端命令：统一用 remote_bash，第一参数 intent 简述本次命令目的，第二参数 command 是远端 shell 命令。${hostSession ? "每条命令启动一个持久任务。" : "remote_bash 默认登记并启动持久远端任务后立即返回 jobId，不在主回合等待完成。"}
+- 远端命令：统一用 remote_bash，${hostSession ? "同一绑定下的独立命令默认用一次 commands 并行提交，每条命令启动一个持久任务。单条命令或依赖上游输出的管道用 intent 和 command。顺序依赖或写入冲突时分步执行。" : "第一参数 intent 简述本次命令目的，第二参数 command 是远端 shell 命令。remote_bash 默认登记并启动持久远端任务后立即返回 jobId，不在主回合等待完成。"}
 - 完成投递：${recovery}
 - 取消与恢复：remote_cancel 按 jobId 请求取消并核实状态；本机等待退出不是远端取消；unknown 状态不自动重跑；UserPromptSubmit 钩子离线注入恢复提示与待处理任务/事件/传输；继续对话时按原 jobId 或 transferId 查询，不要重复执行原命令或重新 start。
 - 服务状态：共享等待服务按需启动，空闲时可自动退出；remote_service 只读查询共享等待服务。action=status 返回服务运行状态；action=list 按当前绑定与会话范围列出服务观察中的任务摘要。启动/停止/清理服务只通过 CLI ssh-mcp-job service（ensure/status/list/stop/reap）；MCP 工具不提供写操作。
