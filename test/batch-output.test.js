@@ -1,6 +1,7 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { identityStateDirectory } from '../build/config/workspace.js';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
@@ -162,6 +163,30 @@ it('an owned local rejection supersedes prepared without SSH and can be acknowle
   const jobIds = ['ok', 'bad'];
   assert.deepEqual((await workspace.get('remote_ack').call({ jobIds })).acknowledged, jobIds);
   assert.deepEqual(calls, [['output', 'ok'], ['ack_batch', ['ok']]]);
+});
+
+it('corrupt local rejections cannot be reported, acknowledged or forwarded as prepared', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'batch-reject-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const remote = { async call(action) {
+    if (action === 'task_register') return { jobId: 'bad' };
+    if (action === 'task_start') throw new RemoteAgentError('INVALID_CWD', 'Missing cwd');
+    assert.fail('must not contact SSH for a corrupt local rejection');
+  } };
+  const tasks = new TaskService(remote, dir, 'binding');
+  const workspace = tools({ tasks, remote });
+  await assert.rejects(tasks.start({ ...owner, command: 'pwd', cwd: '/missing' }), { code: 'START_REJECTED' });
+  const path = join(identityStateDirectory(dir, 'binding'), 'tasks', 'bad', 'rejected.json');
+  for (const data of [JSON.stringify({ jobId: 'bad', state: 'interrupted', reason: 'wrong',
+    errorCode: 'INVALID_CWD', completedAt: 1 }), 'null', '{']) {
+    await writeFile(path, data);
+    const args = { jobIds: ['bad'] };
+    assert.equal((await workspace.get('remote_output').call(args)).results[0].code, 'REGISTRY_CORRUPT');
+    const ack = await workspace.get('remote_ack').call(args);
+    assert.deepEqual(ack.acknowledged, []);
+    assert.equal(ack.failed[0].code, 'REGISTRY_CORRUPT');
+    assert.equal(await tasks.isAcknowledged('bad'), false);
+  }
 });
 
 it('mismatched helper identities and malformed pages cannot replace another result', async () => {

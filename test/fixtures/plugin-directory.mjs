@@ -28,6 +28,9 @@ export function assertPluginDirectory(tools, t, host) {
     }
     if (previous.name === 'remote_bash') {
       const { intent, command } = expected.properties;
+      expected.if = { required: ['commands'] };
+      expected.then = { properties: { command: false, intent: false } };
+      expected.else = { required: ['intent', 'command'] };
       expected.properties.commands = { type: 'array', minItems: 1, maxItems: 4,
         items: { type: 'object', properties: { intent, command },
           required: ['intent', 'command'], additionalProperties: false } };
@@ -42,7 +45,10 @@ export function assertPluginDirectory(tools, t, host) {
       delete expected.required;
       // The old default still applies to single pages; it must not be injected into a batch.
       delete expected.properties.maxBytes.default;
-      expected.properties.jobIds = { type: 'array', minItems: 1, maxItems: 4,
+      expected.if = { required: ['jobIds'] };
+      expected.then = { properties: { jobId: false, stdoutOffset: false, stderrOffset: false, tail: false, maxBytes: false } };
+      expected.else = { required: ['jobId'] };
+      expected.properties.jobIds = { type: 'array', minItems: 1, maxItems: 4, uniqueItems: true,
         items: { ...expected.properties.jobId, pattern: '^[A-Za-z0-9_-]+$' } };
       assert.match(tool.description, /UTF-8/);
       assert.match(tool.description, /jobIds/);

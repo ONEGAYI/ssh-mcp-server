@@ -326,9 +326,6 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
             if (signal.aborted) return;
             if (rejected) {
               const { state, reason, errorCode } = rejected;
-              if (rejected.jobId !== jobId || state !== "interrupted" || reason !== "START_REJECTED") {
-                throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid local rejection");
-              }
               rows[index] = { index, jobId, state, terminal: true, reason, errorCode };
               return;
             }
@@ -410,13 +407,16 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
   const maxBytes = z.number().int().min(1).max(16000);
   const outputSchema = plugin ? z.strictObject(scope({
     jobId: jobId.optional(), jobIds: z.array(jobId.regex(/^[A-Za-z0-9_-]+$/)).min(1).max(4)
-      .refine(ids => new Set(ids).size === ids.length, "Duplicate jobIds").optional(),
+      .refine(ids => new Set(ids).size === ids.length, "Duplicate jobIds").optional().meta({ uniqueItems: true }),
     format: z.enum(["auto", "base64"]).optional(), ...offsets, maxBytes: maxBytes.optional(),
   })).refine(input => (input.jobId === undefined) !== (input.jobIds === undefined), "Supply exactly one of jobId or jobIds")
     .refine(input => !input.jobIds || [input.stdoutOffset, input.stderrOffset, input.tail, input.maxBytes].every(x => x === undefined),
       "Offsets, tail and maxBytes require a single jobId")
     // Apply the single-page default only after rejecting explicit batch overrides.
     .overwrite(input => input.jobId && input.maxBytes === undefined ? { ...input, maxBytes: 16000 } : input)
+    .meta({ if: { required: ["jobIds"] },
+      then: { properties: { jobId: false, stdoutOffset: false, stderrOffset: false, tail: false, maxBytes: false } },
+      else: { required: ["jobId"] } })
     : { ...job(), ...offsets, maxBytes: maxBytes.default(16000) };
   register("remote_output", plugin
     ? "jobIds: first pages only (unique IDs). Use jobId for byte offsets, tail or maxBytes. UTF-8 text or base64 data; format=base64 forces raw chunks."

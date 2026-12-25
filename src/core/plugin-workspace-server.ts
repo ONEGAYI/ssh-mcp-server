@@ -319,6 +319,8 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
   }).refine(v => v.commands === undefined
     ? v.intent !== undefined && v.command !== undefined
     : v.intent === undefined && v.command === undefined, "Provide intent and command, or commands, not both")
+    .meta({ if: { required: ["commands"] }, then: { properties: { command: false, intent: false } },
+      else: { required: ["intent", "command"] } })
     : z.object({ intent, command: command.describe("Remote shell command to execute"), ...common, sessionId });
 
   const startOne = async (input: Record<string, any>, launch: Launch, scope: LaunchScope): Promise<Record<string, unknown>> => {
@@ -452,7 +454,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         if (!inline || receipt.nextAction === "already_handled") return receipt;
         // The owner can recover and ack this job while its result frame is
         // still in flight. Only a valid local receipt suppresses the page.
-        if (early && await runtime.tasks.isAcknowledged(record.jobId).catch(() => false)) {
+        if (!input.commands && early && await runtime.tasks.isAcknowledged(record.jobId).catch(() => false)) {
           return { jobId: record.jobId, binding: selected.binding, state: "starting",
             observing: false, nextAction: "already_handled" };
         }
@@ -504,14 +506,39 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
         "Launch sent; check remote_status with this jobId. Do not rerun the command."), { jobId: dispatched })
       : Object.assign(new RemoteAgentError("START_NOT_SENT",
         "Request ended before task_start; no execution was requested"), { jobId: registered });
-    const batchResult = (binding: string, reason?: Interruption) => batchReply({
-      binding,
-      results: launches.map((launch, index) => {
+    const batchResult = async (binding: string, reason?: Interruption) => {
+      // Snapshot before any await: late handoffs must not replace the send-gate outcome.
+      const results: Record<string, unknown>[] = launches.map((launch, index) => {
         const { binding: _, ...item } = launch.result ?? launchFailure(interruptedError(launch), launch.stage, reason);
-        // Keep the durable identity even if persisting the rejection itself failed.
         return { index, ...(launch.registered && { jobId: launch.registered }), ...item };
-      }),
-    });
+      });
+      const pages = results.filter(row => row.state === "exited");
+      if (pages.length && context) {
+        // An early page may have been consumed while another launch was pending.
+        // Recheck at delivery, including cancellation, without exceeding the foreground budget.
+        const { tasks } = context.runtime;
+        const remaining = Math.min(250, deadlineMs - performance.now());
+        const checked = new Map<string, boolean>();
+        if (remaining > 0) {
+          let timer: NodeJS.Timeout | undefined;
+          const limit = new Promise<void>(resolve => { timer = setTimeout(resolve, remaining); });
+          try {
+            await Promise.race([limit, Promise.all(pages.map(async ({ jobId }) => {
+              if (typeof jobId !== "string") return;
+              try { checked.set(jobId, await tasks.isAcknowledged(jobId)); }
+              catch { /* Unknown: return a recoverable receipt, not a duplicate page. */ }
+            }))]);
+          } finally { clearTimeout(timer); }
+        }
+        for (const { jobId, index } of pages) {
+          if (typeof jobId !== "string" || typeof index !== "number") continue;
+          const handled = checked.get(jobId);
+          if (handled !== false) results[index] = { index, jobId, state: "starting", observing: false,
+            nextAction: handled ? "already_handled" : "inspect_result" };
+        }
+      }
+      return batchReply({ binding, results });
+    };
     const stopped = () => {
       const reason = deadline.aborted ? "timeout" : "cancelled";
       // The slow request retains its lease for any late receipts. A subsequent
@@ -563,7 +590,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     };
     if (signal.aborted) return stopped();
     let stop!: () => void;
-    const interrupted = new Promise<ReturnType<typeof stopped>>(resolve => { stop = () => resolve(stopped()); });
+    const interrupted = new Promise<Awaited<ReturnType<typeof stopped>>>(resolve => { stop = () => resolve(stopped()); });
     signal.addEventListener("abort", stop, { once: true });
     try {
       return await Promise.race([

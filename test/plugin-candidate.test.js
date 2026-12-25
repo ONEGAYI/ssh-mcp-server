@@ -1,6 +1,7 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import { assertPluginDirectory } from './fixtures/plugin-directory.mjs';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -23,6 +24,19 @@ it('candidate registration keeps constraints and annotations in a 21-tool host-o
   await client.connect(right);
   const { tools } = await client.listTools();
   assert.deepEqual(workspace.toolNames, new Set(tools.map(tool => tool.name)));
+  const ajv = new AjvJsonSchemaValidator();
+  const valid = (name, input) => ajv.getValidator(tools.find(t => t.name === name).inputSchema)(input).valid;
+  const job = { intent: 'inspect', command: 'pwd' };
+  for (const args of [{}, { command: 'pwd' }, { intent: 'x' }, { commands: [job], command: 'pwd' },
+    { commands: [job], intent: 'inspect' }, { commands: [job], ...job }]) {
+    assert.equal(valid('remote_bash', args), false, 'published bash: ' + JSON.stringify(args));
+  }
+  for (const args of [job, { commands: [job], background: true }]) assert.ok(valid('remote_bash', args));
+  for (const args of [{}, { jobId: 'a', jobIds: ['b'] }, { jobIds: ['a', 'a'] },
+    ...['stdoutOffset', 'stderrOffset', 'tail', 'maxBytes'].map(k => ({ jobIds: ['a'], [k]: k === 'tail' ? false : 1 }))]) {
+    assert.equal(valid('remote_output', args), false, 'published output: ' + JSON.stringify(args));
+  }
+  for (const args of [{ jobId: 'a', tail: true }, { jobIds: ['a', 'b'], format: 'base64' }]) assert.ok(valid('remote_output', args));
   assertPluginDirectory(tools, t, 'candidate');
   const call = (name, args = {}) => client.callTool({ name, arguments: args, _meta: { callId: 'call' } });
   assert.match((await call('remote_help')).content[0].text, /Codex/);

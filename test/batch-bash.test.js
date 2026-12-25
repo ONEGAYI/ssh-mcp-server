@@ -211,6 +211,67 @@ it('keeps the dispatched id if local recovery bookkeeping fails', async t => {
   });
 });
 
+it('keeps the published background id if cancellation interrupts temporary-file cleanup', async t => {
+  const fs = (await import('node:fs/promises')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const stop = new AbortController(), saved = Promise.withResolvers();
+  const unlink = fs.unlink, save = TaskService.prototype.saveRejection;
+  const cleanup = t.mock.method(fs, 'unlink', async (path, ...args) => {
+    if (String(path).includes('record.json.')) stop.abort();
+    return unlink(path, ...args);
+  });
+  t.mock.method(TaskService.prototype, 'saveRejection', async function(...args) {
+    const ok = await save.apply(this, args);
+    saved.resolve(ok);
+    return ok;
+  });
+  syncBuiltinESMExports();
+  try {
+    await fixture(t, 'zcode', async ({ call, remote, starts }) => {
+      // If publishing no longer needs a cleanup, cancel at the next possible gate.
+      remote.beforeDispatch = () => stop.abort();
+      const { results: [row] } = await call({ background: true, commands: [cmd('pwd')] }, stop.signal);
+      assert.ok(await saved.promise);
+      assert.equal(row.code, 'START_NOT_SENT');
+      assert.equal(row.jobId, 'job-1');
+      assert.equal(starts.length, 0);
+    });
+  } finally {
+    cleanup.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+for (const interrupt of [false, true]) {
+  it('suppresses an acknowledged page while another command is ' + (interrupt ? 'cancelled' : 'finishing'), async t => {
+    await fixture(t, 'codex', async ({ call, remote, inbox }) => {
+      const stop = new AbortController(), gate = Promise.withResolvers();
+      let acknowledged = false;
+      t.mock.method(TaskService.prototype, 'isAcknowledged', async id => id === 'job-1' && acknowledged);
+      remote.start = async ({ jobId }) => {
+        if (jobId === 'job-2') await gate.promise;
+        return exited(jobId);
+      };
+      const reply = call({ commands: [cmd('fast'), cmd('slow')] }, stop.signal);
+      try {
+        await waitUntil(async () => (await inbox()).length === 1);
+        acknowledged = true;
+        if (interrupt) stop.abort();
+        else gate.resolve();
+        const { results } = await reply;
+        assert.equal(results[0].jobId, 'job-1');
+        assert.equal(results[0].stdout, undefined);
+        assert.equal(results[0].warning, undefined);
+        assert.equal(results[0].nextAction, 'already_handled');
+        if (!interrupt) assert.equal(results[1].stdout.text, 'abc');
+      } finally {
+        gate.resolve();
+        await waitUntil(async () => (await inbox()).length === 2);
+      }
+    });
+  });
+}
+
 it('returns the durable id without claiming dispatch when cancelled at the send gate', async t => {
   await fixture(t, 'codex', async ({ call, remote, starts }) => {
     const stop = new AbortController();

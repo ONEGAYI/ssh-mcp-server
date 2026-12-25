@@ -43,7 +43,10 @@ function compactSchema(schema: z.ZodRawShape | z.ZodObject<any>) {
       fields[key] = field.meta({ description: undefined });
     }
   }
-  return object.strict().safeExtend(fields);
+  const compact = object.strict().safeExtend(fields);
+  // strict()/safeExtend() do not inherit the JSON Schema conditions on the object.
+  const meta = object.meta();
+  return meta ? compact.meta(meta) : compact;
 }
 
 const descriptions: Record<string, string> = {

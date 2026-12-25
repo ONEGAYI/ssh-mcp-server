@@ -126,7 +126,12 @@ async function atomicJson(path: string, value: unknown): Promise<void> {
   try {
     await syncJson(temporary, value);
     await publishJson(temporary, path);
-  } finally { await unlink(temporary).catch(error => { if (!isMissing(error)) throw error; }); }
+  } catch (error) {
+    // A successful rename consumed the temporary file. Do not open a second
+    // cancellation window before the caller can record the published jobId.
+    await unlink(temporary).catch(cleanup => { if (!isMissing(cleanup)) throw cleanup; });
+    throw error;
+  }
 }
 
 const WAIT_ELAPSED = Symbol("wait elapsed");
@@ -348,8 +353,18 @@ export class TaskService {
 
   /** Read only after checking ownership. A local rejection supersedes remote prepared. */
   async rejection(jobId: string): Promise<RemoteTask | undefined> {
-    try { return JSON.parse(await readFile(join(this.taskPath(jobId), "rejected.json"), "utf8")); }
-    catch (error) { if (!isMissing(error)) throw error; return undefined; }
+    let task: RemoteTask;
+    const path = join(this.taskPath(jobId), "rejected.json");
+    try { task = JSON.parse(await readFile(path, "utf8")); }
+    catch (error) {
+      if (isMissing(error)) return undefined;
+      throw new RemoteAgentError("REGISTRY_CORRUPT", "Cannot read local rejection");
+    }
+    if (task?.jobId !== jobId || task.state !== "interrupted" || task.reason !== "START_REJECTED"
+        || typeof task.errorCode !== "string" || !task.errorCode || !Number.isFinite(task.completedAt)) {
+      throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid local rejection");
+    }
+    return task;
   }
 
   /** Replay only an already registered request with the same ID. The remote claim
