@@ -13,6 +13,7 @@
 
 | 现象 | 排查顺序 |
 |---|---|
+| WORKSPACE_MISMATCH、CODEX_WORKSPACE_CONFLICT | 先回本机原项目根，用 `remote_bindings` 核对。已确认根的会话可在普通子目录继续；检查途中有无独立绑定、`.git` 或指向外部的链接。换项目或原根已被替换时再开新会话。不要重建绑定或改用 SSH 命令绕过 |
 | WORKSPACE_NOT_CONFIGURED | 核对返回的 workspaceRoot 是否为用户选定项目；没有 profile 才新建 |
 | BINDING_REQUIRED、BINDING_NOT_FOUND、BINDING_AMBIGUOUS | 重新列绑定，明确传唯一的 bindingName 或 workspaceId 作为工作区工具的 binding |
 | BINDING_CONFIG_INVALID、SETUP_INVALID_SSH_CONFIG | 先 inspect 核对连接库路径，再 list_connections 核对名称。需要修正库时按连接指引处理，不猜测替代目标 |

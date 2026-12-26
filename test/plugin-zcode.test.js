@@ -174,6 +174,61 @@ it('ZCode rejects a changed workspace after restarting stdio, but accepts the or
   assert.equal(body(await isolated.call('remote_bindings', meta(b, id))).defaultBinding, 'beta');
 });
 
+it('ZCode follows cd inside the pinned workspace across hooks and MCP restarts, never into another project', async t => {
+  const { a, b, bind, call, prompt, connect, env, log } = await fixture(t);
+  const id = 'cd-within';
+  const parent = join(a, '验收 runs');
+  const child = join(parent, 'run_1');
+  await mkdir(child, { recursive: true });
+  // A fresh session without a trusted root must not acquire an ancestor's credentials.
+  assert.deepEqual(body(await call('remote_bindings', meta(child, 'fresh'))).bindings, []);
+  assert.match(prompt(a, id).hookSpecificOutput.additionalContext, /alpha/);
+  const next = await connect();
+  const list = dir => next.call('remote_bindings', meta(dir, id));
+  const result = body(await list(child));
+  assert.equal(result.workspaceRoot, a);
+  assert.equal(result.defaultBinding, 'alpha');
+  assert.equal(body(await next.call('remote_workspace', meta(child, id))).request.sessionId, id);
+  const inspect = { action: 'inspect', bindingName: 'alpha' };
+  assert.equal(body(await next.call('remote_setup', meta(child, id), inspect)).config.workspaceId, 'ws-alpha');
+  body(await next.call('remote_setup', meta(child, id), { ...inspect, localRoot: child }), 'WORKSPACE_MISMATCH');
+  assert.match(prompt(child, id).hookSpecificOutput.additionalContext, /alpha/);
+  let warmed = 0;
+  const warm = () => runPreToolUseInput({
+    cwd: child, session_id: id, hook_event_name: 'PreToolUse',
+    tool_name: 'mcp__plugin_ssh-mcp-server_ssh-mcp-workspace__remote_bash',
+    tool_input: { binding: 'alpha', command: 'pwd', intent: 'check' },
+  }, { env, ensureService: async () => { warmed++; } });
+  await warm();
+  assert.equal(warmed, 1);
+  const before = await readFile(log, 'utf8');
+  await symlink(b, join(a, 'outside'), 'junction');
+  body(await list(join(a, 'outside')), 'WORKSPACE_MISMATCH');
+  await bind(parent, 'alpha', ['zcode']);
+  body(await list(child), 'WORKSPACE_MISMATCH');
+  assert.deepEqual(prompt(child, id), {});
+  await warm();
+  assert.equal(warmed, 1);
+  assert.equal(body(await list(a)).defaultBinding, 'alpha');
+  assert.equal(await readFile(log, 'utf8'), before);
+});
+
+it('ZCode stops cd at a nested worktree or malformed binding and never widens a pin upwards', async t => {
+  const { a, call } = await fixture(t);
+  const list = (cwd, id = 'outer') => call('remote_bindings', meta(cwd, id));
+  const child = join(a, 'nested');
+  await mkdir(child);
+  body(await list(a));
+  body(await list(child, 'inner'));
+  body(await list(a, 'inner'), 'WORKSPACE_MISMATCH');
+  await writeFile(join(child, '.git'), 'gitdir: ../elsewhere');
+  body(await list(child), 'WORKSPACE_MISMATCH');
+  const other = join(a, 'bad');
+  await mkdir(other);
+  await writeFile(join(other, '.ssh-mcp-workspace.json'), '{');
+  body(await list(other), 'WORKSPACE_MISMATCH');
+});
+
 it('ZCode checks the MCP root before reading SessionStart rules, prompting or registering Stop work', async t => {
   const { call, a, b, bind, env, prompt } = await fixture(t);
   const session_id = 'pin-mcp';

@@ -1002,6 +1002,49 @@ it('only known ZCode legacy tasks can be recovered and mixed with new results on
   });
 });
 
+for (const host of ['zcode', 'codex']) {
+  it(host + ' keeps remote_bash cwd and task ownership independent of local cd', async t => {
+    await fixture(t, async ({ root, home, record, stateDir }) => {
+      const { registerCodexCall } = await import('../build/services/codex-identity.js');
+      const sub = join(root, '本机目录', 'run');
+      const preload = join(root, 'preload.mjs');
+      const entry = host === 'zcode' ? 'plugin-zcode' : 'codex-server';
+      await mkdir(sub, { recursive: true });
+      await writeFile(preload, taskFakePreload());
+      const client = new Client({ name: 'cd', version: '1' });
+      const session_id = 'original';
+      const invoke = async (name, cwd, args = {}) => {
+        const context = { session_id, workspace_path: cwd };
+        const meta = host === 'zcode'
+          ? { ...context, 'com.zcode/request-context': context }
+          : { threadId: session_id, callId: name, 'x-codex-turn-metadata': { turn_id: 'turn' } };
+        if (host === 'codex') await registerCodexCall({
+          session_id, cwd, turn_id: 'turn', tool_use_id: name, hook_event_name: 'PreToolUse',
+          tool_name: 'mcp__ssh_mcp_workspace__' + name, tool_input: args,
+        });
+        const reply = await client.callTool({ name, arguments: args, _meta: meta });
+        assert.ok(!reply.isError, reply.content[0].text);
+        return parseToolResult(reply);
+      };
+      try {
+        await client.connect(new StdioClientTransport({
+          command: process.execPath, cwd: root, stderr: 'pipe',
+          args: ['--import', pathToFileURL(preload).href, fileURLToPath(new URL('../build/core/' + entry + '.js', import.meta.url))],
+          env: { HOME: home, USERPROFILE: home, CODEX_HOME: home, SSH_MCP_SERVICE_STATE_DIR: stateDir },
+        }));
+        assert.equal((await invoke('remote_bindings', root)).defaultBinding, 'alpha');
+        const { jobId } = await invoke('remote_bash', sub, {
+          binding: 'alpha', intent: 'check', command: 'pwd', cwd: 'remote-only', background: true,
+        });
+        const job = await record(jobId);
+        assert.equal(job.cwd, '/work/remote-only');
+        assert.equal(job.sessionId, session_id);
+        assert.deepEqual(ids(await invoke('remote_pending', root)), [jobId]);
+      } finally { await client.close(); }
+    }, { useClient: true });
+  });
+}
+
 it('legacy --workspace cannot use an explicit sessionId to read or operate a candidate plugin task', async t => {
   await fixture(t, async ({ connect, root, profilePath }) => {
     const { jobId } = await start(await connect('zcode'));

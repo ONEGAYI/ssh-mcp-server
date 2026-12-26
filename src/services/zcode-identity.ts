@@ -3,6 +3,7 @@ import { link, lstat, mkdir, readFile, realpath, stat, unlink, writeFile } from 
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { RemoteAgentError } from "./remote-agent-client.js";
+import { pinnedWorkspace } from "./pinned-workspace.js";
 import { resolveWaitServiceStateDir } from "./wait-service-common.js";
 
 function digest(...parts: string[]) {
@@ -26,16 +27,18 @@ export async function zcodeProject(path: string) {
 
 /** The user/state-root namespace matches taskOriginFor's ZCode environment.
  * Keep pins separate from the optional wait service: idle hooks never start it
- * or create its directory. Persist neither session text nor workspace paths. */
+ * or create its directory. Persist neither session text nor workspace paths.
+ * Route MCP calls and check hook cwd against the pin. A claim after hook
+ * discovery must still match the exact directory that supplied the bindings. */
 export async function pinZcodeProject(
   sessionId: string, project: Awaited<ReturnType<typeof zcodeProject>>, env: NodeJS.ProcessEnv = process.env,
-  mode: "claim" | "check" = "claim",
-) {
+  mode: "claim" | "check" | "route" = "claim",
+): Promise<string | undefined> {
   try {
     const home = (process.platform === "win32" && env.USERPROFILE) || env.HOME || homedir();
     if (!isAbsolute(home)) throw new Error();
     const dir = join(home, ".ssh-mcp-zcode-v1");
-    if (mode === "claim") await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (mode !== "check") await mkdir(dir, { recursive: true, mode: 0o700 });
     const info = await lstat(dir).catch(error => {
       if (mode === "check" && error.code === "ENOENT") return undefined;
       throw error;
@@ -61,7 +64,7 @@ export async function pinZcodeProject(
       await writeFile(temp, project.key, { flag: "wx", mode: 0o600 });
       try {
         await link(temp, file);
-        return;
+        return project.root;
       } catch (claimError) {
         if ((claimError as NodeJS.ErrnoException).code !== "EEXIST") throw claimError;
         key = await existing();
@@ -69,10 +72,13 @@ export async function pinZcodeProject(
         await unlink(temp);
       }
     }
-    if (key !== project.key) {
-      throw new RemoteAgentError("WORKSPACE_MISMATCH", "This session changed projects. Open a new conversation in the target project.");
+    if (key === project.key) return project.root;
+    if (mode !== "claim") {
+      const pinned = await pinnedWorkspace(project, zcodeProject, candidate => candidate.key === key);
+      if (pinned) return pinned.root;
     }
-    return true;
+    throw new RemoteAgentError("WORKSPACE_MISMATCH",
+      "Cannot verify the original workspace here. Return to its root, or open a new conversation for a different project.");
   } catch (error) {
     if (error instanceof RemoteAgentError) throw error;
     throw new RemoteAgentError("IDENTITY_UNAVAILABLE", "Cannot verify the ZCode session. Check private home permissions and retry.");

@@ -38,8 +38,9 @@ export function runZcodePluginServer(): Promise<void> {
       if (top.workspace_path !== nested.workspace_path && project.key !== (await zcodeProject(nested.workspace_path)).key) {
         throw conflict();
       }
-      await pinZcodeProject(top.session_id, project);
-      return { workspaceRoot: project.root, sessionId: top.session_id };
+      const workspaceRoot = await pinZcodeProject(top.session_id, project, process.env, "route");
+      if (!workspaceRoot) throw conflict();
+      return { workspaceRoot, sessionId: top.session_id };
     },
   }), "v5");
 }

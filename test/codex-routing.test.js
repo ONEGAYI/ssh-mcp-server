@@ -350,6 +350,47 @@ test('two MCPs racing on one record, duplicate hooks and stale registrations can
   assert.equal((await one(late)).code, 'CODEX_CALL_SPENT');
 });
 
+test('Codex follows cd inside the pinned workspace for hooks and MCP, retaining raw call checks', async t => {
+  const { a, b, env, register, connect } = await fixture(t);
+  const { runUserPromptSubmitInput } = await import('../build/cli/plugin-hook.js');
+  const parent = join(a, '验收 runs');
+  const child = join(parent, 'run_1');
+  await mkdir(child, { recursive: true });
+  await profile(a);
+  const id = 'cd-within';
+  const call = await connect();
+  function record(cwd, turn, session = id) {
+    const event = hook(cwd, session, turn);
+    register(event);
+    return event;
+  }
+  assert.deepEqual((await call(record(child, 'fresh', 'other'))).bindings, []);
+  assert.equal((await call(record(a, 'pin'))).defaultBinding, 'same');
+  const next = await connect();
+  const event = record(child, 'child');
+  const list = await next(event);
+  assert.equal(list.workspaceRoot, a, list.code);
+  assert.equal(list.defaultBinding, 'same');
+  assert.equal((await call(event)).code, 'CODEX_CALL_SPENT');
+  const prompt = () => runUserPromptSubmitInput({
+    hook_event_name: 'UserPromptSubmit', session_id: id, cwd: child,
+  }, { host: 'codex', env, getServiceStatus: async () => ({ running: false }) });
+  assert.match((await prompt()).hookSpecificOutput.additionalContext, /ws-same/);
+  const replaced = record(child, 'replaced');
+  await rename(child, child + '-old');
+  await mkdir(child);
+  assert.equal((await call(replaced)).code, 'CODEX_WORKSPACE_CONFLICT');
+  assert.equal((await call(replaced)).code, 'CODEX_CALL_SPENT');
+  await symlink(b, join(a, 'outside'), 'junction');
+  assert.equal((await call(record(join(a, 'outside'), 'escape'))).code, 'CODEX_WORKSPACE_CONFLICT');
+  const pending = record(child, 'before-nested');
+  await profile(parent);
+  assert.equal((await next(pending)).code, 'CODEX_WORKSPACE_CONFLICT');
+  assert.equal((await next(record(child, 'nested'))).code, 'CODEX_WORKSPACE_CONFLICT');
+  assert.deepEqual(await prompt(), {});
+  assert.equal((await next(record(a, 'back'))).defaultBinding, 'same');
+});
+
 test('canonical paths, not directory spellings or a parent thread, determine scope', async t => {
   const { a, b, home, register, connect, plugin, env } = await fixture(t);
   const call = await connect();

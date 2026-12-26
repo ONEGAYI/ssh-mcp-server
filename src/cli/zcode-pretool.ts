@@ -68,8 +68,8 @@ export async function parseZcodeInput(raw: JsonRecord, expected: string, deps: P
     // Even local discovery reads profiles and connection libraries. Check
     // existing ownership first without creating pins for unbound projects.
     const project = await zcodeProject(raw.cwd);
-    const pinned = await pinZcodeProject(sessionId, project, deps.env, "check");
-    return { host: "zcode" as const, pinned, sessionId, cwd: project.root, raw };
+    const root = await pinZcodeProject(sessionId, project, deps.env, "check");
+    return { host: "zcode" as const, pinned: !!root, sessionId, cwd: root ?? project.root, raw };
   } catch {
     return undefined;
   }

@@ -2,11 +2,9 @@ import type { Dirent } from "node:fs";
 import { readdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { ZodError } from "zod";
-import { bindingNamePattern, loadWorkspaceConfig, type WorkspaceConfig } from "../config/workspace.js";
+import { matchProfileFile } from "../config/workspace-profile-name.js";
+import { loadWorkspaceConfig, type WorkspaceConfig } from "../config/workspace.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
-
-const UNNAMED_PROFILE_FILE = ".ssh-mcp-workspace.json";
-const NAMED_PROFILE_PATTERN = /^\.ssh-mcp-workspace\.(.+)\.json$/;
 
 /** Identity fields extracted from ZCode MCP request metadata (`extra._meta`). */
 export interface WorkspaceRequestMeta {
@@ -140,13 +138,6 @@ interface InvalidBase {
   profilePath: string;
   profileFileName: string;
   error: { code: string; message: string };
-}
-
-function matchProfileFile(name: string): { named: boolean; suffix?: string } | undefined {
-  if (name === UNNAMED_PROFILE_FILE) return { named: false };
-  const match = NAMED_PROFILE_PATTERN.exec(name);
-  if (!match || !bindingNamePattern.test(match[1])) return undefined;
-  return { named: true, suffix: match[1] };
 }
 
 /** Summarize profile load failures without echoing profile contents or SSH secrets. */
