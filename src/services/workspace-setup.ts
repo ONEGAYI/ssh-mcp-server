@@ -2,7 +2,8 @@ import { link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, rmdi
 import { randomUUID, createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, toNamespacedPath, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { agyPluginNameForWorkspaceId, bindingNamePattern, identityStateDirectory, loadWorkspaceConfig, readProjectFile, profileSchema, serverNameForWorkspaceId, WorkspaceConfig } from "../config/workspace.js";
+import { matchProfileFile } from "../config/workspace-profile-name.js";
+import { agyPluginNameForWorkspaceId, identityStateDirectory, loadWorkspaceConfig, readProjectFile, profileSchema, serverNameForWorkspaceId, WorkspaceConfig } from "../config/workspace.js";
 import { TaskService } from "./task-service.js";
 import { TransferService } from "./transfer-service.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
@@ -210,12 +211,6 @@ const registered = (servers: unknown) => Object.keys(servers ?? {}).some(name =>
 const ZCODE_HOOK_EVENTS = ["UserPromptSubmit", "SessionStart"] as const;
 type ZcodeHookEvent = typeof ZCODE_HOOK_EVENTS[number];
 
-function isWorkspaceProfileFileName(name: string): boolean {
-  if (name === ".ssh-mcp-workspace.json") return true;
-  const match = /^\.ssh-mcp-workspace\.(.+)\.json$/.exec(name);
-  return match !== null && bindingNamePattern.test(match[1]);
-}
-
 function foldPath(value: string): string {
   const resolved = resolve(value);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
@@ -231,7 +226,7 @@ async function workspaceProfileFiles(localRoot: string): Promise<string[]> {
   try { entries = await readdir(resolve(localRoot), { withFileTypes: true }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
   return entries
-    .filter(entry => (entry.isFile() || entry.isSymbolicLink()) && isWorkspaceProfileFileName(entry.name))
+    .filter(entry => (entry.isFile() || entry.isSymbolicLink()) && matchProfileFile(entry.name))
     .map(entry => join(resolve(localRoot), entry.name));
 }
 
@@ -284,7 +279,7 @@ async function projectProfileTarget(target: unknown, localRoot: string): Promise
   const lexicalRoot = resolve(localRoot);
   const lexicalTarget = resolve(target);
   if (!pathInside(lexicalRoot, lexicalTarget)) return { ok: false, reason: "profile path is outside the project" };
-  if (!isWorkspaceProfileFileName(basename(lexicalTarget))) {
+  if (!matchProfileFile(basename(lexicalTarget))) {
     return { ok: false, reason: "profile filename does not match .ssh-mcp-workspace*.json" };
   }
   let rootReal: string;
@@ -297,7 +292,7 @@ async function projectProfileTarget(target: unknown, localRoot: string): Promise
     return { ok: false, reason: `target profile could not be resolved (${code ?? "unknown"})` };
   }
   if (!pathInside(rootReal, targetReal)) return { ok: false, reason: "profile path resolves outside the project (symlink escape)" };
-  if (!isWorkspaceProfileFileName(basename(targetReal))) {
+  if (!matchProfileFile(basename(targetReal))) {
     return { ok: false, reason: "resolved profile filename does not match .ssh-mcp-workspace*.json" };
   }
   try {

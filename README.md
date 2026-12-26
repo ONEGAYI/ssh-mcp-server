@@ -205,7 +205,7 @@ Agent 会先调用工具获取缺项，再向你询问：
 信息齐全后，Agent 再次调用 `remote_setup`，工具会自动：
 
 - 生成本机工作区的 `.ssh-mcp-workspace.json`；提供 `bindingName` 时生成独立的 `.ssh-mcp-workspace.<名称>.json`。
-- ZCode 路径只生成绑定与连接配置，**不写项目 `.zcode/config.json` 的 hook 或 MCP 条目**（全新项目不创建 `.zcode` 目录），也不要求项目钩子信任；ZCode 的工具、恢复提示与唤醒由插件全局 MCP（`ssh-mcp-workspace`）和插件级 hook 提供。插件全局 MCP 从请求 `workspace_path`/`cwd` 自动发现这些绑定配置。
+- ZCode 路径只生成绑定与连接配置，**不写项目 `.zcode/config.json` 的 hook 或 MCP 条目**（全新项目不创建 `.zcode` 目录），也不要求项目钩子信任；ZCode 的工具、恢复提示与唤醒由插件全局 MCP（`ssh-mcp-workspace`）和插件级 hook 提供。插件全局 MCP 按会话核对请求中的 `workspace_path`，在工作区根目录读取绑定。
 - 插件新建默认只接入当前宿主。指定 `clients: ["zcode", "codex"]` 即可双端共享，不写项目 `.codex` 或 `.zcode` 注册；只有独立 setup 新增 Codex 时使用项目模式；包含 `"agy"` 时，每个绑定在 `.agents/plugins/ssh-workspace-*/` 生成自己的工作区插件。AGY 对外名称超过 17 位时，改用 `ssh-` 加 13 位短标识，MCP 仍以 `_workspace` 结尾。目录和钩子命名空间保留原名，工具以 setup 和恢复提示中的服务名为准。会话规则注入默认关闭。
 - 操作指引由工作区 MCP 的 `remote_help` 按需提供，不再生成本机 markdown。插件模式返回插件专用指引（`remote_bash`/共享等待服务/扩展唤醒/传输服务托管），旧工作区 MCP 指引保留 项目模式 Codex/AGY 与未迁移旧项目流程。
 - 在直接提供私钥路径／SSH agent 的模式下，生成 `.ssh-mcp-connection.json`（命名绑定为 `.ssh-mcp-connection.<名称>.json`）；只记录连接参数，不复制私钥。建议把 `.ssh-mcp-*.json` 与 `.agents/plugins/ssh-workspace-*/` 加入本项目 `.gitignore`——它们含本机路径或认证参数，不宜入库（setup 不代改 .gitignore）。旧版本曾生成的 AGENTS.md / CLAUDE.md / SSH-WORKSPACE-GUIDE.md，若内容仍与已知生成文本一致，会在重新 configure 时自动回收并在返回中报告；用户改过的文件保留不动。
@@ -214,6 +214,8 @@ Agent 会先调用工具获取缺项，再向你询问：
 不需要手工运行 setup 脚本。成功返回中的 `sshVerified=false` 表示**配置已准备好，但还没有验证远端连接**。
 
 ZCode 插件模式下无需重新打开项目或确认项目钩子信任；新会话中让 Agent 调用 `remote_workspace` 验证 SSH、Python 和远端目录，再读取远端规则。Codex 需审阅插件钩子，项目模式另需信任项目配置（`/hooks` 与项目信任）；AGY 在项目重开或新开会话后自动发现 `.agents/plugins/ssh-workspace-*/`，按其流程确认。
+
+**在项目里切换目录**：在 ZCode 或 Codex 的本机项目根目录用 `remote_bindings` 确认绑定后，可以直接 `cd` 到普通子目录，继续使用原绑定和任务。远端工作目录由 `remote_bash` 的 `cwd` 指定，不跟着本机切换。进入另一个 Git 工作树或有独立绑定的子项目时，回原项目即可继续原会话；要操作新项目，请另开会话。
 
 插件内配置与日常工具由同一服务提供，停用它会同时失去文件和任务工具。
 

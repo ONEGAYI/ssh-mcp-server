@@ -230,6 +230,8 @@ node build/cli/job.js doctor --workspace D:/RemoteWork/example/.ssh-mcp-workspac
 
 ### 两端插件与旧工作区差异
 
+- **本机切目录**：先在项目根调用 `remote_bindings` 核对 `workspaceRoot`。原会话执行 `cd src` 或进入更深的普通子目录后，工具、配置和任务恢复仍用这个根。远端命令的 `cwd` 仍相对于 `remoteRoot`。没有会话归属时，插件只认当前目录，不向上搜索绑定。
+- 子目录或中间目录含 `.git`（包括工作树的文件）或自己的工作区配置，即使配置损坏，也不沿用外层绑定。链接按真实路径核验。遇到 `WORKSPACE_MISMATCH` 或 `CODEX_WORKSPACE_CONFLICT`，先回原项目根再查 `remote_bindings`；如果根目录被替换或要用另一个项目，才在目标根新开会话。
 - 两端插件拒绝 `sessionId` 参数。ZCode 核对当前会话与工作区的两份请求上下文；Codex 按线程、回合、工具调用和工具名逐一配对。切换项目请开新会话，不能借用父会话。只有旧 `--workspace` 入口继续传恢复钩子提供的真实 `sessionId`。
 - ZCode 远端命令统一使用 `remote_bash`（第一参数 `intent`，第二参数 `command`）：默认尝试首屏，指定 `background: true` 则启动后直接返回 `jobId` 与 `state=starting`；共享等待服务观察任务，插件扩展在原会话空闲时经 `sessions.sendToSession` 唤醒。处理结果后 `remote_ack`（多项 `jobIds` 批量），不要在启动后循环等待。
 - 多绑定用 `remote_bindings` 查看列表，需要选择的工具传 `binding`（绑定名或 workspaceId）；`remote_service` 只读查询服务 `status`/`list`，服务写操作只经 CLI `ssh-mcp-job service ensure|status|list|stop|reap`。

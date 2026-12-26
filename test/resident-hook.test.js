@@ -64,11 +64,11 @@ test('native launcher uses the pinned MCP, never grants unpaired ownership, and 
     const client = new Client({ name: 'test', version: '1' });
     const wire = new StdioClientTransport({ command: process.execPath, args: [codex ? 'build/core/codex-server.js' : 'build/core/plugin-zcode.js'], cwd: plugin, env });
     await client.connect(wire);
-    const meta = id => codex
+    const meta = (id, path) => codex
       ? { threadId: 'thread', callId: id, 'x-codex-turn-metadata': { turn_id: 'turn' } }
-      : { session_id: 'thread', workspace_path: cwd, 'com.zcode/request-context': { session_id: 'thread', workspace_path: cwd } };
-    const call = async (id, name = 'remote_bash') => {
-      const reply = await client.callTool({ name, arguments: name === 'remote_bash' ? { intent: 'test', command: 'true' } : {}, _meta: meta(id) });
+      : { session_id: 'thread', workspace_path: path, 'com.zcode/request-context': { session_id: 'thread', workspace_path: path } };
+    const call = async (id, name = 'remote_bash', path = cwd) => {
+      const reply = await client.callTool({ name, arguments: name === 'remote_bash' ? { intent: 'test', command: 'true' } : {}, _meta: meta(id, path) });
       return JSON.parse(reply.content[0].text);
     };
     const raw = (id, path = cwd) => ({ session_id: 'thread', tool_use_id: id, turn_id: 'turn', hook_event_name: 'PreToolUse', cwd: path,
@@ -102,6 +102,10 @@ test('native launcher uses the pinned MCP, never grants unpaired ownership, and 
       assert.match(await invoke('next'), /HOOK_PATH resident/);
       const reply = await call('next');
       assert.equal(reply.code, first.code);
+      const sub = join(cwd, 'work');
+      await mkdir(sub, { recursive: true });
+      assert.match(await invoke('after-cd', sub), /HOOK_PATH resident/);
+      assert.equal((await call('after-cd', 'remote_bash', sub)).code, first.code);
       assert.match(await invoke('batch', cwd, {}, batch), /HOOK_PATH resident/);
       // Claim by host call ID: the hook pairs once, not per command.
       assert.equal((await call('batch')).code, first.code);
