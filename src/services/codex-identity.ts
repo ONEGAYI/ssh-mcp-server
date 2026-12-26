@@ -162,9 +162,15 @@ async function transact<T>(key: Key, action: (args: {
   }
 }
 
-async function pinnedDirectory(prior: string | undefined, current: Awaited<ReturnType<typeof directory>>) {
-  if (prior === undefined) return current;
-  const original = JSON.parse(prior);
+const rootPin = z.object({ root: fields.cwd, directory: z.string() });
+
+async function readPin(path: string) {
+  const raw = await read(path);
+  if (raw !== undefined) return rootPin.parse(JSON.parse(raw));
+}
+
+async function pinnedDirectory(original: z.infer<typeof rootPin> | undefined, current: Awaited<ReturnType<typeof directory>>) {
+  if (original === undefined) return current;
   const pinned = await pinnedWorkspace(current, directory,
     candidate => original.directory === candidate.id && !relative(original.root, candidate.root));
   if (!pinned) throw conflict();
@@ -178,7 +184,7 @@ export async function codexHookIdentity(input: unknown, env?: NodeJS.ProcessEnv)
   const home = await trustedCodexHome(env);
   const current = await directory(event.cwd);
   const pin = join(await privateDir(home, false), digest(event.session_id) + ".root");
-  const prior = await read(pin);
+  const prior = await readPin(pin);
   const workspace = await pinnedDirectory(prior, current);
   return { cwd: workspace.root, home, pinned: prior !== undefined };
 }
@@ -217,7 +223,7 @@ export async function claimCodexCall(tool: string, meta: unknown) {
   }
   const { threadId, callId, "x-codex-turn-metadata": inner } = parsed.data;
   const key = { session_id: threadId, turn_id: inner.turn_id, tool_use_id: callId };
-  return transact(key, async ({ records, id, pin, seen, save }) => {
+  const { current, prior, pin } = await transact(key, async ({ records, id, pin, seen, save }) => {
     const index = records.findIndex(r => callKey(r) === id);
     if (index < 0) {
       if (seen) throw new RemoteAgentError("CODEX_CALL_SPENT", "Call already used or expired. Start a new tool call.");
@@ -233,21 +239,22 @@ export async function claimCodexCall(tool: string, meta: unknown) {
     }
     const current = await directory(record.cwd).catch(() => { throw conflict(); });
     if (record.directory !== current.id || relative(record.root, current.root)) throw conflict();
-    // Only after verifying the exact PreToolUse cwd may we route to its pinned ancestor.
-    const prior = await read(pin);
-    const workspace = await pinnedDirectory(prior, current);
+    const prior = await readPin(pin);
     if (prior === undefined) {
       const pinValue = JSON.stringify({ root: current.root, directory: current.id });
       await writeFile(pin, pinValue, { flag: "wx", mode: 0o600 });
     }
-    // The transport consumes the call before schema validation. Only a
-    // successful binding listing may issue proof for the separate CLI.
-    const confirmBindings = tool === "remote_bindings" ? async () => {
-      await replace(join(dirname(pin), digest(workspace.id) + ".probe"),
-        { ...workspace, issued: Date.now(), pid: process.pid }).catch(() => { throw unavailable(); });
-    } : undefined;
-    return { workspaceRoot: workspace.root, sessionId: threadId, confirmBindings };
+    return { current, prior, pin };
   });
+  // The call has been consumed and the thread pin is immutable. Do not hold
+  // the cross-thread ledger lock while enumerating a project's directories.
+  const workspace = await pinnedDirectory(prior, current);
+  // Only a successful binding listing may issue proof for the separate CLI.
+  const confirmBindings = tool === "remote_bindings" ? async () => {
+    await replace(join(dirname(pin), digest(workspace.id) + ".probe"),
+      { ...workspace, issued: Date.now(), pid: process.pid }).catch(() => { throw unavailable(); });
+  } : undefined;
+  return { workspaceRoot: workspace.root, sessionId: threadId, confirmBindings };
 }
 
 export async function codexMigrationStore(root: string, mode: "preview" | "apply" | "rollback") {

@@ -25,11 +25,13 @@ export async function pinnedWorkspace<T extends { root: string }>(
     const parent = dirname(child);
     if (parent === child) return undefined;
     inside.push(child);
-    const candidate = await identify(parent);
-    if (relative(parent, candidate.root)) return undefined;
+    // Disappearing or unreadable directories mean the workspace cannot be
+    // verified, not that the host's private identity store is broken.
+    const candidate = await identify(parent).catch(() => undefined);
+    if (!candidate || relative(parent, candidate.root)) return undefined;
     if (matches(candidate)) {
       for (const path of inside.reverse()) {
-        if (await projectBoundary(path)) return undefined;
+        if (await projectBoundary(path).catch(() => true)) return undefined;
       }
       return candidate;
     }
