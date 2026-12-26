@@ -2,6 +2,18 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.2.2] - 2026-12-26
+
+在 ZCode 和 Codex 中，确认项目根目录后，可以在同一会话直接 `cd` 到普通子目录，继续使用 SSH MCP。[修复 #131](https://github.com/ONEGAYI/ssh-mcp-server/pull/131)
+
+### Bug 修复
+
+- 修复进入项目子目录后误报 `WORKSPACE_MISMATCH` 或 `CODEX_WORKSPACE_CONFLICT` 的问题。原绑定和任务仍可用，远端命令的 `cwd` 不跟随本机切换。
+- 遇到独立绑定、嵌套 Git 工作树、指向项目外的链接或无法核验的目录时，仍会停止。回到原项目根即可继续原会话；要操作其他项目，请另开会话。
+- Codex 检查子目录时不再占用其他会话的配对锁。两端不再把子目录不可读误报为家目录权限问题。
+
+> **升级提示** 请先排空任务与传输，停用共用状态目录的旧进程并备份。更新插件和配套工具后，重启宿主，在项目根用 `remote_bindings` 核对绑定，再进入子目录。无需删除会话记录或重新绑定。真实桌面与 CentOS 7 仍待[现场验收](https://github.com/ONEGAYI/ssh-mcp-server/issues/98)。
+
 ## [5.2.1] - 2026-12-25
 
 Codex 和 ZCode 现在会优先提示 Agent 用一次 `remote_bash` 调用并行提交同一绑定下的独立命令。[修复 #128](https://github.com/ONEGAYI/ssh-mcp-server/pull/128)
