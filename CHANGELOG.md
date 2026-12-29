@@ -2,6 +2,18 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.2.4] - 2026-12-29
+
+远端不再为了写入几行日志，在账本锁内反复扫描全部历史任务。[修复与复审 #137](https://github.com/ONEGAYI/ssh-mcp-server/pull/137)
+
+### 性能与可靠性
+
+- 日志、临时文件和预留按同一份增量计量检查额度。任务、读取凭据、传输和维护的变更按文件结算，未写完的额度不会再分给另一个进程。
+- 旧账本自动建账，保留历史任务、回执和已登记的资源。首次计量和显式空间报告仍需在锁外遍历一次；无法核实额度时停止保存新日志，标明截断，继续处理超时与取消。
+- 完成事件优先使用远端自己的时间戳计算耗时，避免两台机器时钟不同造成误差。已有事件和任务 ID 不变。
+
+> **升级提示**：先排空任务，停止共用同一状态目录的旧版进程并备份，再同步更新。不要让新旧写入端混跑。无需清空历史。慢盘上可先用 `remote_workspace(includeStorage=true)` 完成一次校准，再运行短命令。
+
 ## [5.2.3] - 2026-12-29
 
 修复 ZCode 同一会话中旧提醒失联后，新任务完成却收不到提醒的问题。[修复与审查 #134](https://github.com/ONEGAYI/ssh-mcp-server/pull/134)
