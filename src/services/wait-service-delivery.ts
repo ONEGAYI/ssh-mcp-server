@@ -1,7 +1,6 @@
 import {
   resolveWaitServiceStateDir,
   waitServicePaths,
-  type WaitServiceStateDirOptions,
 } from "./wait-service-common.js";
 import {
   COMPLETION_EVENT_DELIVERY_OUTCOMES,
@@ -13,11 +12,14 @@ import {
   parseCompletionEvent,
   deliveryWindowStart,
   holdsWake,
+  pausedWakeSessions,
   coverWakeBacklogLocked,
+  wakeSnapshotFilter,
   type WakeWatch,
   isCompletionEventDeliveryUnresolved,
   refreshWaitingWindowsLocked,
-  readCompletionEvents,
+  scanLedger,
+  type LedgerOptions,
   readWakeLedger,
   withCompletionEventStoreLock,
   writeCompletionEventDocument,
@@ -57,7 +59,7 @@ export type RetryableDeliveryOutcome = (typeof RETRYABLE_DELIVERY_OUTCOMES)[numb
 
 const EVENT_ID_PATTERN = /^[0-9a-f]{64}$/;
 
-export interface DeliveryPolicyOptions extends WaitServiceStateDirOptions {
+export interface DeliveryPolicyOptions extends LedgerOptions {
   now?: number;
   deliveryWindowMs?: number;
   consumeTimeoutMs?: number;
@@ -142,24 +144,35 @@ export function isCompletionEventDeliverable(
   return false;
 }
 
+/** Old untrackable attempts reserve only their claim-time snapshot, including
+ * overflow that never acquired its own requestId. Use the same decision under
+ * the claim lock as during discovery; prompt coverage is not a host receipt. */
+function wakeOccupancy(events: CompletionEvent[]) {
+  const held = pausedWakeSessions(events);
+  const suppressed = wakeSnapshotFilter(events);
+  const watches = new Map<string, WakeWatch>();
+  for (const event of events) {
+    if (!holdsWake(event)) continue;
+    const { sessionId, delivery: { requestId, commandId } } = event;
+    if (requestId && commandId) watches.set(requestId, { sessionId, requestId, commandId });
+  }
+  return {
+    watches: [...watches.values()],
+    blocks: (event: CompletionEvent) => held.has(event.sessionId) || holdsWake(event) || suppressed(event),
+  };
+}
+
 /** Poll once from one ledger snapshot, including watches recovered after restart. */
 export async function listWakeWork(options: DeliveryPolicyOptions = {}): Promise<{
   events: CompletionEvent[];
   watches: WakeWatch[];
 }> {
   const policy = resolvePolicy(options);
-  const { events } = await readWakeLedger(options);
-  const held = new Set<string>();
-  const watches = new Map<string, WakeWatch>();
-  for (const event of events) {
-    if (!holdsWake(event)) continue;
-    const { sessionId, delivery: { requestId, commandId } } = event;
-    held.add(sessionId);
-    if (requestId && commandId) watches.set(requestId, { sessionId, requestId, commandId });
-  }
+  const { events } = await readWakeLedger(options, "poll");
+  const occupancy = wakeOccupancy(events);
   return {
-    events: events.filter(e => !held.has(e.sessionId) && isCompletionEventDeliverable(e, policy)),
-    watches: [...watches.values()],
+    events: events.filter(e => !occupancy.blocks(e) && isCompletionEventDeliverable(e, policy)),
+    watches: occupancy.watches,
   };
 }
 
@@ -237,13 +250,14 @@ function validateReportInput(input: ReportDeliveryInput): void {
 export async function claimCompletionEventDeliveries(
   input: ClaimDeliveryInput,
   options: DeliveryPolicyOptions = {},
+  connected: () => boolean = () => true,
 ): Promise<CompletionEvent[]> {
   validateClaimInput(input);
   const policy = resolvePolicy(options);
   const paths = waitServicePaths(resolveWaitServiceStateDir(options));
   return withCompletionEventStoreLock(options, async () => {
-    const read = await readWakeLedger(options);
-    const held = read.events.some(event => event.sessionId === input.sessionId && holdsWake(event));
+    const read = await readWakeLedger(options, new Set(input.eventIds));
+    const occupancy = wakeOccupancy(read.events);
     if (read.events.some(e => e.delivery.requestId === input.requestId)) {
       throw deliveryError("EVENT_NOT_DELIVERABLE", "Delivery request already exists");
     }
@@ -261,17 +275,18 @@ export async function claimCompletionEventDeliveries(
       if (event.sessionId !== input.sessionId) {
         throw deliveryError("EVENT_SESSION_MISMATCH", `Completion event ${eventId} belongs to a different session`);
       }
-      if (held || !isCompletionEventDeliverable(event, policy)) {
+      if (occupancy.blocks(event) || !isCompletionEventDeliverable(event, policy)) {
         throw deliveryError("EVENT_NOT_DELIVERABLE", `Completion event ${eventId} is not deliverable`);
       }
       await assertCompletionOwner(event);
       selected.push(event);
     }
+    if (!connected()) throw deliveryError("SERVICE_DISCONNECTED", "Extension closed before claim");
     // Persist overflow once, in the same write as the first claim. A receipt
     // may arrive after disconnect and must not absorb events added meanwhile.
     const ids = new Set(input.eventIds);
     const backlog = read.events.filter(e => e.sessionId === input.sessionId && !ids.has(e.eventId)
-      && isCompletionEventDeliverable(e, policy)).map(e => e.eventId);
+      && !occupancy.blocks(e) && isCompletionEventDeliverable(e, policy)).map(e => e.eventId);
     const attemptIso = new Date(policy.now).toISOString();
     const claimed: CompletionEvent[] = [];
     for (const event of selected) {
@@ -290,10 +305,11 @@ export async function claimCompletionEventDeliveries(
       if (!updated) throw deliveryError("EVENT_INVALID", "Updated completion event is invalid");
       try {
         await writeCompletionEventDocument(completionEventPath(paths, event.eventId), updated);
+        if (!connected()) throw deliveryError("SERVICE_DISCONNECTED", "Extension closed before authorization");
       } catch (error) {
         // No send can have occurred before the entire claim returns. Restore
         // even the failing file if its rename succeeded before chmod failed.
-        const persisted = await readCompletionEvents(options);
+        const persisted = await scanLedger(options, new Set(input.eventIds));
         const written = new Set(persisted.events.filter(row => row.delivery.requestId === input.requestId
           && row.delivery.attemptAt === attemptIso).map(row => row.eventId));
         const restores = selected.filter(row => written.has(row.eventId)).map(original =>
@@ -318,6 +334,13 @@ function nextDeliveryForReport(
   const current = event.delivery;
   const attempts = Math.max(1, current.attempts);
   const receiptIso = new Date(policy.now).toISOString();
+  // A late host identifier is new evidence, even for an acknowledged job.
+  // Never replace an existing operation or reopen a consumed one.
+  if (input.commandId && !current.commandId && holdsWake(event)
+    && (input.outcome === "unknown" || input.outcome === "accepted")
+    && (current.outcome === "accepted" || (current.outcome === "unknown" && input.outcome === "unknown"))) {
+    return { ...current, commandId: input.commandId };
+  }
   if (input.outcome === "accepted") {
     if (current.consumedAt && current.status !== "delivered") return undefined;
     if (current.status === "confirmed" && (!current.wakePending || current.outcome === "accepted")) return undefined;
@@ -331,11 +354,12 @@ function nextDeliveryForReport(
       return { ...current, inputId: current.inputId ?? input.inputId, commandId: current.commandId ?? input.commandId };
     }
     const inputId = input.inputId ?? current.inputId;
-    const commandId = input.commandId ?? current.commandId;
+    const commandId = current.commandId ?? input.commandId;
     return {
       status: current.status === "confirmed" ? "confirmed" : "delivered",
       wakePending: true,
       attempts,
+      coveredAt: current.coveredAt,
       ...(current.requestId !== undefined ? { requestId: current.requestId } : {}),
       ...(current.attemptAt !== undefined ? { attemptAt: current.attemptAt } : {}),
       ...(current.lastAttemptAt !== undefined ? { lastAttemptAt: current.lastAttemptAt } : {}),
@@ -401,8 +425,13 @@ export async function reportCompletionEventDelivery(
   const policy = resolvePolicy(options);
   const paths = waitServicePaths(resolveWaitServiceStateDir(options));
   return withCompletionEventStoreLock(options, async () => {
-    const read = await readCompletionEvents(options);
+    const read = await scanLedger(options);
     const matching = read.events.filter(event => event.delivery.requestId === input.requestId);
+    // On a partial scan preserve any visible watchable receipt, but do
+    // not infer absence or release a session from an incomplete waiting set.
+    if (read.issues.length && (!matching.length || !input.commandId || isRetryableDeliveryOutcome(input.outcome))) {
+      throw deliveryError("EVENT_UNREADABLE", "Incomplete ledger; retry this receipt");
+    }
     if (matching.length === 0) {
       throw deliveryError("DELIVERY_NOT_FOUND", `No delivery attempt matches request ${input.requestId}`);
     }
@@ -411,8 +440,11 @@ export async function reportCompletionEventDelivery(
         throw deliveryError("EVENT_SESSION_MISMATCH", `Delivery request ${input.requestId} belongs to a different session`);
       }
     }
-    if (input.outcome !== "accepted" && matching.some(isCompletionEventDeliveryUnresolved)) {
-      await refreshWaitingWindowsLocked(read.events, new Set([input.sessionId]), { ...options, now: policy.now });
+    const rejected = isRetryableDeliveryOutcome(input.outcome);
+    if ((rejected || !input.commandId) && matching.some(isCompletionEventDeliveryUnresolved)
+      && !matching.some(e => e.delivery.commandId)) {
+      await refreshWaitingWindowsLocked(read.events, new Set([input.sessionId]), { ...options, now: policy.now },
+        rejected ? input.requestId : undefined);
     }
     let updated = 0;
     for (const event of matching) {
@@ -429,7 +461,7 @@ export async function reportCompletionEventDelivery(
     }
     // Preserve available receipts during a partial scan. The terminal
     // operation can replay the snapshot once all files are readable.
-    if (input.outcome === "accepted" && !read.issues.some(issue => issue.code === "EVENT_UNREADABLE")) {
+    if (input.outcome === "accepted" && !read.issues.length) {
       await coverWakeBacklogLocked(read.events, matching, options);
     }
     return { matched: matching.length, updated, eventIds: matching.map(event => event.eventId) };
@@ -462,7 +494,9 @@ export async function markCompletionEventAttemptsUnknown(
   );
   const filter = eventIds !== undefined ? new Set(eventIds) : undefined;
   return withCompletionEventStoreLock(options, async () => {
-    const read = await readCompletionEvents(options);
+    const read = await scanLedger(options);
+    // Preserve the claim for a later complete scan and the receipt deadline.
+    if (read.issues.length) return { updated: 0, eventIds: [] };
     const unresolved = read.events.filter(event =>
       (!filter || filter.has(event.eventId)) && isCompletionEventDeliveryUnresolved(event));
     const releasing = new Set(unresolved.map(event => event.sessionId));
@@ -473,6 +507,7 @@ export async function markCompletionEventAttemptsUnknown(
       const nextDelivery: CompletionEventDelivery = {
         status: current.status === "confirmed" ? "confirmed" : "deferred",
         wakePending: true,
+        coveredAt: current.coveredAt,
         attempts: current.attempts,
         ...(current.requestId !== undefined ? { requestId: current.requestId } : {}),
         ...(current.attemptAt !== undefined ? { attemptAt: current.attemptAt } : {}),

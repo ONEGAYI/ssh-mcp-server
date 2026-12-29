@@ -177,6 +177,46 @@ it('observer shares one ledger scan across expiry and list; new registrations on
   assert.equal(restored.events.find(event => event.jobId === ids[1]).delivery.status, 'confirmed');
 });
 
+it('keeps scanning the inbox without rechecking cold events and their acks every second', async t => {
+  const { stateDir, eventPaths, ids, taskDir, sample, meta } = await fixture(t);
+  // Real long jobs remain registered in the inbox until they finish.
+  await writeTaskObservationRegistration(createTaskObservationRegistration({ ...meta, jobId: 'ongoing' }), { stateDir });
+  for (const path of eventPaths) {
+    const event = JSON.parse(await fs.readFile(path));
+    event.delivery = event.jobId === ids[0]
+      ? { status: 'deferred', attempts: 1, outcome: 'unknown', requestId: 'lost', wakePending: true }
+      : { status: 'deferred', attempts: 0, coveredAt: event.completedAt };
+    await fs.writeFile(path, JSON.stringify(event));
+  }
+  const engine = new TaskObservationEngine({
+    stateDir, inboxScanIntervalMs: 15,
+    sharedRuntime: async () => { throw new Error('offline fixture'); },
+  });
+  let inbox = 0;
+  const readdir = fs.readdir;
+  const mock = t.mock.method(fs, 'readdir', async (path, ...args) => {
+    if (path === engine.paths.inboxDir) inbox++;
+    return readdir(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await engine.start();
+    inbox = 0;
+    sample('startup + fixtures');
+    const deadline = Date.now() + 3000;
+    while (inbox < 3 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.ok(inbox >= 3);
+    const idle = sample('idle maintenance');
+    assert.equal(idle.eventStat + idle.ack + idle.scans, 0);
+    await fs.writeFile(join(taskDir(ids[0]), 'ack.json'), JSON.stringify({ jobId: ids[0], acknowledgedAt: 'now' }));
+    assert.equal((await engine.list()).events.find(e => e.jobId === ids[0]).delivery.status, 'confirmed');
+  } finally {
+    await engine.stop({ force: true });
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 it('service startup resolves an inbox burst against one live ledger, then sees cross-process replacements', async t => {
   const { engine, eventPaths, ids, meta, stateDir, sample } = await fixture(t);
   for (const jobId of ids.slice(0, 10)) {

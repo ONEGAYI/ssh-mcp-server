@@ -455,6 +455,44 @@ it('drain exits when inbox maintenance expires the last event before the window 
   });
 });
 
+for (const inFlight of [false, true]) {
+  it('review: damaged history preserves pending data but bounds the drain lease, inFlight=' + inFlight, async () => {
+    await withRoot('damaged-drain', async ({ root }) => {
+      const stateDir = join(root, 'service');
+      const clock = fakeClock();
+      let elapsed = 0;
+      const at = new Date(clock.now()).toISOString();
+      const delivery = inFlight
+        ? { status: 'pending', attempts: 1, requestId: 'attempt', wakePending: true, attemptAt: at }
+        : { status: 'pending', attempts: 0 };
+      const { path } = await writeCompletionEvent(createCompletionEvent({
+        eventId: 'a'.repeat(64), jobId: 'pending', workspaceId: 'alpha', sessionId: 'session',
+        profilePath: await writeWorkspace(root), commandPreview: 'echo', intent: 'test', state: 'exited',
+        createdAt: at, completedAt: at, delivery,
+      }), { stateDir });
+      const original = await readFile(path);
+      const corrupt = join(stateDir, 'events', 'b'.repeat(64) + '.json');
+      await writeFile(corrupt, '{');
+      const service = new WaitService({
+        stateDir, buildVersion: 'prior', processStartTime: 'test:damaged',
+        clock: { ...clock, now: () => clock.now() + elapsed },
+        observation: { inboxScanIntervalMs: 20 }, deliveryWindowMs: 2000, consumeTimeoutMs: 4000,
+      });
+      try {
+        await service.start();
+        await assert.rejects(ensureWaitService({ stateDir }), { code: 'SERVICE_VERSION_BUSY' });
+        elapsed = inFlight ? 3000 : 1000;
+        await realDelay(80);
+        assert.ok(await probeWaitServiceEndpoint(service.paths.endpoint, 100));
+        elapsed += 1500;
+        await waitUntil(async () => !(await probeWaitServiceEndpoint(service.paths.endpoint, 100)), 1500);
+        assert.deepEqual(await readFile(path), original);
+        assert.equal(await readFile(corrupt, 'utf8'), '{');
+      } finally { await service.stop({ force: true }); }
+    });
+  });
+}
+
 it('a draining version leaves late inbox registrations for the replacement service', async () => {
   await withRoot('version-handoff', async ({ root }) => {
     const profilePath = await writeWorkspace(root);

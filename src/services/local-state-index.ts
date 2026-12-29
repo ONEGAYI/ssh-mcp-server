@@ -27,6 +27,8 @@ async function version(path: string): Promise<string> {
 export class StateFileIndex<T> {
   private readonly entries = new Map<string, { version: string; value: T }>();
 
+  constructor(private readonly limit = 8192) {}
+
   retain(paths: string[]): void {
     const live = new Set(paths);
     for (const path of this.entries.keys()) if (!live.has(path)) this.entries.delete(path);
@@ -44,7 +46,7 @@ export class StateFileIndex<T> {
     this.entries.delete(path);
     const value = await load();
     // A rename racing the read must not associate new data with an old version.
-    if (this.entries.size < 8192 && stamp === await version(path).catch(() => undefined)) {
+    if (this.entries.size < this.limit && stamp === await version(path).catch(() => undefined)) {
       this.entries.set(path, { version: stamp, value });
     }
     return value;

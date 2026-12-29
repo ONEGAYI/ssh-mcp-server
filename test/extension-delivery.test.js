@@ -117,6 +117,7 @@ async function withService(options, run) {
     idleTimeoutMs: 600000,
     heartbeatIntervalMs: 600000,
     deliveryWindowMs: options.deliveryWindowMs ?? 5000,
+    consumeTimeoutMs: options.consumeTimeoutMs,
     maxDeliveryAttempts: options.maxDeliveryAttempts ?? 3,
     deliveryRetryBaseMs: options.deliveryRetryBaseMs ?? 30,
     deliveryRetryMaxMs: options.deliveryRetryMaxMs ?? 60,
@@ -173,6 +174,34 @@ it('delivers an accepted wake end-to-end, persists the attempt before send and s
       await new Promise(resolve => setTimeout(resolve, 80));
       assert.equal(calls.send.length, 1);
     } finally {
+      await engine.stop();
+    }
+  });
+});
+
+it('rings for a new result after a lost host response without restarting the extension', async () => {
+  await withService({ consumeTimeoutMs: 250 }, async ({ stateDir, prepare }) => {
+    const first = await writeEvent(stateDir, 'no-response');
+    await prepare(() => {});
+    let release;
+    const hung = new Promise(resolve => { release = resolve; });
+    const { ctx, calls } = createHost((input, n) => n === 1 ? hung : acceptedResult(input, 'cmd-new'));
+    const engine = new ExtensionWakeEngine(ctx, engineOptions(stateDir));
+    const delivery = async event => (await getCompletionEvent(event.eventId, { stateDir })).delivery;
+    try {
+      await engine.start();
+      await waitUntil(() => calls.send.length === 1);
+      const next = await writeEvent(stateDir, 'during-loss');
+      await waitUntil(async () => (await delivery(first)).outcome === 'unknown');
+      await waitUntil(async () => (await delivery(next)).commandId === 'cmd-new');
+      release(acceptedResult(calls.send[0], 'cmd-late'));
+      await waitUntil(async () => (await delivery(first)).commandId === 'cmd-late');
+      assert.equal((await delivery(next)).commandId, 'cmd-new');
+      assert.equal((await delivery(next)).requestId, calls.send[1].requestId);
+      assert.notEqual(calls.send[0].requestId, calls.send[1].requestId);
+      assert.equal(calls.send.length, 2);
+    } finally {
+      release({});
       await engine.stop();
     }
   });

@@ -119,6 +119,7 @@ async function withService(options, run) {
     clock,
   });
   try {
+    await options.beforeStart?.({ stateDir, clock });
     await service.start();
     await run({ root, stateDir, clock, service });
   } finally {
@@ -198,6 +199,324 @@ it('rolls back a partial batch claim when the second persistence fails before de
   });
 });
 
+it('review: reattaches a late unknown operation after timeout, including acknowledged rows', async () => {
+  await withService({ serviceOptions: { consumeTimeoutMs: 100 } }, async ({ stateDir, clock, service }) => {
+    const a = await makeEvent(stateDir, 'late-1', { clock });
+    const b = await makeEvent(stateDir, 'late-2', { clock });
+    const client = await connect(stateDir);
+    const batch = { sessionId: a.sessionId, requestId: 'late' };
+    const watch = { ...batch, commandId: 'queued' };
+    try {
+      await client.beginDelivery({ ...batch, eventIds: [a.eventId, b.eventId] });
+      clock.nowMs += 101;
+      await service.list();
+      await markCompletionEventConfirmed(b.eventId, {}, { stateDir });
+      const receipt = { ...watch, outcome: 'unknown' };
+      assert.equal((await client.reportDelivery(receipt)).updated, 2);
+      assert.equal((await client.reportDelivery(receipt)).updated, 0);
+      const later = await makeEvent(stateDir, 'later', { clock });
+      assert.deepEqual(await client.listDeliverableEvents(), { events: [], watches: [watch] });
+      assert.equal((await getCompletionEvent(b.eventId, { stateDir })).delivery.status, 'confirmed');
+      await client.wakeProgress({ ...watch, status: 'completed' });
+      assert.equal((await client.reportDelivery(receipt)).updated, 0);
+      assert.deepEqual((await client.listDeliverableEvents()).events.map(e => e.jobId), [later.jobId]);
+    } finally { client.close(); }
+  });
+});
+
+it('review: a legacy confirmed host operation is still watchable without wakePending', async () => {
+  await withService({}, async ({ stateDir, clock }) => {
+    const watch = { sessionId: 'sess-1', requestId: 'old', commandId: 'op' };
+    const { requestId, commandId } = watch;
+    await makeEvent(stateDir, 'old', { clock, delivery: { status: 'confirmed', outcome: 'accepted',
+      attempts: 1, requestId, commandId, queuedAt: iso(clock.now()) } });
+    await makeEvent(stateDir, 'new', { clock });
+    const client = await connect(stateDir);
+    try {
+      assert.deepEqual(await client.listDeliverableEvents(), { events: [], watches: [watch] });
+      await client.wakeProgress({ ...watch, status: 'completed' });
+      assert.deepEqual((await client.listDeliverableEvents()).events.map(e => e.jobId), ['new']);
+    } finally { client.close(); }
+  });
+});
+
+async function unreadableOnce(t, stateDir, event, run) {
+  const stat = fs.stat;
+  let failed = false;
+  const mock = t.mock.method(fs, 'stat', async (path, ...args) => {
+    if (!failed && path === join(stateDir, 'events', event.eventId + '.json')) {
+      failed = true;
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    }
+    return stat(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try { await run(); assert.ok(failed); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+}
+
+it('review: a transiently unreadable claim cannot discard its only queued receipt', async t => {
+  await withService({}, async ({ stateDir, clock }) => {
+    const first = await makeEvent(stateDir, 'a', { clock });
+    const client = await connect(stateDir);
+    const batch = { sessionId: first.sessionId, requestId: 'busy' };
+    const watch = { ...batch, commandId: 'op' };
+    const report = { ...watch, outcome: 'accepted' };
+    try {
+      await client.beginDelivery({ ...batch, eventIds: [first.eventId] });
+      await unreadableOnce(t, stateDir, first, () => assert.rejects(client.reportDelivery(report), { code: 'EVENT_UNREADABLE' }));
+      await makeEvent(stateDir, 'b', { clock });
+      await client.reportDelivery(report);
+      assert.deepEqual(await client.listDeliverableEvents(), { events: [], watches: [watch] });
+    } finally { client.close(); }
+  });
+});
+
+for (const mode of ['input-only', 'timeout-write-fault', 'missing-anchor', 'missing-retry']) {
+  it('review: preserves independent retry across ' + mode, async t => {
+    await withService({ serviceOptions: { consumeTimeoutMs: 90000 } }, async ({ stateDir, clock, service }) => {
+      const first = await makeEvent(stateDir, 'first', { clock });
+      const waiting = await makeEvent(stateDir, 'waiting', { clock, delivery: {
+        status: 'pending', attempts: 1, outcome: 'rejected', nextAttemptAt: iso(clock.now() + 1000),
+      } });
+      const client = await connect(stateDir);
+      const batch = { sessionId: first.sessionId, requestId: 'slow' };
+      try {
+        await client.beginDelivery({ ...batch, eventIds: [first.eventId] });
+        if (mode === 'input-only') {
+          clock.nowMs += 61000;
+          await client.reportDelivery({ ...batch, outcome: 'accepted', inputId: 'input' });
+        } else if (mode.startsWith('missing')) {
+          clock.nowMs += 90000;
+          await unreadableOnce(t, stateDir, mode === 'missing-anchor' ? first : waiting, () => service.list());
+        } else {
+          clock.nowMs += 90000;
+          await failEventWrite(t, stateDir, waiting, () => service.list());
+        }
+        await service.list();
+        assert.deepEqual((await client.listDeliverableEvents()).events.map(e => e.jobId), ['waiting']);
+      } finally { client.close(); }
+    });
+  });
+}
+
+it('review: lost overflow does not pin drain or get rewritten when a later bell finishes', async () => {
+  await withService({}, async ({ stateDir, clock, service }) => {
+    const first = await makeEvent(stateDir, 'first', { clock });
+    const old = await makeEvent(stateDir, 'old-overflow', { clock });
+    const client = await connect(stateDir);
+    const batch = { sessionId: first.sessionId, requestId: 'old' };
+    const now = { sessionId: first.sessionId, requestId: 'now' };
+    try {
+      await client.beginDelivery({ ...batch, eventIds: [first.eventId] });
+      await client.reportDelivery({ ...batch, outcome: 'unknown' });
+      assert.equal(service.status.pendingEvents, 0);
+      const fresh = await makeEvent(stateDir, 'new', { clock });
+      await client.beginDelivery({ ...now, eventIds: [fresh.eventId] });
+      await client.reportDelivery({ ...now, outcome: 'accepted', commandId: 'op' });
+      await client.wakeProgress({ ...now, commandId: 'op', status: 'completed' });
+      assert.equal((await getCompletionEvent(old.eventId, { stateDir })).delivery.windowStartedAt, undefined);
+      assert.deepEqual((await client.listDeliverableEvents()).events, []);
+    } finally { client.close(); }
+  });
+});
+
+it('review: retains the snapshot while a temporarily damaged overflow file is missing from a receipt scan', async () => {
+  await withService({}, async ({ stateDir, clock }) => {
+    const first = await makeEvent(stateDir, 'first', { clock });
+    const old = await makeEvent(stateDir, 'old-overflow', { clock });
+    const path = join(stateDir, 'events', old.eventId + '.json');
+    const client = await connect(stateDir);
+    const batch = { sessionId: first.sessionId, requestId: 'old' };
+    try {
+      await client.beginDelivery({ ...batch, eventIds: [first.eventId] });
+      await fs.writeFile(path, '{');
+      await client.reportDelivery({ ...batch, outcome: 'accepted', commandId: 'op' });
+      await fs.writeFile(path, JSON.stringify(old));
+      await client.wakeProgress({ ...batch, commandId: 'op', status: 'completed' });
+      assert.deepEqual((await client.listDeliverableEvents()).events, []);
+      assert.ok((await getCompletionEvent(old.eventId, { stateDir })).delivery.coveredAt);
+    } finally { client.close(); }
+  });
+});
+
+it('review: a disconnect during persistence before authorization restores the unsent claim', async t => {
+  await withService({}, async ({ stateDir, clock }) => {
+    const first = await makeEvent(stateDir, 'first', { clock });
+    const a = await connect(stateDir);
+    const b = await connect(stateDir);
+    const claim = { sessionId: first.sessionId, requestId: 'cut', eventIds: [first.eventId] };
+    await a.beginDelivery({ ...claim, phase: 'reserve' });
+    const rename = fs.rename;
+    let cut = false, finished = false;
+    const mock = t.mock.method(fs, 'rename', async (from, to) => {
+      if (!cut && to === join(stateDir, 'events', first.eventId + '.json')) {
+        cut = true;
+        a.close();
+        await new Promise(resolve => setTimeout(resolve, 30));
+        await rename(from, to);
+        finished = true;
+        return;
+      }
+      return rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(a.beginDelivery({ ...claim, phase: 'send' }));
+      await waitUntil(() => finished);
+      await b.beginDelivery({ ...claim, requestId: 'safe' });
+      assert.equal((await getCompletionEvent(first.eventId, { stateDir })).delivery.attempts, 1);
+    } finally {
+      mock.mock.restore(); syncBuiltinESMExports();
+      a.close(); b.close();
+    }
+  });
+});
+
+it('polls an active wake index and rechecks locked claims without rereading cold history', async t => {
+  const count = Number(process.env.SSH_MCP_TEST_WAKE_HISTORY ?? 96);
+  assert.ok(Number.isSafeInteger(count) && count > 0 && count <= 20000);
+  const start = performance.now();
+  await withService({
+    serviceOptions: { inboxScanIntervalMs: 60000 },
+    beforeStart: async ({ stateDir, clock }) => {
+      const template = await makeEvent(stateDir, 'done', { clock, delivery: { status: 'confirmed', attempts: 0 } });
+      for (let i = 0; i < count - 1; i += 16) {
+        const writes = [];
+        for (let n = i; n < Math.min(count - 1, i + 16); n++) {
+          const eventId = eventIdFor('history-' + n);
+          const delivery = n % 3 ? template.delivery : { status: 'deferred', attempts: 0, coveredAt: iso(clock.now()) };
+          writes.push(fs.writeFile(join(stateDir, 'events', eventId + '.json'),
+            JSON.stringify({ ...template, jobId: 'history-' + n, eventId, delivery })));
+        }
+        await Promise.all(writes);
+      }
+    },
+  }, async ({ stateDir, clock }) => {
+    const client = await connect(stateDir);
+    const dir = join(stateDir, 'events');
+    const counts = { readFile: 0, stat: 0, readdir: 0 };
+    const mocks = Object.keys(counts).map(key => {
+      const original = fs[key];
+      return t.mock.method(fs, key, async (path, ...args) => {
+        if (typeof path === 'string' && (key === 'readdir' ? path === dir : path.startsWith(dir) && path.endsWith('.json'))) counts[key]++;
+        return original(path, ...args);
+      });
+    });
+    syncBuiltinESMExports();
+    const sample = (label, since) => {
+      const result = { ...counts };
+      t.diagnostic(JSON.stringify({ label, count, ms: Math.round(performance.now() - since), ...result }));
+      counts.readFile = counts.stat = counts.readdir = 0;
+      return result;
+    };
+    try {
+      t.diagnostic(JSON.stringify({ label: 'fixture + startup', count, ms: Math.round(performance.now() - start) }));
+      const first = performance.now();
+      assert.deepEqual((await client.listDeliverableEvents()).events, []);
+      sample('first poll', first);
+      const idle = performance.now();
+      for (let n = 0; n < 3; n++) assert.deepEqual((await client.listDeliverableEvents()).events, []);
+      assert.deepEqual(sample('3 idle polls', idle), { readFile: 0, stat: 0, readdir: 0 });
+      const event = await makeEvent(stateDir, 'new-event', { clock });
+      const { sessionId, eventId } = event;
+      const active = performance.now();
+      assert.deepEqual((await client.listDeliverableEvents()).events.map(e => e.jobId), ['new-event']);
+      const request = { sessionId, requestId: 'active' };
+      const claim = { ...request, eventIds: [eventId] };
+      await client.beginDelivery({ ...claim, phase: 'reserve' });
+      await client.beginDelivery({ ...claim, phase: 'send' });
+      assert.ok(sample('discover + reserve + send', active).readFile < 10);
+      const report = performance.now();
+      await client.reportDelivery({ ...request, outcome: 'accepted', commandId: 'host' });
+      assert.deepEqual((await client.listDeliverableEvents()).watches, [{ ...request, commandId: 'host' }]);
+      await client.wakeProgress({ ...request, commandId: 'host', status: 'completed' });
+      assert.ok(sample('receipt + finish', report).readFile < 10);
+      const next = await makeEvent(stateDir, 'next', { clock });
+      const race = { sessionId, requestId: 'race', eventIds: [next.eventId] };
+      await client.beginDelivery({ ...race, phase: 'reserve' });
+      const path = join(dir, eventIdFor('history-0') + '.json');
+      const previous = JSON.parse(await fs.readFile(path, 'utf8'));
+      await fs.writeFile(path + '.tmp', JSON.stringify({ ...previous, delivery: {
+        status: 'delivered', attempts: 1, commandId: 'external', requestId: 'outside', outcome: 'accepted',
+      } }));
+      await fs.rename(path + '.tmp', path);
+      await assert.rejects(client.beginDelivery({ ...race, phase: 'send' }), { code: 'EVENT_NOT_DELIVERABLE' });
+      assert.equal((await client.listDeliverableEvents()).watches[0].commandId, 'external');
+    } finally {
+      for (const mock of mocks) mock.mock.restore();
+      syncBuiltinESMExports();
+      client.close();
+    }
+  });
+});
+
+it('pre-send reservations expire or disconnect without recording a send; only their owner can commit', async () => {
+  await withService({}, async ({ stateDir, clock }) => {
+    const event = await makeEvent(stateDir, 'preflight', { clock });
+    const a = await connect(stateDir);
+    const b = await connect(stateDir);
+    const claim = { sessionId: event.sessionId, requestId: 'reserve-1', eventIds: [event.eventId] };
+    try {
+      await a.beginDelivery({ ...claim, phase: 'reserve' });
+      assert.equal((await getCompletionEvent(event.eventId, { stateDir })).delivery.attempts, 0);
+      await assert.rejects(b.beginDelivery({ ...claim, phase: 'send' }), { code: 'EVENT_NOT_DELIVERABLE' });
+      await assert.rejects(b.beginDelivery({ ...claim, requestId: 'race' }), { code: 'EVENT_NOT_DELIVERABLE' });
+      await clock.advance(15000);
+      await assert.rejects(a.beginDelivery({ ...claim, phase: 'send' }), { code: 'EVENT_NOT_DELIVERABLE' });
+      await a.beginDelivery({ ...claim, phase: 'reserve' });
+      a.close();
+      await waitUntil(async () => (await b.listDeliverableEvents()).events.some(e => e.eventId === event.eventId));
+      const next = { ...claim, requestId: 'reserve-2' };
+      await b.beginDelivery({ ...next, phase: 'reserve' });
+      await assert.rejects(b.beginDelivery({ ...next, eventIds: [eventIdFor('other')], phase: 'send' }),
+        { code: 'EVENT_NOT_DELIVERABLE' });
+      await b.beginDelivery({ ...next, phase: 'send' });
+      assert.equal((await getCompletionEvent(event.eventId, { stateDir })).delivery.attempts, 1);
+      await assert.rejects(b.beginDelivery({ ...next, phase: 'send' }), { code: 'EVENT_NOT_DELIVERABLE' });
+      await assert.rejects(b.request('beginDelivery', { ...next, phase: 'wrong' }), { code: 'SERVICE_INVALID_PARAMS' });
+    } finally { a.close(); b.close(); }
+  });
+});
+
+it('recovers new wakes after restart without replaying an old untrackable batch or its overflow', async () => {
+  await withService({}, async ({ stateDir, clock, service }) => {
+    const old = [];
+    for (let i = 0; i < 48; i++) old.push(await makeEvent(stateDir, 'old-' + i, { clock }));
+    const overflow = await makeEvent(stateDir, 'old-overflow', { clock });
+    const a = await connect(stateDir);
+    const sessionId = old[0].sessionId;
+    await a.beginDelivery({ sessionId, requestId: 'lost', eventIds: old.map(e => e.eventId) });
+    a.close();
+    await waitUntil(async () => (await getCompletionEvent(old.at(-1).eventId, { stateDir })).delivery.outcome === 'unknown');
+    const hook = await connect(stateDir, 'hook');
+    try { await hook.promptCovered(sessionId, old.slice(0, 46).map(e => e.eventId)); }
+    finally { hook.close(); }
+    await markCompletionEventConfirmed(old[46].eventId, {}, { stateDir });
+    await service.stop({ force: true });
+    clock.nowMs += 86400000;
+    const next = await makeEvent(stateDir, 'new-day', { clock });
+    const restarted = new WaitService({ stateDir, clock, processStartTime: 'test:2' });
+    await restarted.start();
+    try {
+      const b = await connect(stateDir);
+      try {
+        const { events, watches } = await b.listDeliverableEvents();
+        assert.deepEqual(watches, []);
+        assert.deepEqual(events.map(e => e.jobId), [next.jobId]);
+        await assert.rejects(b.beginDelivery({ sessionId, requestId: 'stale', eventIds: [overflow.eventId] }),
+          { code: 'EVENT_NOT_DELIVERABLE' });
+        await b.beginDelivery({ sessionId, requestId: 'today', eventIds: [next.eventId] });
+        const history = (await readCompletionEvents({ stateDir })).events.filter(e => e.jobId.startsWith('old-') && e.jobId !== 'old-overflow');
+        assert.equal(history.length, 48);
+        assert.ok(history.every(e => e.delivery.outcome === 'unknown' && !e.delivery.consumedAt && e.delivery.attempts === 1));
+        assert.equal(history.filter(e => e.delivery.status === 'confirmed').length, 1);
+        assert.equal(history.filter(e => e.delivery.coveredAt).length, 46);
+      } finally { b.close(); }
+    } finally { await restarted.stop({ force: true }); }
+  });
+});
+
 it('keeps a catch-up send exclusive even when its original window expires before the receipt', async () => {
   await withService({}, async ({ stateDir, clock, service }) => {
     const first = await makeEvent(stateDir, 'offline-first', { clock, now: BASE_TIME - 120000 });
@@ -222,7 +541,7 @@ it('keeps a catch-up send exclusive even when its original window expires before
   });
 });
 
-it('holds retries during a slow send, does not release on a lost receipt and bounds pending work', async () => {
+it('a lost receipt restores the retry window of work not in its snapshot without resending the old batch', async () => {
   await withService({ serviceOptions: { consumeTimeoutMs: 90000 } }, async ({ stateDir, clock, service }) => {
     const first = await makeEvent(stateDir, 'slow-send', { clock });
     const waiting = await makeEvent(stateDir, 'retry-after-send', { clock, delivery: {
@@ -244,7 +563,8 @@ it('holds retries during a slow send, does not release on a lost receipt and bou
       assert.equal(timedOut.outcome, 'unknown');
       assert.equal(timedOut.status, 'deferred');
       const { events } = await extension.listDeliverableEvents();
-      assert.deepEqual(events, []);
+      assert.deepEqual(events.map(e => e.jobId), [waiting.jobId]);
+      assert.equal((await getCompletionEvent(waiting.eventId, { stateDir })).delivery.windowStartedAt, iso(clock.now()));
       assert.equal(timedOut.wakePending, true);
       await extension.reportDelivery({ ...batch, outcome: 'rejected' });
       assert.equal((await getCompletionEvent(first.eventId, { stateDir })).delivery.outcome, 'unknown');
@@ -260,6 +580,11 @@ it('restores waiting retries when a slow send fails or its extension disconnects
       const retry = await makeEvent(stateDir, 'retry-' + mode, { clock, sessionId, delivery: {
         status: 'pending', attempts: 1, requestId: 'old-' + mode, outcome: 'rejected',
       } });
+      // The already due retry is in the claim snapshot; this one is not.
+      const independent = await makeEvent(stateDir, 'independent-' + mode, { clock, sessionId, delivery: {
+        status: 'pending', attempts: 1, requestId: 'backoff-' + mode, outcome: 'rejected',
+        nextAttemptAt: iso(clock.now() + 1000),
+      } });
       const client = await connect(stateDir);
       try {
         await client.beginDelivery({ sessionId, requestId: mode, eventIds: [first.eventId] });
@@ -273,7 +598,15 @@ it('restores waiting retries when a slow send fails or its extension disconnects
         await service.list();
         const stored = (await getCompletionEvent(retry.eventId, { stateDir })).delivery;
         assert.equal(stored.status, 'pending', mode);
-        assert.equal(stored.windowStartedAt, iso(clock.now()), mode);
+        assert.equal(stored.windowStartedAt, mode === 'disconnect' ? undefined : iso(clock.now()), mode);
+        const other = (await getCompletionEvent(independent.eventId, { stateDir })).delivery;
+        assert.equal(other.windowStartedAt, iso(clock.now()), mode);
+        const observer = await connect(stateDir);
+        try {
+          const ids = (await observer.listDeliverableEvents()).events.filter(e => e.sessionId === sessionId).map(e => e.eventId);
+          assert.ok(ids.includes(independent.eventId));
+          assert.equal(ids.includes(retry.eventId), mode === 'rejected');
+        } finally { observer.close(); }
         assert.equal(stored.attempts, 1);
       } finally { client.close(); }
     }
@@ -643,7 +976,7 @@ it('one accepted bell covers the accumulated backlog beyond a single IPC batch, 
   });
 });
 
-it('an interrupted or failed bell leaves accumulated work for prompt recovery instead of immediately ringing', async () => {
+it('a failed or interrupted operation does not cover events outside its original snapshot', async () => {
   await withService({}, async ({ stateDir, clock }) => {
     const client = await connect(stateDir);
     try {
@@ -657,11 +990,11 @@ it('an interrupted or failed bell leaves accumulated work for prompt recovery in
         const later = await makeEvent(stateDir, 'waiting-' + status, { sessionId, clock });
         await client.wakeProgress({ ...wake, status });
         const backlog = await getCompletionEvent(later.eventId, { stateDir });
-        assert.ok(backlog.delivery.coveredAt);
+        assert.equal(backlog.delivery.coveredAt, undefined);
         assert.notEqual(backlog.delivery.status, 'confirmed');
         const fresh = await makeEvent(stateDir, 'fresh-' + status, { sessionId, clock });
         const { events } = await client.listDeliverableEvents();
-        assert.deepEqual(events.filter(e => e.sessionId === sessionId).map(e => e.jobId), [fresh.jobId]);
+        assert.deepEqual(events.filter(e => e.sessionId === sessionId).map(e => e.jobId).sort(), [fresh.jobId, later.jobId]);
       }
     } finally { client.close(); }
   });
@@ -883,7 +1216,7 @@ it('does not blindly resend for untrackable legacy receipts and can still exit',
     const extension = await connect(stateDir);
     try {
       await service.list();
-      assert.deepEqual((await extension.listDeliverableEvents()).events, []);
+      assert.deepEqual((await extension.listDeliverableEvents()).events.map(e => e.jobId), [waiting.jobId]);
     } finally { extension.close(); }
     await clock.advance(300000);
     await waitUntil(async () => service.status.pendingEvents === 0);

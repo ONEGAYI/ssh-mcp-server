@@ -247,6 +247,9 @@ export class WaitService {
     retryMaxMs: number;
   };
   private readonly deliveryOwners = new Map<string, { connection: ConnectionSession; requestId: string }>();
+  private readonly wakeReservations = new Map<string, {
+    connection: ConnectionSession; claim: WaitServiceDeliveryClaimParams; expires: number;
+  }>();
   private readonly processStartTimeOverride?: string;
   private readonly processStartTimeQuery: ProcessStartTimeQuery;
   private readonly server: Server;
@@ -1764,6 +1767,7 @@ export class WaitService {
   private deliveryOptions(now: number = this.clock.now()): DeliveryPolicyOptions {
     return {
       stateDir: this.paths.stateDir,
+      ledgerIndex: this.observer.ledgerIndex,
       now,
       deliveryWindowMs: this.deliveryPolicy.deliveryWindowMs,
       consumeTimeoutMs: this.observer.consumeTimeoutMs,
@@ -1773,8 +1777,16 @@ export class WaitService {
     };
   }
 
+  private expireReservations(): void {
+    const now = this.clock.now();
+    for (const [id, reservation] of this.wakeReservations) {
+      if (reservation.connection.closed || reservation.expires <= now) this.wakeReservations.delete(id);
+    }
+  }
+
   private async handleListDeliverableEvents(session: ConnectionSession): Promise<WaitServiceDeliverableEventsResult> {
     const { events: pending, watches: all } = await listWakeWork(this.deliveryOptions());
+    this.expireReservations();
     const startWatch = session.watchOffset ?? 0;
     const watches = Array.from({ length: Math.min(4, all.length) }, (_, i) => all[(startWatch + i) % all.length]);
     session.watchOffset = all.length ? (startWatch + watches.length) % all.length : 0;
@@ -1785,6 +1797,7 @@ export class WaitService {
     let remaining = WAIT_SERVICE_MAX_LINE_BYTES - 1024 - Buffer.byteLength(JSON.stringify(watches));
     for (let i = 0; i < pending.length; i++) {
       const event = pending[(start + i) % pending.length];
+      if (this.wakeReservations.has(event.sessionId)) continue;
       const summary = summarizeCompletionEvent(event);
       const bytes = Buffer.byteLength(JSON.stringify(summary)) + 1;
       if (bytes > remaining) {
@@ -1801,23 +1814,43 @@ export class WaitService {
     session: ConnectionSession,
     claim: WaitServiceDeliveryClaimParams,
   ): Promise<WaitServiceDeliveryClaimResult> {
+    this.expireReservations();
+    const { sessionId, requestId, eventIds: ids, phase } = claim;
+    const current = this.wakeReservations.get(sessionId);
+    if (phase === "send") {
+      if (!current || current.connection !== session || current.claim.requestId !== requestId
+        || ids.length !== current.claim.eventIds.length || ids.some((id, i) => current.claim.eventIds[i] !== id)) {
+        throw new WaitServiceError("EVENT_NOT_DELIVERABLE", "Wake reservation expired or mismatched");
+      }
+      this.wakeReservations.delete(sessionId);
+    } else if (current) {
+      throw new WaitServiceError("EVENT_NOT_DELIVERABLE", "Wake already reserved");
+    }
+    if (phase === "reserve") {
+      // No attempt is durable yet. A slow preflight, disconnect or service
+      // restart can safely abandon it. Final authorization rechecks the store.
+      const { events } = await listWakeWork(this.deliveryOptions());
+      const available = new Set(events.filter(e => e.sessionId === sessionId).map(e => e.eventId));
+      this.expireReservations();
+      if (session.closed || session.socket.destroyed || this.wakeReservations.has(sessionId)
+        || ids.some(id => !available.has(id))) {
+        throw new WaitServiceError("EVENT_NOT_DELIVERABLE", "Wake no longer available");
+      }
+      this.wakeReservations.set(sessionId, { connection: session, claim, expires: this.clock.now() + 10000 });
+      return { requestId, sessionId, eventIds: ids };
+    }
     await this.observer.syncClaimAcknowledgements(claim.sessionId, claim.eventIds);
-    const claimed = await claimCompletionEventDeliveries(claim, this.deliveryOptions());
+    const connected = () => !session.closed && !session.socket.destroyed;
+    if (!connected()) throw new WaitServiceError("SERVICE_DISCONNECTED", "Extension closed before claim");
+    const claimed = await claimCompletionEventDeliveries(claim, this.deliveryOptions(), connected);
+    // No asynchronous reload between durable authorization and the reply.
+    // From this point a disconnect may mean the host already has the input.
     this.touchActivity();
     const eventIds = claimed.map(event => event.eventId);
-    if (session.closed || session.socket.destroyed) {
-      // The connection dropped while the attempt was being persisted; reconcile immediately
-      // so the ledger records an unreported attempt instead of an invisible in-flight claim.
-      await this.reconcileDeliveryAttempts(
-        eventIds,
-        "Extension connection closed before the delivery result was reported; recovery required",
-      );
-    } else {
-      for (const eventId of eventIds) {
-        this.deliveryOwners.set(eventId, { connection: session, requestId: claim.requestId });
-      }
+    for (const eventId of eventIds) {
+      this.deliveryOwners.set(eventId, { connection: session, requestId: claim.requestId });
     }
-    await this.observer.reloadLedger();
+    this.observer.recordClaim(claimed);
     this.notifyWorkChanged();
     return { requestId: claim.requestId, sessionId: claim.sessionId, eventIds };
   }
@@ -1858,6 +1891,7 @@ export class WaitService {
   }
 
   private async releaseDeliveryOwners(session: ConnectionSession): Promise<void> {
+    this.expireReservations();
     const eventIds: string[] = [];
     for (const [eventId, owner] of this.deliveryOwners) {
       if (owner.connection === session) {

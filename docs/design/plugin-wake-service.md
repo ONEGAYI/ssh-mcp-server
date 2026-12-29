@@ -170,7 +170,7 @@ CLI ssh-mcp-job
 1. MCP `remote_bash` 或 CLI `run`/`start` 完成远端 `task_register` + `task_start` 并写本机任务记录后，向 `~/.ssh-mcp-agent/service/inbox/` 写一个任务观察登记（含绑定 profile 路径、`workspaceId`、`bindingName`（若有）、`sessionId`、`jobId`、`intent`、创建时间、稳定登记 id）；若服务正在运行，在同一操作中经 IPC 注册（失败或服务忙时依赖 inbox 持久文件并返回可观察 warning/状态）。
 2. 插件 hook 或 CLI `ensure` 拉起服务；服务读取 inbox（每 1 秒扫描），按绑定加载配置并与既有 `TaskService`/远端执行器交互，轮询任务状态与输出偏移（复用现有 `TaskService.wait` 逻辑）；连接失败按 500ms–8s 指数退避。
 3. 任务到达终态后，服务写本地完成记录与完成事件（含 schemaVersion、稳定 64 位十六进制 `eventId`、`jobId`、`workspaceId`、`binding`、`sessionId`、`intent`、最多 200 字符命令预览、状态、退出码/原因、耗时、完成时间、输出与 ack 提示），更新唤醒账本为 `pending`。事件按稳定 `eventId` 幂等，不重复生成。`eventId` 沿用 `TaskService.status()` 的派生 `sha256(JSON.stringify([workspaceId, jobId, state, completedAt]))`；其中派生首项历史上标记为 `workspaceId`，实际是绑定本地身份 `WorkspaceConfig.identity` 而非 profile 的 `workspaceId`，规则保持不变以兼容既有事件。
-4. 扩展进程轮询服务可投递事件，服务将可投递事件按会话分组；扩展按 2 秒短窗合并并确认空闲后调用 `sessions.sendToSession`，投递前持久化尝试（`requestId`/`attemptAt`），接受后写 `delivered`（含 `inputId`/`commandId` 回执标识和 `queuedAt` 或 `startedAt`），同会话后续事件等待上一批释放，可重试拒绝按有界退避（1s–30s）重试，最多 5 次；未知结果/未回报尝试转为待恢复且不自动重发。
+4. 扩展进程轮询服务可投递事件，服务将可投递事件按会话分组；扩展按 2 秒短窗合并并确认空闲后调用 `sessions.sendToSession`，先做连接内预留，投递前持久化尝试（`requestId`/`attemptAt`），接受后写 `delivered`（含 `inputId`/`commandId` 回执标识和 `queuedAt` 或 `startedAt`），等待回执或跟踪具体宿主操作时，暂缓同会话后续事件，可重试拒绝按有界退避（1s–30s）重试，最多 5 次；无法追踪的旧批次不重发，也不阻止新批次。
 5. 等待上一批消费时暂停计时，释放后重开 5 分钟投递窗口。若窗口内无法送达（扩展未授权、会话不可达、会话已删除等），保留在账本并转为 `deferred` 待恢复；不阻止服务空闲退出，不向其他会话转发；下一次 `UserPromptSubmit` 或 `remote_pending` 读取账本并注入未确认结果。
 6. 任务终态后的 `remote_ack` 仍由现有工具/CLI 完成；只有 ack 后才从待处理语义中移除并确认事件，避免“只打印结果不等于已处理”。任务在完成事件可投递前已被 ack 时抑制/确认对应唤醒事件。
 7. 传输不写入上述完成事件账本：服务托管传输驱动并更新传输记录与 `transfers/` 登记，由传输工具/CLI 与恢复提示完成结果读取与确认；扩展不会因传输完成被唤醒。
@@ -233,9 +233,9 @@ CLI ssh-mcp-job
 
 ### 6.2 唤醒消息
 
-- 默认合并 2 秒，`readSession` 确认空闲后再持锁认领。通过 `sessions.sendToSession` 发送固定短提示，引导按原编号查询，不含任务明细。用 `waitSessions` 跟踪具体操作；等待审批、排队或无法确认时不再发。只采信对应操作终态，不根据 Stop、任务确认或超时放行。
+- 默认合并 2 秒，`readSession` 确认空闲后再持锁认领。通过 `sessions.sendToSession` 发送固定短提示，引导按原编号查询，不含任务明细。用 `waitSessions` 跟踪具体操作；仍在排队、执行、等待审批或有明确操作编号待核实时，暂不发送新提醒。只采信对应操作终态，不根据 Stop、任务确认或超时放行。
 - 全局 Prompt 钩子在 `additionalContext` 合并结果，优先失败，跨绑定共用 10 条、8 KiB 上限。服务按本次快照抑制多余提醒，处理结果后仍需 `remote_ack`。详见[唯一主动唤醒](wake-single-flight.md)。
-- 投递回执只表示 Host 接受提交；扩展/服务记录接受的 `inputId`/`commandId` 或投递状态用于幂等去重；状态未知时不重复自动重发（沿用宿主 `accepted`/`unknown` 纪律），记为待确认由恢复路径处理。投递前先在服务账本持久化本次尝试，等待回执期间同会话不能再次认领。崩溃、断线或自认领起 5 分钟仍无回执的尝试，转为待恢复且不自动重发。
+- 投递回执只表示 Host 接受提交；扩展/服务记录接受的 `inputId`/`commandId` 或投递状态用于幂等去重；状态未知时不重复自动重发（沿用宿主 `accepted`/`unknown` 纪律），记为待确认由恢复路径处理。投递前先在服务账本持久化本次尝试，等待回执期间同会话不能再次认领。崩溃、断线或自认领起 5 分钟仍无回执的尝试，转为待恢复且不自动重发。 若该请求没有可跟踪的宿主操作编号，只保留本次快照去重，不再占用整个会话。
 - 可重试结果（`rejected`/`not-granted`/`forbidden`/`unavailable`）按有界退避重试（默认最多 5 次，1s–30s），超过 5 分钟窗口或次数上限转 `deferred`；会话已删除、已归档或不可达不自动改投其他会话；下一次用户继续原会话时由恢复 hook 提示。
 - 扩展冷会话唤醒（对已去激活/未驻留会话）在真实 ZCode 4.2.1 上尚未验证（见 §12 与验收清单），票据中列为实测验收门槛。
 

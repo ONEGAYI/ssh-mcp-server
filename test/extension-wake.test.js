@@ -100,6 +100,10 @@ function createFakeService(timeline = []) {
     async wakeProgress(input) { state.calls.push({ method: 'wakeProgress', ...input }); },
     async beginDelivery(input) {
       state.calls.push({ method: 'beginDelivery', ...input });
+      if (input.phase === 'reserve') {
+        timeline.push(`reserve:${input.requestId}`);
+        return input;
+      }
       timeline.push(`begin:${input.requestId}`);
       if (state.beginError) throw state.beginError;
       state.claimed.push({ sessionId: input.sessionId, requestId: input.requestId, eventIds: [...input.eventIds] });
@@ -210,31 +214,163 @@ it('never sends when session is busy, archived, unreadable, ambiguous or missing
   } finally { await engine.stop(); }
 });
 
-it('keeps a slow host receipt reportable when another poll hits an unreadable ledger', async () => {
+for (const failure of ['disconnect', 'write-fault']) {
+  it('review: replays only the receipt on ' + failure, async () => {
+    const clock = new ManualClock();
+    const first = createFakeService();
+    const second = createFakeService();
+    let resolveHost;
+    const { ctx, calls } = createFakeContext([], { sendImpl: () => new Promise(resolve => { resolveHost = resolve; }) });
+    first.state.visible = [summaryEvent('one')];
+    let current = first;
+    const engine = makeEngine(ctx, first, clock, { clientFactory: async () => current.client });
+    try {
+      await engine.start();
+      await clock.advance(2000);
+      if (failure === 'disconnect') {
+        first.client.listDeliverableEvents = async () => { throw Object.assign(new Error('lost'), { code: 'SERVICE_DISCONNECTED' }); };
+        current = second;
+        await engine.pollOnce();
+      } else first.state.reportError = new Error('temporary EIO');
+      const { sessionId, requestId } = calls.sendToSession[0];
+      resolveHost({ admission: 'accepted', requestId, delivery: 'queued', operation: { sessionId, commandId: 'op' } });
+      await flushAsync();
+      first.state.reportError = null;
+      if (failure === 'disconnect') await clock.advance(1000);
+      await engine.pollOnce();
+      await flushAsync();
+      assert.equal(current.state.reports.length, 1);
+      assert.equal(current.state.reports[0].requestId, requestId);
+      assert.equal(current.state.reports[0].commandId, 'op');
+      assert.equal(calls.sendToSession.length, 1);
+    } finally { await engine.stop(); }
+  });
+}
+
+it('review: four slow watches cannot starve later pages', async () => {
   const clock = new ManualClock();
   const service = createFakeService();
-  service.state.visible = [summaryEvent('sending')];
-  let accept;
-  const { ctx, calls } = createFakeContext([], {
-    sendImpl: () => new Promise(resolve => { accept = resolve; }),
+  const { ctx } = createFakeContext([]);
+  const targets = ['a','b','c','d','e','f'].map(id => ({ sessionId: id, requestId: id, commandId: id }));
+  let offset = 0;
+  service.client.listDeliverableEvents = async () => {
+    const watches = Array.from({ length: 4 }, (_, i) => targets[(offset + i) % 6]);
+    offset += 4;
+    return { events: [], watches };
+  };
+  ctx.sessions.waitSessions = ({ operations: [operation] }) => new Promise(resolve => {
+    const done = ['e','f'].includes(operation.sessionId);
+    const finish = () => resolve({ status: 'completed', operations: [{ operation, status: done ? 'completed' : 'queued' }] });
+    if (done) finish(); else clock.setTimeout(finish, 2500);
   });
+  const engine = makeEngine(ctx, service, clock, { pollIntervalMs: 1000 });
+  try {
+    await engine.start();
+    for (let n = 0; n < 6; n++) await clock.advance(500);
+    const completed = service.state.calls.filter(c => c.status === 'completed').map(c => c.sessionId);
+    assert.deepEqual(completed, ['e', 'f']);
+  } finally { await engine.stop(); }
+});
+
+it('review: a transient failure persisting a known-unsent compensation retries only the report', async () => {
+  const clock = new ManualClock(), service = createFakeService();
+  const { ctx, calls } = createFakeContext([]);
   const engine = makeEngine(ctx, service, clock);
+  try {
+    service.state.visible = [summaryEvent('unsent')];
+    service.state.beginError = Object.assign(new Error('late'), { code: 'SERVICE_REQUEST_TIMEOUT' });
+    service.state.reportError = new Error('store busy');
+    await engine.start();
+    await clock.advance(2000);
+    service.state.reportError = null;
+    await engine.pollOnce();
+    await flushAsync();
+    assert.equal(service.state.reports[0]?.outcome, 'unavailable');
+    assert.equal(calls.sendToSession.length, 0);
+  } finally { await engine.stop(); }
+});
+
+it('review: a hung summary or four hung watches cannot consume future read slots', async () => {
+  const clock = new ManualClock();
+  const service = createFakeService();
+  const { ctx, calls } = createFakeContext([]);
+  const read = ctx.sessions.readSession;
+  let late;
+  ctx.sessions.readSession = () => new Promise(resolve => { late = resolve; });
+  let watches = 0;
+  ctx.sessions.waitSessions = () => { watches++; return new Promise(() => {}); };
+  service.client.listDeliverableEvents = async () => ({ events: [summaryEvent('one')],
+    watches: [1,2,3,4].map(n => ({ sessionId: 's'+n, requestId:'r'+n, commandId:'c'+n })) });
+  const engine = makeEngine(ctx, service, clock, { requestTimeoutMs: 100 });
   try {
     await engine.start();
     await clock.advance(2000);
-    assert.equal(calls.sendToSession.length, 1);
-    const poll = service.client.listDeliverableEvents;
-    service.client.listDeliverableEvents = async () => {
-      throw Object.assign(new Error('ledger busy'), { code: 'EVENT_UNREADABLE' });
-    };
+    await clock.advance(101);
+    ctx.sessions.readSession = read;
     await engine.pollOnce();
-    service.client.listDeliverableEvents = poll;
-    accept({ admission: 'accepted', delivery: 'queued', operation: { sessionId: 'sess-1', commandId: 'slow' } });
+    await clock.advance(2000);
+    late(await read({ sessionId: 'sess-1' }));
     await flushAsync();
-    assert.equal(service.state.reports[0]?.commandId, 'slow');
-    assert.equal(service.state.closed, 0);
-    await clock.advance(60000);
-    assert.equal(service.state.calls.filter(c => c.method === 'listDeliverableEvents').length, 2);
+    assert.equal(calls.sendToSession.length, 1);
+    assert.equal(watches, 8);
+    assert.ok(!service.state.calls.some(c => c.method === 'wakeProgress'));
+  } finally { await engine.stop(); }
+});
+
+for (const code of ['EVENT_UNREADABLE', 'SERVICE_REQUEST_TIMEOUT']) {
+  it('keeps a slow host receipt reportable when a poll fails with ' + code, async () => {
+    const clock = new ManualClock();
+    const service = createFakeService();
+    service.state.visible = [summaryEvent('sending')];
+    let accept;
+    const { ctx, calls } = createFakeContext([], {
+      sendImpl: () => new Promise(resolve => { accept = resolve; }),
+    });
+    const engine = makeEngine(ctx, service, clock);
+    try {
+      await engine.start();
+      await clock.advance(2000);
+      assert.equal(calls.sendToSession.length, 1);
+      const poll = service.client.listDeliverableEvents;
+      service.client.listDeliverableEvents = async () => {
+        throw Object.assign(new Error('ledger busy'), { code });
+      };
+      await engine.pollOnce();
+      service.client.listDeliverableEvents = poll;
+      accept({ admission: 'accepted', delivery: 'queued', operation: { sessionId: 'sess-1', commandId: 'slow' } });
+      await flushAsync();
+      assert.equal(service.state.reports[0]?.commandId, 'slow');
+      assert.equal(service.state.closed, 0);
+      await clock.advance(60000);
+      assert.equal(service.state.calls.filter(c => c.method === 'listDeliverableEvents').length, 2);
+    } finally { await engine.stop(); }
+  });
+}
+
+it('does not send after a claim timeout; reports a known unsent attempt and recovers on the same connection', async () => {
+  const clock = new ManualClock();
+  const service = createFakeService();
+  const { ctx, calls } = createFakeContext([]);
+  const engine = makeEngine(ctx, service, clock);
+  try {
+    service.state.visible = [summaryEvent('never-sent')];
+    service.state.beginError = Object.assign(new Error('begin timeout'), { code: 'SERVICE_REQUEST_TIMEOUT' });
+    await engine.start();
+    for (let n = 1; n <= 3; n++) {
+      await clock.advance(2000);
+      assert.equal(calls.sendToSession.length, 0);
+      assert.equal(service.state.closed, 0);
+      const attempt = service.state.calls.filter(c => c.phase === 'send').at(-1);
+      assert.equal(service.state.reports.length, n);
+      assert.equal(service.state.reports.at(-1).outcome, 'unavailable');
+      assert.equal(service.state.reports.at(-1).requestId, attempt.requestId);
+      if (n < 3) await engine.pollOnce();
+    }
+    service.state.beginError = null;
+    service.state.visible = [summaryEvent('new-job')];
+    await engine.pollOnce();
+    await clock.advance(2000);
+    assert.equal(calls.sendToSession.length, 1);
   } finally { await engine.stop(); }
 });
 
@@ -341,7 +477,7 @@ it('merges same-session events inside the 2s window, splits at 2.1s, and isolate
     assert.equal(service.state.reports[0].commandId, 'cmd-1');
     assert.deepEqual(
       timeline.filter(entry => entry.includes(firstSend.requestId)).map(entry => entry.split(':')[0]),
-      ['begin', 'send', 'report'],
+      ['reserve', 'begin', 'send', 'report'],
     );
 
     // 2.1s: a new event starts a new batch/window and is sent separately.
