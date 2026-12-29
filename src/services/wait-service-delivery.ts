@@ -427,6 +427,11 @@ export async function reportCompletionEventDelivery(
   return withCompletionEventStoreLock(options, async () => {
     const read = await scanLedger(options);
     const matching = read.events.filter(event => event.delivery.requestId === input.requestId);
+    // On a partial scan preserve any visible watchable receipt, but do
+    // not infer absence or release a session from an incomplete waiting set.
+    if (read.issues.length && (!matching.length || !input.commandId || isRetryableDeliveryOutcome(input.outcome))) {
+      throw deliveryError("EVENT_UNREADABLE", "Incomplete ledger; retry this receipt");
+    }
     if (matching.length === 0) {
       throw deliveryError("DELIVERY_NOT_FOUND", `No delivery attempt matches request ${input.requestId}`);
     }
@@ -490,6 +495,8 @@ export async function markCompletionEventAttemptsUnknown(
   const filter = eventIds !== undefined ? new Set(eventIds) : undefined;
   return withCompletionEventStoreLock(options, async () => {
     const read = await scanLedger(options);
+    // Preserve the claim for a later complete scan and the receipt deadline.
+    if (read.issues.length) return { updated: 0, eventIds: [] };
     const unresolved = read.events.filter(event =>
       (!filter || filter.has(event.eventId)) && isCompletionEventDeliveryUnresolved(event));
     const releasing = new Set(unresolved.map(event => event.sessionId));

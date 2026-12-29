@@ -141,6 +141,7 @@ export class ExtensionWakeEngine {
   private readonly batches = new Map<string, PendingBatch>();
   private readonly preparing = new Map<string, string>();
   private readonly observing = new Set<string>();
+  private readonly pendingWatches = new Map<string, WakeWatch>();
   private readonly operations = new Map<string, unknown>();
   private readonly receipts = new Map<string, ReceiptReport>();
   private readonly reporting = new Set<string>();
@@ -186,6 +187,7 @@ export class ExtensionWakeEngine {
     this.stopped = true;
     this.started = false;
     this.generation++;
+    this.pendingWatches.clear();
     for (const cancel of this.cancelReads) cancel();
     this.preparing.clear();
     this.receipts.clear();
@@ -321,6 +323,7 @@ export class ExtensionWakeEngine {
     this.clearPollTimer();
     this.clearBatches();
     this.preparing.clear();
+    this.pendingWatches.clear();
     for (const cancel of this.cancelReads) cancel();
     if (!this.stopped) {
       this.log("warn", `Lost connection to shared wait service (${describeError(error)}); reconnecting`);
@@ -375,7 +378,10 @@ export class ExtensionWakeEngine {
         this.handleConnectionLost(new Error("Invalid deliverable events response"));
         return;
       }
-      for (const watch of result.watches) void this.observeWake(client, watch);
+      for (const watch of result.watches) {
+        if (!this.observing.has(watch.requestId)) this.pendingWatches.set(watch.requestId, watch);
+      }
+      this.drainWatches(client);
       this.enqueueEvents(result.events);
       this.schedulePoll();
     } finally {
@@ -391,13 +397,14 @@ export class ExtensionWakeEngine {
   private async reportReceipt(client: ExtensionServiceClient, report: ReceiptReport): Promise<void> {
     const id = report.requestId;
     if (this.reporting.has(id)) return;
+    this.receipts.set(id, report);
     this.reporting.add(id);
     try {
       await client.reportDelivery(report);
       this.receipts.delete(id);
     } catch (error) {
       this.log("warn", `Could not report wake receipt: ${describeError(error)}`);
-      if (record(error) && ["EVENT_SESSION_MISMATCH", "DELIVERY_NOT_FOUND"].includes(String(error.code))) {
+      if (record(error) && ["EVENT_SESSION_MISMATCH", "DELIVERY_NOT_FOUND", "SERVICE_INVALID_PARAMS"].includes(String(error.code))) {
         this.receipts.delete(id);
         this.operations.delete(id);
       }
@@ -453,6 +460,17 @@ export class ExtensionWakeEngine {
     }
   }
 
+  /** The server rotates pages independently of our four host slots. Keep
+   * skipped targets in insertion order, even across successive poll cycles. */
+  private drainWatches(client: ExtensionServiceClient): void {
+    if (this.stopped || this.client !== client) return;
+    for (const [id, watch] of this.pendingWatches) {
+      if (this.observing.size >= 4) break;
+      this.pendingWatches.delete(id);
+      void this.observeWake(client, watch);
+    }
+  }
+
   // Poll exact host operations, not whole-session transitions. One bad target
   // must not block the other sessions or the service poll loop.
   private async observeWake(client: ExtensionServiceClient, watch: WakeWatch): Promise<void> {
@@ -480,6 +498,7 @@ export class ExtensionWakeEngine {
       // input. The next poll retries observation; Prompt recovery still works.
     } finally {
       this.observing.delete(watch.requestId);
+      this.drainWatches(client);
     }
   }
 
@@ -526,9 +545,9 @@ export class ExtensionWakeEngine {
           // The host call below has definitely not run. Requests on this
           // connection are ordered, so this follows even a late commit.
           if (reserved) {
-            await client.reportDelivery({
+            await this.reportReceipt(client, {
               sessionId, requestId, outcome: "unavailable", reason: "Claim timed out before host send",
-            }).catch(reportError => this.log("warn", `Unsent wake: ${describeError(reportError)}`));
+            });
           }
         } else if (isTransportError(error)) this.handleConnectionLost(error);
         return;

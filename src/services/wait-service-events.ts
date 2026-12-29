@@ -958,6 +958,9 @@ export async function readAndDeferExpiredEvents(
   return withCompletionEventStoreLock(options, async () => {
     const { events, issues } = index instanceof CompletionLedgerIndex
       ? await index.scan(options) : await readCompletionEvents(options, index);
+    // Either the owner or its independent waiting rows can be missing.
+    // Passive queries still return the readable portion and its diagnostics.
+    if (issues.length) return { events, issues, transferred: [] };
     const paused = pausedWakeSessions(events);
     const suppressed = wakeSnapshotFilter(events);
     const releasing = new Set<string>();

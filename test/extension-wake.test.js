@@ -247,6 +247,49 @@ for (const failure of ['disconnect', 'write-fault']) {
   });
 }
 
+it('review: four slow watches cannot starve later pages', async () => {
+  const clock = new ManualClock();
+  const service = createFakeService();
+  const { ctx } = createFakeContext([]);
+  const targets = ['a','b','c','d','e','f'].map(id => ({ sessionId: id, requestId: id, commandId: id }));
+  let offset = 0;
+  service.client.listDeliverableEvents = async () => {
+    const watches = Array.from({ length: 4 }, (_, i) => targets[(offset + i) % 6]);
+    offset += 4;
+    return { events: [], watches };
+  };
+  ctx.sessions.waitSessions = ({ operations: [operation] }) => new Promise(resolve => {
+    const done = ['e','f'].includes(operation.sessionId);
+    const finish = () => resolve({ status: 'completed', operations: [{ operation, status: done ? 'completed' : 'queued' }] });
+    if (done) finish(); else clock.setTimeout(finish, 2500);
+  });
+  const engine = makeEngine(ctx, service, clock, { pollIntervalMs: 1000 });
+  try {
+    await engine.start();
+    for (let n = 0; n < 6; n++) await clock.advance(500);
+    const completed = service.state.calls.filter(c => c.status === 'completed').map(c => c.sessionId);
+    assert.deepEqual(completed, ['e', 'f']);
+  } finally { await engine.stop(); }
+});
+
+it('review: a transient failure persisting a known-unsent compensation retries only the report', async () => {
+  const clock = new ManualClock(), service = createFakeService();
+  const { ctx, calls } = createFakeContext([]);
+  const engine = makeEngine(ctx, service, clock);
+  try {
+    service.state.visible = [summaryEvent('unsent')];
+    service.state.beginError = Object.assign(new Error('late'), { code: 'SERVICE_REQUEST_TIMEOUT' });
+    service.state.reportError = new Error('store busy');
+    await engine.start();
+    await clock.advance(2000);
+    service.state.reportError = null;
+    await engine.pollOnce();
+    await flushAsync();
+    assert.equal(service.state.reports[0]?.outcome, 'unavailable');
+    assert.equal(calls.sendToSession.length, 0);
+  } finally { await engine.stop(); }
+});
+
 it('review: a hung summary or four hung watches cannot consume future read slots', async () => {
   const clock = new ManualClock();
   const service = createFakeService();

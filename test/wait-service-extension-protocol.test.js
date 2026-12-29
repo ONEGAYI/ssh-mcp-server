@@ -240,7 +240,39 @@ it('review: a legacy confirmed host operation is still watchable without wakePen
   });
 });
 
-for (const mode of ['input-only', 'timeout-write-fault']) {
+async function unreadableOnce(t, stateDir, event, run) {
+  const stat = fs.stat;
+  let failed = false;
+  const mock = t.mock.method(fs, 'stat', async (path, ...args) => {
+    if (!failed && path === join(stateDir, 'events', event.eventId + '.json')) {
+      failed = true;
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    }
+    return stat(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try { await run(); assert.ok(failed); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+}
+
+it('review: a transiently unreadable claim cannot discard its only queued receipt', async t => {
+  await withService({}, async ({ stateDir, clock }) => {
+    const first = await makeEvent(stateDir, 'a', { clock });
+    const client = await connect(stateDir);
+    const batch = { sessionId: first.sessionId, requestId: 'busy' };
+    const watch = { ...batch, commandId: 'op' };
+    const report = { ...watch, outcome: 'accepted' };
+    try {
+      await client.beginDelivery({ ...batch, eventIds: [first.eventId] });
+      await unreadableOnce(t, stateDir, first, () => assert.rejects(client.reportDelivery(report), { code: 'EVENT_UNREADABLE' }));
+      await makeEvent(stateDir, 'b', { clock });
+      await client.reportDelivery(report);
+      assert.deepEqual(await client.listDeliverableEvents(), { events: [], watches: [watch] });
+    } finally { client.close(); }
+  });
+});
+
+for (const mode of ['input-only', 'timeout-write-fault', 'missing-anchor', 'missing-retry']) {
   it('review: preserves independent retry across ' + mode, async t => {
     await withService({ serviceOptions: { consumeTimeoutMs: 90000 } }, async ({ stateDir, clock, service }) => {
       const first = await makeEvent(stateDir, 'first', { clock });
@@ -254,6 +286,9 @@ for (const mode of ['input-only', 'timeout-write-fault']) {
         if (mode === 'input-only') {
           clock.nowMs += 61000;
           await client.reportDelivery({ ...batch, outcome: 'accepted', inputId: 'input' });
+        } else if (mode.startsWith('missing')) {
+          clock.nowMs += 90000;
+          await unreadableOnce(t, stateDir, mode === 'missing-anchor' ? first : waiting, () => service.list());
         } else {
           clock.nowMs += 90000;
           await failEventWrite(t, stateDir, waiting, () => service.list());

@@ -1101,7 +1101,7 @@ export class TaskObservationEngine {
     this.windowTimer = this.clock.setTimeout(() => {
       this.windowTimer = undefined;
       void this.runWindowTick();
-    }, Math.max(0, earliest - now));
+    }, Math.max(this.ledgerIssues.length ? 1000 : 0, earliest - now));
   }
 
   private async runWindowTick(): Promise<void> {
