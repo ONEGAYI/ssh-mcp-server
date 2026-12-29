@@ -3,7 +3,7 @@ import { identityStateDirectory, loadWorkspaceConfig, type WorkspaceConfig } fro
 import { TaskService } from "./task-service.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { open, readFile, readdir, rename, unlink } from "node:fs/promises";
+import { open, readFile, readdir, rename, stat, unlink } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
 import { mapStateFiles, StateFileIndex } from "./local-state-index.js";
 import {
@@ -444,6 +444,9 @@ async function withEventQueue<T>(key: string, operation: () => Promise<T>): Prom
   }
 }
 
+// Also invalidate on filesystems with coarse directory timestamps.
+let localEventRevision = 0;
+
 async function writeEventFile(target: string, serialized: string): Promise<void> {
   const temporary = `${target}.${randomUUID()}.tmp`;
   try {
@@ -458,6 +461,7 @@ async function writeEventFile(target: string, serialized: string): Promise<void>
     for (let attempt = 0; ; attempt++) {
       try {
         await rename(temporary, target);
+        localEventRevision++;
         break;
       } catch (error) {
         const fault = error as NodeJS.ErrnoException;
@@ -508,11 +512,63 @@ export async function writeCompletionEvent(
   });
 }
 
+/** The service owns one index per state directory. Directory changes catch
+ * atomic replacements; a periodic rescan also catches in-place external edits.
+ * The projection is advisory only: claims always validate versions under lock. */
+export class CompletionLedgerIndex extends StateFileIndex<CompletionEvent> {
+  private snapshot?: { stamp: string; at: number; all: CompletionEvent[]; active: CompletionEvent[] };
+
+  constructor() { super(32768); }
+
+  private async stamp(dir: string): Promise<string | undefined> {
+    try {
+      const s = await stat(dir, { bigint: true });
+      return [dir, s.dev, s.ino, s.mtimeNs, s.ctimeNs, localEventRevision].join(":");
+    } catch {
+      return undefined; // a failed probe requires the real scan and its error handling
+    }
+  }
+
+  async current(dir: string, base?: CompletionEvent[]): Promise<CompletionEvent[] | undefined> {
+    const snapshot = this.snapshot;
+    if (snapshot && (!base || base === snapshot.all) && performance.now() - snapshot.at < 15000
+      && await this.stamp(dir) === snapshot.stamp) {
+      return snapshot.active;
+    }
+    return undefined;
+  }
+
+  async scan(options: WaitServiceStateDirOptions, fresh?: ReadonlySet<string>): Promise<CompletionEventReadResult> {
+    const stamp = await this.stamp(documentPaths(options).eventsDir);
+    this.snapshot = undefined;
+    const read = await readCompletionEvents(options, this, undefined, fresh);
+    if (stamp && !read.issues.length) {
+      const active = read.events.filter(e => {
+        if (e.wakeEligible === false) return false;
+        const d = e.delivery;
+        return isCompletionEventDeliveryUnresolved(e) || (holdsWake(e) && !!(d.commandId || e.wakeBacklog))
+          || (!d.coveredAt && (d.status === "pending" || (d.status === "deferred" && !d.attempts)));
+      });
+      this.snapshot = { stamp, at: performance.now(), all: read.events, active };
+    }
+    return read;
+  }
+}
+
+export interface LedgerOptions extends WaitServiceStateDirOptions {
+  ledgerIndex?: CompletionLedgerIndex;
+}
+
+export function scanLedger(options: LedgerOptions, fresh?: ReadonlySet<string>): Promise<CompletionEventReadResult> {
+  return options.ledgerIndex?.scan(options, fresh) ?? readCompletionEvents(options);
+}
+
 /** Read every valid event in the ledger; corrupt files are reported separately. Read-only. */
 export async function readCompletionEvents(
   options: WaitServiceStateDirOptions = {},
   index?: StateFileIndex<CompletionEvent>,
   lookupJobId?: string,
+  fresh?: ReadonlySet<string>,
 ): Promise<CompletionEventReadResult> {
   const paths = documentPaths(options);
   let entries;
@@ -544,8 +600,11 @@ export async function readCompletionEvents(
       }
       return parsed;
     };
-    try { return await (index ? index.read(path, load) : load()); }
-    catch (error) {
+    try {
+      if (!index || fresh?.has(file.slice(0, -5))) return await load();
+      // Delivery transitions replace fields on their local row, never on the cached projection.
+      return { ...await index.read(path, load) };
+    } catch (error) {
       return { file, code: error instanceof SyntaxError ? "INVALID_JSON"
         : error instanceof CompletionEventStoreError ? "INVALID_EVENT" : "EVENT_UNREADABLE" };
     }
@@ -582,8 +641,12 @@ export async function assertCompletionOwner(event: CompletionEvent, config?: Wor
 
 /** A temporarily unreadable file could hold the only proof of an in-flight input.
  * Keep passive queries available, but never decide on a wake from a partial scan. */
-export async function readWakeLedger(options: WaitServiceStateDirOptions): Promise<CompletionEventReadResult> {
-  const read = await readCompletionEvents(options);
+export async function readWakeLedger(options: LedgerOptions, mode?: "poll" | ReadonlySet<string>): Promise<CompletionEventReadResult> {
+  if (mode === "poll" && options.ledgerIndex) {
+    const events = await options.ledgerIndex.current(documentPaths(options).eventsDir);
+    if (events) return { events, issues: [] };
+  }
+  const read = await scanLedger(options, mode === "poll" ? undefined : mode);
   const missing = read.issues[0];
   if (missing) throw new CompletionEventStoreError(missing.code, completionEventIssueMessage(missing));
   return read;
@@ -685,7 +748,7 @@ export async function writeCompletionEventDocument(path: string, event: Completi
   return parsed;
 }
 
-export interface CompletionEventWindowOptions extends WaitServiceStateDirOptions {
+export interface CompletionEventWindowOptions extends LedgerOptions {
   now?: number;
   deliveryWindowMs?: number;
   consumeTimeoutMs?: number;
@@ -710,8 +773,8 @@ export function holdsWake(event: Pick<CompletionEvent, "wakeEligible" | "deliver
     || d.status === "delivered" || (d.outcome === "unknown" && d.status !== "confirmed");
 }
 
-/** Preserve the retry window during an unreported send or a watchable host
- * operation. An untrackable receipt still blocks new wakes, but not idle exit. */
+/** Exclusive only while awaiting a receipt or tracking a specific host operation.
+ * A lost receipt still identifies its batch, not an indefinitely busy session. */
 export function pausedWakeSessions(events: CompletionEvent[]): Set<string> {
   const sessions = new Set<string>();
   for (const e of events) {
@@ -767,7 +830,7 @@ export async function coverPromptEvents(
 ): Promise<boolean> {
   return withCompletionEventStoreLock(options, async () => {
     const selected = new Set(eventIds);
-    const events = (await readCompletionEvents(options)).events.filter(e => selected.has(e.eventId));
+    const events = (await scanLedger(options, selected)).events.filter(e => selected.has(e.eventId));
     if (events.some(e => e.sessionId !== sessionId || !sameOrigin(e.origin, origin)
       || (origin?.host !== "codex" && e.wakeEligible === false))) {
       throw new CompletionEventStoreError("EVENT_SESSION_MISMATCH", "Prompt events must belong to this session and origin");
@@ -829,12 +892,9 @@ export async function finishWake(
     const missing = batch.filter(e => !e.delivery.commandId);
     await coverWakeBacklogLocked(events, [...missing, ...matches], options);
     const at = new Date(options.now ?? Date.now()).toISOString();
-    if (input.status === "completed") {
-      await refreshWaitingWindowsLocked(events, new Set([input.sessionId]), options);
-    } else {
-      // Respect a stopped or failed turn. Do not immediately restart it.
-      await coverEventsLocked(events.filter(e => e.sessionId === input.sessionId), options);
-    }
+    // Even a late interruption only retires the original snapshot. Events
+    // completed after the claim still deserve a full retry window.
+    await refreshWaitingWindowsLocked(events, new Set([input.sessionId]), options);
     for (const event of [...missing, ...matches]) {
       await updateEventDeliveryFile(event.eventId, {
         commandId: input.commandId,
@@ -873,8 +933,10 @@ export async function readAndDeferExpiredEvents(
   const windowMs = options.deliveryWindowMs ?? DEFAULT_COMPLETION_EVENT_DELIVERY_WINDOW_MS;
   const paths = documentPaths(options);
   return withCompletionEventStoreLock(options, async () => {
-    const { events, issues } = await readCompletionEvents(options, index);
+    const { events, issues } = index instanceof CompletionLedgerIndex
+      ? await index.scan(options) : await readCompletionEvents(options, index);
     const paused = pausedWakeSessions(events);
+    const expiredReceipts = new Set<string>();
     const transferred: CompletionEvent[] = [];
     for (const [i, event] of events.entries()) {
       const deadline = receiptDeadline(event, options.consumeTimeoutMs ?? DEFAULT_CONSUME_TIMEOUT_MS);
@@ -885,6 +947,7 @@ export async function readAndDeferExpiredEvents(
             wakePending: true, outcome: "unknown", lastError: "Delivery receipt timed out; recovery required",
           }, paths);
           events[i] = updated.event;
+          expiredReceipts.add(event.sessionId);
           if (updated.changed && updated.event.delivery.status === "deferred") transferred.push(updated.event);
         }
         continue;
@@ -893,6 +956,12 @@ export async function readAndDeferExpiredEvents(
       const result = await updateEventDeliveryFile(event.eventId, { status: "deferred" }, paths);
       events[i] = result.event;
       if (result.changed) transferred.push(result.event);
+    }
+    if (expiredReceipts.size) {
+      // A lost receipt ends the pause just like disconnect. Do not charge
+      // independent retries for time spent waiting on the previous operation.
+      for (const id of pausedWakeSessions(events)) expiredReceipts.delete(id);
+      await refreshWaitingWindowsLocked(events, expiredReceipts, options);
     }
     return { events, issues, transferred };
   });

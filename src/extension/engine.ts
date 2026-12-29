@@ -65,6 +65,7 @@ export interface ExtensionServiceClient {
     sessionId: string;
     requestId: string;
     eventIds: string[];
+    phase: "reserve" | "send";
   }): Promise<{ requestId: string; sessionId: string; eventIds: string[] }>;
   reportDelivery(input: DeliveryReceipt & {
     sessionId: string;
@@ -136,7 +137,7 @@ export class ExtensionWakeEngine {
   private pollTimer?: unknown;
   private reconnectTimer?: unknown;
   private readonly batches = new Map<string, PendingBatch>();
-  private readonly sending = new Set<string>();
+  private readonly preparing = new Map<string, string>();
   private readonly observing = new Set<string>();
   private readonly operations = new Map<string, unknown>();
 
@@ -309,6 +310,7 @@ export class ExtensionWakeEngine {
     }
     this.clearPollTimer();
     this.clearBatches();
+    this.preparing.clear();
     this.operations.clear();
     if (!this.stopped) {
       this.log("warn", `Lost connection to shared wait service (${describeError(error)}); reconnecting`);
@@ -343,9 +345,9 @@ export class ExtensionWakeEngine {
         result = await client.listDeliverableEvents();
       } catch (error) {
         if (this.stopped) return;
-        // A transient ledger read failure isn't a disconnect. Closing here
+        // A request deadline does not close the IPC stream. Closing here
         // would discard host receipts still in flight on this connection.
-        if (record(error) && error.code === "EVENT_UNREADABLE") {
+        if (record(error) && (error.code === "EVENT_UNREADABLE" || error.code === "SERVICE_REQUEST_TIMEOUT")) {
           this.schedulePoll();
           return;
         }
@@ -370,7 +372,7 @@ export class ExtensionWakeEngine {
     for (const event of events) {
       if (!event || typeof event !== "object") continue;
       if (typeof event.eventId !== "string" || typeof event.sessionId !== "string" || !event.sessionId) continue;
-      if (this.sending.has(event.sessionId)) continue;
+      if (this.preparing.has(event.sessionId)) continue;
       let batch = this.batches.get(event.sessionId);
       if (!batch) {
         batch = {
@@ -436,8 +438,8 @@ export class ExtensionWakeEngine {
     const sessions = this.ctx.sessions;
     const { sessionId, requestId } = batch;
     if (this.stopped || !client || !sessions?.readSession || !sessions.waitSessions || !sessions.sendToSession
-      || this.sending.has(sessionId)) return;
-    this.sending.add(sessionId);
+      || this.preparing.has(sessionId)) return;
+    this.preparing.set(sessionId, requestId);
     try {
       let summary;
       try {
@@ -455,42 +457,58 @@ export class ExtensionWakeEngine {
         }
         return;
       }
+      const claim = { sessionId, requestId, eventIds: [...batch.eventIds] };
+      let reserved = false;
       try {
-        await client.beginDelivery({ sessionId, requestId, eventIds: [...batch.eventIds] });
+        await client.beginDelivery({ ...claim, phase: "reserve" });
+        if (this.stopped || this.client !== client) return;
+        reserved = true;
+        await client.beginDelivery({ ...claim, phase: "send" });
       } catch (error) {
-        // A user prompt or a second extension can win this race.
-        if (this.client === client && isTransportError(error)) this.handleConnectionLost(error);
+        if (this.client !== client) return;
+        if (record(error) && error.code === "SERVICE_REQUEST_TIMEOUT") {
+          // The host call below has definitely not run. Requests on this
+          // connection are ordered, so this follows even a late commit.
+          if (reserved) {
+            await client.reportDelivery({
+              sessionId, requestId, outcome: "unavailable", reason: "Claim timed out before host send",
+            }).catch(reportError => this.log("warn", `Unsent wake: ${describeError(reportError)}`));
+          }
+        } else if (isTransportError(error)) this.handleConnectionLost(error);
         return;
       }
       if (this.stopped || this.client !== client) return;
-      let receipt: DeliveryReceipt;
-      try {
-        const result = await sessions.sendToSession({ sessionId, requestId, prompt: WAKE_PROMPT });
-        receipt = classifySendResult(result);
-        if (this.client !== client) return;
-        if (record(result) && receipt.commandId && (receipt.outcome === "accepted" || receipt.outcome === "unknown")) {
-          if (this.matchesOperation(result.operation, { sessionId, commandId: receipt.commandId })
-            && (result.requestId === undefined || result.requestId === requestId)) {
-            this.operations.set(requestId, result.operation);
-          } else {
-            receipt = { outcome: "unknown", reason: "Mismatched wake operation" };
-          }
-        }
-      } catch (error) {
-        receipt = classifySendError(error);
-      }
-      if (this.client !== client) return;
-      if (receipt.outcome !== "accepted") {
-        this.log("warn", `Wake for ${sessionId}: ${receipt.outcome} ${receipt.reason ?? ""}`);
-      }
-      try {
-        await client.reportDelivery({ sessionId, requestId, ...receipt });
-      } catch (error) {
-        this.log("warn", `Could not report wake receipt: ${describeError(error)}`);
-        if (this.client === client) this.handleConnectionLost(error);
-      }
     } finally {
-      this.sending.delete(sessionId);
+      // From here the durable request owns exclusion. A host promise may
+      // outlive its receipt deadline and must not veto newer service offers.
+      if (this.preparing.get(sessionId) === requestId) this.preparing.delete(sessionId);
+    }
+    let receipt: DeliveryReceipt;
+    try {
+      const result = await sessions.sendToSession({ sessionId, requestId, prompt: WAKE_PROMPT });
+      receipt = classifySendResult(result);
+      if (this.client !== client) return;
+      if (record(result) && receipt.commandId && (receipt.outcome === "accepted" || receipt.outcome === "unknown")) {
+        if (this.matchesOperation(result.operation, { sessionId, commandId: receipt.commandId })
+          && (result.requestId === undefined || result.requestId === requestId)) {
+          this.operations.set(requestId, result.operation);
+        } else {
+          receipt = { outcome: "unknown", reason: "Mismatched wake operation" };
+        }
+      }
+    } catch (error) {
+      receipt = classifySendError(error);
+    }
+    if (this.client !== client) return;
+    if (receipt.outcome !== "accepted") {
+      this.log("warn", `Wake for ${sessionId}: ${receipt.outcome} ${receipt.reason ?? ""}`);
+    }
+    try {
+      await client.reportDelivery({ sessionId, requestId, ...receipt });
+    } catch (error) {
+      this.log("warn", `Could not report wake receipt: ${describeError(error)}`);
+      if (this.client === client && isTransportError(error)
+        && !(record(error) && error.code === "SERVICE_REQUEST_TIMEOUT")) this.handleConnectionLost(error);
     }
   }
 }

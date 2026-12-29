@@ -449,6 +449,7 @@ export class WaitServiceClient {
       {
         sessionId: input.sessionId,
         requestId: input.requestId,
+        ...(input.phase !== undefined && { phase: input.phase }),
         eventIds: [...input.eventIds],
       },
       timeoutMs,

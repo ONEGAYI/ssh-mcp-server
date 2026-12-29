@@ -172,6 +172,8 @@ export interface WaitServiceDeliveryClaimParams {
   sessionId: string;
   requestId: string;
   eventIds: string[];
+  /** Absent for legacy one-step callers. A reservation alone never authorizes a host call. */
+  phase?: "reserve" | "send";
 }
 
 export interface WaitServiceDeliveryReportParams {
@@ -661,9 +663,12 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
   }
   if (method === "beginDelivery") {
     for (const key of Object.keys(params)) {
-      if (key !== "sessionId" && key !== "requestId" && key !== "eventIds") {
+      if (key !== "sessionId" && key !== "requestId" && key !== "eventIds" && key !== "phase") {
         return invalidParams(`Unknown beginDelivery parameter: ${key}`);
       }
+    }
+    if (params.phase !== undefined && params.phase !== "reserve" && params.phase !== "send") {
+      return invalidParams("Invalid beginDelivery phase");
     }
     if (typeof params.sessionId !== "string" || !IDENTITY_FIELD_PATTERN.test(params.sessionId)) {
       return invalidParams("Invalid beginDelivery sessionId");
@@ -686,6 +691,7 @@ export function validateWaitServiceParams(method: WaitServiceMethod, params: Rec
       deliveryClaim: {
         sessionId: params.sessionId,
         requestId: params.requestId,
+        ...(params.phase !== undefined && { phase: params.phase }),
         eventIds: [...params.eventIds] as string[],
       },
     };

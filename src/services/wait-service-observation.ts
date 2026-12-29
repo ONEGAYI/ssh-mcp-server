@@ -2,7 +2,6 @@ import { originMatchesBinding, sameOrigin, originInScope, type TaskOrigin } from
 import { createHash } from "node:crypto";
 import { CodexWakeDriver, type CodexWakeOptions } from "./wait-service-codex.js";
 import { readFile } from "node:fs/promises";
-import { StateFileIndex } from "./local-state-index.js";
 import { join, resolve } from "node:path";
 import { canWakeZcode, identityStateDirectory, loadWorkspaceConfig } from "../config/workspace.js";
 import type { WorkspaceConfig } from "../config/workspace.js";
@@ -23,6 +22,7 @@ import {
   type TaskObservationRegistration,
 } from "./wait-service-inbox.js";
 import {
+  CompletionLedgerIndex,
   assertCompletionOwner,
   createCompletionEvent,
   getCompletionEvent,
@@ -262,18 +262,20 @@ export class TaskObservationEngine {
   private readonly entries = new Map<string, ObservationEntry>();
   private readonly runtimes = new Map<string, Promise<ObservationRuntime>>();
   private readonly ackConfigs = new Map<string, WorkspaceConfig>();
-  private readonly ledgerIndex = new StateFileIndex<CompletionEvent>();
+  readonly ledgerIndex = new CompletionLedgerIndex();
   private ledgerEvents: CompletionEvent[] = [];
   private ledgerIssues: WaitServiceIssueSummary[] = [];
   private inboxIssues: WaitServiceIssueSummary[] = [];
   private syncIssues = new Map<string, WaitServiceIssueSummary>();
   private inboxTimer?: NodeJS.Timeout;
   private windowTimer?: unknown;
+  private nextWindowAt?: number;
   private lastError?: string;
   private lastErrorAt?: string;
   private running = false;
   private stopping = false;
   private maintenanceInFlight = false;
+  private nextFullAckCheck = 0;
   private readonly codexWake: CodexWakeDriver;
 
   constructor(options: TaskObservationOptions = {}) {
@@ -451,11 +453,11 @@ export class TaskObservationEngine {
         this.maintenanceInFlight = true;
         try {
           const pendingBefore = this.pendingEvents();
-          const expired = await this.scanInbox();
+          const expired = await this.scanInbox(true);
           if (expired.length > 0) {
             this.recordError(`Deferred ${expired.length} expired completion event(s)`, "DELIVERY_WINDOW_EXPIRED");
           }
-          await this.syncAcknowledgedEvents();
+          await this.syncAcknowledgedEvents(true);
           if (this.acceptingInbox && !this.ledgerIssues.length) {
             void this.codexWake.tick(this.ledgerEvents).catch(() =>
               this.recordError("Cannot verify local notification ledger", "CODEX_WAKE_UNAVAILABLE"));
@@ -482,7 +484,7 @@ export class TaskObservationEngine {
   }
 
   private async refreshLedger(): Promise<void> {
-    this.setLedger(await readCompletionEvents({ stateDir: this.paths.stateDir }, this.ledgerIndex));
+    this.setLedger(await this.ledgerIndex.scan({ stateDir: this.paths.stateDir }));
   }
 
   private setLedger(read: CompletionEventReadResult): void {
@@ -510,8 +512,16 @@ export class TaskObservationEngine {
   }
 
   /** One fresh snapshot for a whole inbox burst, including delivery expiry. */
-  private async scanInbox(): Promise<CompletionEvent[]> {
+  private async scanInbox(background = false): Promise<CompletionEvent[]> {
     const read = this.acceptingInbox ? await readTaskObservations({ stateDir: this.paths.stateDir }) : undefined;
+    // A clock jump or delayed timer can make work due without changing
+    // any files. Maintenance must still expire it, including during drain.
+    if (background && (this.nextWindowAt === undefined || this.clock.now() < this.nextWindowAt)
+      && await this.ledgerIndex.current(this.paths.eventsDir, this.ledgerEvents)
+      && !read?.registrations.some(row => JSON.stringify(this.entries.get(row.registrationId)?.registration) !== JSON.stringify(row))) {
+      if (read) this.setInboxIssues(read.issues);
+      return [];
+    }
     const expired = await this.expireEvents();
     if (!read) return expired;
     this.setInboxIssues(read.issues);
@@ -557,7 +567,7 @@ export class TaskObservationEngine {
     });
     const existingEvent = options.fromInbox ? options.existing : await this.findEventForRegistration(registration);
     if (existingEvent) {
-      // A whole-ledger acknowledgement pass follows every inbox scan.
+      // The acknowledgement pass follows inbox discovery; direct admissions check immediately.
       const acknowledged = !options.fromInbox && await this.syncSingleEventAcknowledgement(existingEvent);
       await removeTaskObservationRegistration(registration.registrationId, { stateDir: this.paths.stateDir })
         .catch(error => this.recordError(error, "INBOX_CLEANUP_FAILED"));
@@ -1002,11 +1012,18 @@ export class TaskObservationEngine {
     }
   }
 
-  async syncAcknowledgedEvents(): Promise<void> {
+  async syncAcknowledgedEvents(background = false): Promise<void> {
     this.ackConfigs.clear();
+    const now = this.clock.now();
+    const activeOnly = background && now < this.nextFullAckCheck;
+    if (!activeOnly) this.nextFullAckCheck = now + 15000;
     let changed = false;
     for (const event of [...this.ledgerEvents]) {
       if (event.delivery.status === "confirmed") continue;
+      // Dormant history has no immediate delivery work. Explicit queries,
+      // taskAck, startup and claim-time checks never take this shortcut.
+      const d = event.delivery;
+      if (activeOnly && (d.coveredAt || d.consumedAt || (d.status === "deferred" && d.attempts > 0))) continue;
       const wasConfirmed = await this.syncSingleEventAcknowledgement(event);
       if (wasConfirmed) changed = true;
     }
@@ -1066,6 +1083,7 @@ export class TaskObservationEngine {
       const deadline = receipt ?? (deliveryWindowStart(event) + this.deliveryWindowMs);
       if (earliest === undefined || deadline < earliest) earliest = deadline;
     }
+    this.nextWindowAt = earliest;
     if (earliest === undefined) return;
     this.windowTimer = this.clock.setTimeout(() => {
       this.windowTimer = undefined;

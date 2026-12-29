@@ -332,7 +332,7 @@ ZCode 插件模式：
 
 Agent 调用 `remote_bash` 并设置 `background: true`，登记并启动持久远端任务后立即返回 `jobId`，主回合结束，不需要设置原生后台 Shell `run_in_background: true`，也不启动 `ssh-mcp-job run` 等待器。共享等待服务观察任务；插件扩展在会话空闲时发送一条短提醒，不把任务明细写进输入队列。Agent 收到唤醒后核对状态、读取日志并处理结果，再调用 `remote_ack`；一次处理多项结果时用 `jobIds` 批量确认，确认成功后任务从 `remote_pending` 移除。仅在下一步依赖即将完成的结果或需要核对启动时，用原编号做一次 `remote_wait`（最多 10 秒）。超时不表示任务失败，不连续调用，也不改刷状态。
 
-会话忙碌或等待审批时，结果先记入账本。你主动发消息时，插件全局 `UserPromptSubmit` 钩子将未确认结果随本轮带入，失败优先，跨绑定合计最多 10 条、8 KiB。超出部分只报数量，可用 `remote_pending` 和 `remote_service action=list` 查询。扩展已获授权且确认会话空闲时，可以主动提醒。同一会话只允许一条提醒在途；若无法确认上一条的状态，就保留结果等下次输入，不盲目重发。
+会话忙碌或等待审批时，结果先记入账本。你主动发消息时，插件全局 `UserPromptSubmit` 钩子将未确认结果随本轮带入，失败优先，跨绑定合计最多 10 条、8 KiB。超出部分只报数量，可用 `remote_pending` 和 `remote_service action=list` 查询。扩展已获授权且确认会话空闲时，可以主动提醒。已知仍在排队、执行或等待审批的提醒不会重复发送。旧提醒丢失回执且没有可追踪的操作编号时，保留原批次供查询，不再补发；同会话后来完成的任务仍可自动提醒。升级后直接识别历史记录，无需清理账本。
 
 项目模式 Codex、AGY 与未迁移旧项目：使用恢复钩子提供的真实 `sessionId` 与 job CLI 入口，按各自宿主后台流程运行 `run`/`wait`（Codex 本机命令会话续读，AGY `run_command` 异步通知与 `manage_task`，旧 ZCode 工作区原生后台 Shell）；CLI 自动 ensure 共享等待服务，结果仍按既有 `task-result` 格式交接并 `remote_ack`。旧工作区接入不再是 ZCode 的主流程，新项目请使用插件 `remote_bash`。
 
