@@ -2,6 +2,22 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.2.3] - 2026-12-29
+
+修复 ZCode 同一会话中旧提醒失联后，新任务完成却收不到提醒的问题。[修复与审查 #134](https://github.com/ONEGAYI/ssh-mcp-server/pull/134)
+
+### Bug 修复
+
+- 旧提醒无法追踪时，只对原批次及其溢出项去重。后来完成的任务在会话空闲时仍可提醒，不必清理已有账本。
+- 断线后按原请求补报已知操作，迟到的回执不覆盖新任务。已知仍在排队、运行或等待审批的提醒不会被当成已结束。
+- 账本暂时缺行时保留恢复依据，不误判投递或丢掉重试窗口。持续损坏的记录不再无限阻止旧服务排空。
+
+### 性能改进
+
+- 等待服务复用活跃事件索引，空闲轮询不再每秒重读全部历史。发送前仍复核目标文件、归属与确认状态。
+
+> **升级提示** 请先排空任务与传输，停用共用状态目录的旧进程并备份。同步更新插件、共享等待服务和 CLI 后重启宿主。旧账本自动识别，不需要删除事件或重跑远端命令。真实桌面与 CentOS 7 仍待[现场验收](https://github.com/ONEGAYI/ssh-mcp-server/issues/98)。
+
 ## [5.2.2] - 2026-12-26
 
 在 ZCode 和 Codex 中，确认项目根目录后，可以在同一会话直接 `cd` 到普通子目录，继续使用 SSH MCP。[修复 #131](https://github.com/ONEGAYI/ssh-mcp-server/pull/131)
