@@ -50,7 +50,7 @@ import { payloadView, quickReceipt } from "./payload-view.js";
 
 export const TASK_GUIDE = `remote_bash 单条传 intent 和 command；同一绑定下互不依赖的命令改传 commands: [{intent, command}, …]（1–4 条），公共参数放顶层。各用独立 Shell 和 jobId，按输入顺序看 results（index 从 0 开始）。有依赖就分步执行。失败只处理对应项，不重发整批。
 默认共用最多 10 秒首屏等待（全局 inlineWaitMs 可调），未完成就转后台。构建等长任务用 background=true 直接后台；若已 exited，直接处理退出码和输出，某流 hasMore=true 才用 remote_output 按 nextOffset 续读，处理后 remote_ack。若仍是 starting，沿用原 jobId，不重发。
-observing=true 表示服务已接管任务，不代表通知已送达。work_or_yield：继续独立工作，没事可做就汇报进度并结束本轮。不要用 sleep、循环命令或反复查服务状态等待。仅在下一步必须等结果或需核对启动回执时，用原 jobId 调用 remote_wait 一次（最多 10 秒）。超时就停止等待，不轮询，也不改刷 remote_status 或 remote_pending。没有其他工作时汇报进度，稍后在原会话继续。
+observing=true 表示服务已接管任务，不代表通知已送达。work_or_yield：继续独立工作，没事可做就汇报进度并结束本轮。不要用 sleep、循环命令或反复查服务状态等待。仅在下一步必须等结果或需核对启动回执时，调用 remote_wait 一次（最多 10 秒）：单项传原 jobId，同绑定多个任务用 jobIds 一次并行观察 1–4 项，共用时间窗，按 results 顺序处理。超时就停止等待，不轮询，也不改刷 remote_status 或 remote_pending。没有其他工作时汇报进度，稍后在原会话继续。
 启动异常按 nextAction 处理：只有 retry_once 可按需重试一次；stop 停止，check_connection 先核对连接，check_status 只用原 jobId 查 remote_status，禁止重发。
 用 remote_output / remote_status 核对结果。remote_output 传 jobIds 可取同绑定 1–4 个任务的首屏快照，不等待完成。日志默认返回 text，非 UTF-8 或跨字符分块保留 Base64 data，续读用单个 jobId 和各流 nextOffset。处理完的终态任务再 remote_ack（同绑定多项用 jobIds）。
 remote_find / remote_search 默认按 .gitignore 过滤；单次 respectGitignore=false 可搜全量（仍排除 .git），覆盖绑定策略。检查 reason 和 nextCursor。`;

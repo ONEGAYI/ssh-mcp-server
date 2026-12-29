@@ -9,6 +9,7 @@ import { canWakeZcode, identityStateDirectory } from "../config/workspace.js";
 import { FileService } from "../services/file-service.js";
 import { listCompletionEvents, type CompletionEvent } from "../services/wait-service-events.js";
 import { StateFileIndex } from "../services/local-state-index.js";
+import type { RemoteTask } from "../services/task-service.js";
 import { listTaskObservationRegistrations } from "../services/wait-service-inbox.js";
 import { readAckFile } from "../services/wait-service-observation.js";
 import { MaintenanceService } from "../services/maintenance.js";
@@ -140,8 +141,8 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       let maintain = false;
       let failure: unknown;
       try {
-        if (plugin && name === "remote_output" && rawInput.jobIds) {
-          return await outputBatch(rawInput, extra);
+        if (plugin && (name === "remote_output" || name === "remote_wait") && rawInput.jobIds) {
+          return await observeBatch(name, rawInput, extra);
         }
         context = await options.resolveContext(rawInput, extra);
         const session = options.resolveSessionId(rawInput, extra);
@@ -298,14 +299,17 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     }
     return record;
   };
-  const outputBatch = async (input: Record<string, any>, extra: WorkspaceToolRequestExtra) => {
-    // One foreground budget, including binding discovery and cold SSH setup.
-    const budget = 25_000;
+  const observeBatch = async (name: "remote_wait" | "remote_output", input: Record<string, any>,
+    extra: WorkspaceToolRequestExtra) => {
+    // Include discovery, ownership and cold SSH setup in one foreground window.
+    const waiting = name === "remote_wait";
+    const budget = waiting ? input.waitTimeoutMs : 25_000;
     const end = performance.now() + budget;
     const deadline = AbortSignal.timeout(budget);
     const signal = extra?.signal ? AbortSignal.any([extra.signal, deadline]) : deadline;
     const jobIds: string[] = input.jobIds;
     const rows: Record<string, unknown>[] = [];
+    const snapshots: RemoteTask[] = [];
     let active: WorkspaceToolContext | undefined;
     const read = async () => {
       const context = await options.resolveContext(input, { ...extra, signal });
@@ -321,6 +325,17 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
           try {
             await own(context, owner, jobId, legacy);
             if (signal.aborted) return;
+            if (waiting) {
+              const remaining = Math.ceil(end - performance.now());
+              if (remaining <= 0) return;
+              const row = await tasks.wait(jobId, {
+                waitTimeoutMs: remaining, snapshotOnly: true, signal,
+                onSnapshot: task => { snapshots[index] = task; },
+              });
+              if (row.task.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Wait identity mismatch");
+              rows[index] = { index, jobId, ...taskView(name, row) as object };
+              return;
+            }
             // A rejected launch has no remote terminal state or log files.
             const rejected = await tasks.rejection(jobId);
             if (signal.aborted) return;
@@ -345,7 +360,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
           }
         }));
       } finally {
-        // The reads own the lease, even when the foreground has returned.
+        // A late ownership check still owns the lease until it sees cancellation.
         active = undefined;
         context.release?.();
       }
@@ -357,12 +372,19 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       try { await Promise.race([read(), interrupted]); }
       finally { signal.removeEventListener("abort", stop); }
     }
-    if (deadline.aborted) active?.retire?.();
-    const failure = deadline.aborted || !signal.aborted
-      ? { code: "COMMAND_TIMEOUT", message: "Output read timed out", retriable: true }
-      : { code: "REQUEST_CANCELLED", message: "Output read cancelled", retriable: false };
-    const results = jobIds.map((jobId, index) => rows[index] ?? { index, jobId, ...failure });
-    return batchReply(payloadView("remote_output", { results }, input) as { results: Record<string, unknown>[] });
+    if (!waiting && deadline.aborted) active?.retire?.();
+    const cancelled = signal.aborted && !deadline.aborted;
+    const results = jobIds.map((jobId, index) => {
+      if (rows[index]) return rows[index];
+      if (cancelled) return { index, jobId, code: "REQUEST_CANCELLED",
+        message: waiting ? "Wait cancelled" : "Output read cancelled", retriable: false };
+      if (waiting) {
+        const task = snapshots[index] ?? { jobId, state: "unknown" };
+        return { index, jobId, ...taskView(name, { task, timedOut: true }) as object };
+      }
+      return { index, jobId, code: "COMMAND_TIMEOUT", message: "Output read timed out", retriable: true };
+    });
+    return batchReply(waiting ? { results } : payloadView(name, { results }, input) as { results: Record<string, unknown>[] });
   };
   const pendingEvents = new StateFileIndex<CompletionEvent>();
   register("remote_pending", "List this conversation's registered tasks whose results have not been acknowledged. No SSH required. Query nextOffset for more.",
@@ -405,9 +427,12 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
   const offsets = { stdoutOffset: z.number().int().nonnegative().optional(),
     stderrOffset: z.number().int().nonnegative().optional(), tail: z.boolean().optional() };
   const maxBytes = z.number().int().min(1).max(16000);
-  const outputSchema = plugin ? z.strictObject(scope({
+  const batchJobs = {
     jobId: jobId.optional(), jobIds: z.array(jobId.regex(/^[A-Za-z0-9_-]+$/)).min(1).max(4)
       .refine(ids => new Set(ids).size === ids.length, "Duplicate jobIds").optional().meta({ uniqueItems: true }),
+  };
+  const outputSchema = plugin ? z.strictObject(scope({
+    ...batchJobs,
     format: z.enum(["auto", "base64"]).optional(), ...offsets, maxBytes: maxBytes.optional(),
   })).refine(input => (input.jobId === undefined) !== (input.jobIds === undefined), "Supply exactly one of jobId or jobIds")
     .refine(input => !input.jobIds || [input.stdoutOffset, input.stderrOffset, input.tail, input.maxBytes].every(x => x === undefined),
@@ -428,8 +453,12 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       if (result?.jobId !== input.jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
       return result;
     }, false);
-  register("remote_wait", options.waitDescription,
-    { ...job(), waitTimeoutMs: z.number().int().min(0).max(10000).default(1000) },
+  const waitTimeoutMs = z.number().int().min(0).max(10000).default(1000);
+  const waitSchema = plugin ? z.strictObject(scope({ ...batchJobs, waitTimeoutMs }))
+    .refine(input => (input.jobId === undefined) !== (input.jobIds === undefined), "Supply exactly one of jobId or jobIds")
+    .meta({ if: { required: ["jobIds"] }, then: { properties: { jobId: false } }, else: { required: ["jobId"] } })
+    : { ...job(), waitTimeoutMs };
+  register("remote_wait", options.waitDescription, waitSchema,
     async ({ input, sessionId: owner, context, signal }) => {
       await own(context, owner, input.jobId);
       return context.runtime.tasks.wait(input.jobId, { waitTimeoutMs: input.waitTimeoutMs, snapshotOnly: true, signal });

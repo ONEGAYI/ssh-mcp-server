@@ -50,19 +50,20 @@ function compactSchema(schema: z.ZodRawShape | z.ZodObject<any>) {
 }
 
 const descriptions: Record<string, string> = {
-  remote_setup: "No SSH. catalog lists settings by category. For user preferences inspect_global before update_global/reset_global. For current project bindings omit localRoot; creation defaults to this host, clients is a full list. Ask for remote directories and connection choices, never passwords or key contents. Inspect before update/reset/remove; reset one setting by key. remove and migrate_zcode need explicit approval. migrate_codex previews one project binding (bindingName, omit if unnamed); only with explicit approval pass migration=apply or rollback plus the current preview revision. A new target needs a new bindingName.",
-  remote_help: "Local guide to bindings, file access, jobs, recovery and transfers.",
-  remote_bindings: "List this project's SSH bindings and default offline.",
-  remote_workspace: "Inspect scope and rules before editing; verbose for capabilities, includeStorage for space instead.",
-  remote_service: "Local status, not a job receipt. Idle shutdown is normal. list scopes to session and binding. Never poll.",
-  remote_wait: "Observe once for a blocking dependency or uncertain start (<=10s). Never poll, even via status/pending.",
+  remote_setup: "No SSH. catalog by category. inspect_global before update_global/reset_global. Omit localRoot for this project; creation defaults to this host, clients replaces the list. Ask for paths and connections, never passwords or keys. Inspect before update/reset/remove. reset by key. remove/migrate_zcode require explicit approval. migrate_codex previews one binding (omit bindingName if unnamed); apply/rollback only with explicit approval and current revision. New targets need a new bindingName.",
+  remote_help: "Offline guide: bindings, files, jobs, recovery, transfers.",
+  remote_bindings: "List project bindings and default offline.",
+  remote_workspace: "Check scope and rules; verbose for capabilities, includeStorage for space.",
+  remote_service: "Local status, not a receipt. Idle exit is normal. list by session/binding. Never poll.",
+  remote_wait: "Observe once for blocking work or uncertain start (<=10s). jobId or jobIds (1-4 parallel, shared timeout). Never poll.",
   remote_pending: "Recover unacknowledged jobs offline. Page by nextOffset. Never poll.",
-  remote_status: "Check own jobId. Never poll or rerun an uncertain launch.",
-  remote_cancel: "Cancel one jobId; verify status. Transfers use action=cancel with transferId.",
-  remote_ack: "After handling terminal results, confirm by jobId OR jobIds. Check failed and unattempted.",
-  remote_transfer_pending: "Recover transferId offline. Registration, not progress. Page by nextOffset.",
-  remote_read: "Paged UTF-8 lines/bytes or Base64. Only returned ranges authorize edits. metadataOnly grants none. Continue with expectedVersion and returned cursors.",
-  remote_write: "Create or replace (overwrite=true + metadataOnly expectedVersion). Supply text OR Base64 data; upload large files.",
+  remote_status: "Check jobId. Never poll or replay.",
+  remote_cancel: "Cancel jobId; verify. Transfers: action=cancel.",
+  remote_ack: "Confirm handled terminal jobId or jobIds. Check failed/unattempted.",
+  remote_transfer_pending: "Recover transferId offline, not progress. Page by nextOffset.",
+  remote_read: "Paged UTF-8 or Base64. Only returned ranges authorize edits; metadataOnly does not. Continue with expectedVersion and cursors.",
+  remote_edit: "Atomic exact edits. Omit readToken for latest file/session read. Default: unique match. replace_all: non-overlapping matches in read ranges. Disjoint same-session edits may rebase. rereadRequired=true: committed, reread; never replay.",
+  remote_write: "Create or replace with overwrite=true and metadataOnly expectedVersion. UTF-8 text or Base64; upload large files.",
 };
 
 function identityOf(extra: WorkspaceToolRequestExtra) {

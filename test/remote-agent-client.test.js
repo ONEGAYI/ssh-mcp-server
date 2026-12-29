@@ -114,17 +114,38 @@ it('a launch frame must match the in-flight job and cannot consume the final out
   assert.equal(frames.length, 3);
 });
 
-it('single ack uses a channel only when warm; a busy channel never queues a second launch', async t => {
-  const { call, commands, frames } = await channelFixture(t);
-  assert.equal((await call('ack_batch', { jobIds: ['old'] })).oneShot, true);
-  const first = call('task_register', { mode: 'stall' }, { timeoutMs: 100 });
-  const failure = assert.rejects(first, { code: 'COMMAND_TIMEOUT' });
+it('four concurrent tasks reuse independent channels; overflow and cold ack never open more', async t => {
+  const { call, commands, streams, frames, manager } = await channelFixture(t);
+  const first = await call('ack_batch', { jobIds: ['old'] });
+  assert.equal(first.oneShot, true);
+  const jobs = ['a','b','c','d'];
+  const requests = jobs.map(jobId => call('task_start', { jobId, mode: 'stall' }, { timeoutMs: 3000 }));
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal((await call('task_register')).oneShot, true);
-  await failure;
-  assert.equal(frames.length, 1);
-  assert.equal(commands.length, 3);
+  assert.equal((await call('ack_batch')).oneShot, true);
+  for (let i = 4; i >= 1; --i) streams[i].emit('data', Buffer.from('SSH_MCP_V1 ' +
+    Buffer.from(JSON.stringify({ id: 1, ok: true, result: { jobId: jobs[i-1] } })).toString('base64') + '\n'));
+  const results = await Promise.all(requests);
+  assert.deepEqual(results.map(x => x.jobId), jobs);
+  assert.equal(commands.filter(c => c.endsWith("'task_channel'")).length, 4);
+  assert.equal((await call('ack_batch')).action, 'ack_batch');
+  assert.equal(frames.length, 5);
+  manager.disconnect();
+  assert.ok(streams.slice(1,5).every(s => s.closed));
 });
 
+it('one failed channel cannot replay its sibling or close a healthy lane', async t => {
+  const { call, frames, streams } = await channelFixture(t);
+  const first = call('task_register', { mode: 'stall' }, { timeoutMs: 100 });
+  const failure = assert.rejects(first, { code: 'COMMAND_TIMEOUT' });
+  const second = await call('task_register');
+  await failure;
+  assert.equal(second.action, 'task_register');
+  assert.equal((await call('task_start')).action, 'task_start');
+  assert.equal(streams.length, 2);
+  assert.deepEqual(frames, [[1,'task_register'],[1,'task_register'],[2,'task_start']]);
+  assert.equal(streams[0].closed, true);
+});
 it('hot task channel never bypasses command policies, templates or output limits', async t => {
   for (const config of [{ commandTemplate: 'exec {command}' }, { commandBlacklist: ['task_channel'] }]) {
     const { call, commands } = await channelFixture(t, config);

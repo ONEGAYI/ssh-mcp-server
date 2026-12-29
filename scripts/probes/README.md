@@ -4,7 +4,7 @@
 
 ## 双端并行任务回环
 
-Windows 安装 WSL Ubuntu（普通用户）并在独立工作树构建后，运行 `node scripts/probes/v5-field.mjs --batch`。探针临时打包，用回环 SSH 对端校验固定输入，逐次 exec 调用 WSL 执行器。Codex 和 ZCode 各冷启动一次，取三条命令在远端记录的开始和结束时间，要求三段有公共交集；再重连，核对跨宿主拒绝、逆序取回、退出码和批量确认。该模式只测批量路径，不与 `--migration` 或 `--disconnect` 混用。
+Windows 安装 WSL Ubuntu（普通用户）并在独立工作树构建后，运行 `node scripts/probes/v5-field.mjs --batch` 验证命令模板的一次性 exec 路径；再加 `--channels` 验证三路独立任务通道。探针临时打包，回环 SSH 对端只转发已校验的固定命令。Codex 和 ZCode 各执行两批三条命令，核对首批并发重叠，记录第二批的启动间隔和耗时；通道模式还核对第二批复用同三条执行流。重连后验证跨宿主拒绝、逆序批等、取回、退出码和批量确认。不要与 `--migration` 或 `--disconnect` 混用。
 
 ## SSH 延迟：先看已有任务，再做对照
 

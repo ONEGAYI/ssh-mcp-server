@@ -51,6 +51,58 @@ print('WSL clean: no helpers/tasks or temp root', flush=True)
 const python = code => "exec(__import__('base64').b64decode('" + Buffer.from(code).toString('base64') + "'))";
 const command = batch => 'sleep 3; printf field-' + batch;
 
+const channels = process.argv.includes('--channels');
+if (channels && !batchProbe) throw new Error('--channels requires --batch');
+const framedStarts = new Map();
+
+// The loopback peer only forwards complete, parsed frames for the fixed
+// probe commands. It never accepts an arbitrary interactive SSH stream.
+function serveFrames(channel, agent, scoped, remote, workers) {
+  const child = spawn('wsl.exe', [...wsl, 'HOME=' + remote, 'TMPDIR=' + remote,
+    '/usr/bin/python3', '-B', agent, '--root', scoped, 'task_channel'], { windowsHide: true, timeout: 30000 });
+  workers.add(child);
+  child.stdin.on('error', () => {});
+  child.stdout.pipe(channel, { end: false });
+  child.stderr.pipe(channel.stderr, { end: false });
+  const end = () => child.stdin.end();
+  channel.once('end', end);
+  channel.once('close', end);
+  child.once('close', code => {
+    workers.delete(child);
+    if (!channel.destroyed) { channel.exit(code ?? 1); channel.end(); }
+  });
+  let tail = Buffer.alloc(0);
+  channel.on('data', chunk => {
+    if (child.stdin.writableEnded) return;
+    tail = Buffer.concat([tail, chunk]);
+    try {
+      assert.ok(tail.length <= 8192);
+      const end = tail.indexOf(10);
+      if (end < 0) return;
+      assert.equal(end, tail.length - 1);
+      const [seq, action, item] = JSON.parse(tail.toString('utf8'));
+      tail = Buffer.alloc(0);
+      assert.ok(Number.isSafeInteger(seq) && seq > 0);
+      assert.equal(item.protocol, 2);
+      if (action === 'task_register') {
+        assert.ok(parallelCommands.some(row => row.command === item.command));
+        assert.equal(item.cwd, remote + '/a');
+        assert.deepEqual(item.env, {});
+      } else {
+        assert.equal(action, 'task_start');
+        assert.equal(item.quick, true);
+        assert.match(item.jobId, /^[a-f0-9-]{36}$/);
+        assert.ok(!framedStarts.has(item.jobId));
+        framedStarts.set(item.jobId, child.pid);
+      }
+      child.stdin.write(JSON.stringify([seq, action, item]) + '\n');
+    } catch {
+      child.stdin.end();
+      channel.close();
+    }
+  });
+}
+
 async function peer(pack, remote) {
   // Capture the exact installer and verified helper image from this offline package.
   const { RemoteAgentClient } = await import(pathToFileURL(join(pack, 'build/services/remote-agent-client.js')));
@@ -85,6 +137,11 @@ async function peer(pack, remote) {
         const action = commandTemplate.startsWith(prefix)
           ? /^'(handshake|maintenance|task_register|task_start|status|wait_snapshot|output|cancel|ack|ack_batch|file_[a-z_]+|transfer_[a-z_]+|resource_[a-z_]+)'$/.exec(commandTemplate.slice(prefix.length))?.[1]
           : null;
+        if (channels && commandTemplate === prefix + "'task_channel'") {
+          const stream = accept();
+          stream.on('error', () => {});
+          return serveFrames(stream, target.replace(state, scoped), scoped, remote, workers);
+        }
         if (!action && commandTemplate !== installer) return reject();
         const channel = accept(), chunks = [];
         channel.on('error', () => {});
@@ -164,9 +221,8 @@ function run(exe, args, options = {}) {
 async function check(root, pack, remote, config) {
   const cwd = join(root, '工程 A'), home = join(root, 'home'), sshConfigFile = join(home, 'ssh.json');
   await mkdir(home); await mkdir(cwd);
-  // This peer validates a whole request at EOF. Use single-shot exec channels
-  // for each command, never an unchecked bidirectional task_channel.
-  const lab = batchProbe ? { ...config, commandTemplate: '<command>' } : config;
+  // Preserve the original template/one-shot scenario unless explicitly testing framed lanes.
+  const lab = batchProbe && !channels ? { ...config, commandTemplate: '<command>' } : config;
   await writeFile(sshConfigFile, JSON.stringify({ lab }));
   const node = join(pack, 'runtime/node.exe');
   const env = {
@@ -279,21 +335,47 @@ async function check(root, pack, remote, config) {
           [[0, 'exited', 0], [1, 'exited', 1], [2, 'exited', 2]]);
         const jobIds = results.map(r => r.jobId);
         assert.equal(new Set(jobIds).size, 3);
+        if (channels) {
+          assert.ok(jobIds.every(id => framedStarts.has(id)), 'all three starts must use a task channel');
+          assert.equal(new Set(jobIds.map(id => framedStarts.get(id))).size, 3, 'independent streams');
+        }
         const times = results.map(r => r.stdout.text.trim().split('\n').map(BigInt));
         const lastStart = times.map(([start]) => start).reduce((a, b) => a > b ? a : b);
         const firstEnd = times.map(([, end]) => end).reduce((a, b) => a < b ? a : b);
         assert.ok(firstEnd > lastStart, 'remote execution intervals did not overlap');
+        // A second, independent batch distinguishes actual reuse from
+        // opening three fresh SSH execs every time. Keep both batches' IDs.
+        const warmStart = performance.now();
+        const { results: warm } = await call('remote_bash', { commands: parallelCommands });
+        const elapsed = performance.now() - warmStart;
+        const warmIds = warm.map(row => row.jobId);
+        assert.equal(new Set([...jobIds, ...warmIds]).size, 6);
+        assert.deepEqual(warm.map(r => [r.index, r.state, r.exitCode]),
+          [[0, 'exited', 0], [1, 'exited', 1], [2, 'exited', 2]]);
+        if (channels) {
+          const lanes = ids => new Set(ids.map(id => framedStarts.get(id)));
+          assert.deepEqual(lanes(warmIds), lanes(jobIds), 'second batch must reuse the three live helpers');
+        }
+        const starts = warm.map(row => BigInt(row.stdout.text.trim().split('\n')[0]));
+        const skew = starts.reduce((a, b) => a > b ? a : b) - starts.reduce((a, b) => a < b ? a : b);
+        console.log(host, 'second batch (ms):', Math.round(elapsed), 'start spread (ms):', Number(skew) / 1e6);
+        assert.deepEqual((await call('remote_ack', { jobIds: warmIds })).acknowledged, warmIds);
         await hosts[host].close();
         hosts[host] = await connect(host);
         const denied = await other.call('remote_output', { binding: 'a', jobIds });
         assert.ok(denied.results.length === 3 && denied.results.every(r => r.code === 'TASK_SCOPE_MISMATCH'));
+        const deniedWait = await other.call('remote_wait', { binding: 'a', jobIds });
+        assert.deepEqual(deniedWait.results.map(r => r.code), jobIds.map(() => 'TASK_SCOPE_MISMATCH'));
+        const waits = await call('remote_wait', { jobIds: [...jobIds].reverse(), waitTimeoutMs: 5000 });
+        assert.deepEqual(waits.results.map(r => [r.jobId, r.task?.exitCode, r.timedOut]),
+          [...results].reverse().map(r => [r.jobId, r.exitCode, false]));
         const pages = await call('remote_output', { jobIds: [...jobIds].reverse() });
         assert.deepEqual(pages.results.map(r => [r.jobId, r.exitCode, r.stdout.text]),
           [...results].reverse().map(r => [r.jobId, r.exitCode, r.stdout.text]));
         assert.deepEqual((await call('remote_ack', { jobIds })).acknowledged, jobIds);
         assert.deepEqual((await call('remote_pending')).tasks, []);
         console.log(host, '3 independent jobs, common overlap (ms):', Number(firstEnd - lastStart) / 1e6,
-          'reconnect, scope, reverse output, ack, pending=0');
+          channels ? '3 framed lanes' : 'one-shot', 'reconnect, scope, batch wait, reverse output, ack, pending=0');
         continue;
       }
       if (!interrupt) {

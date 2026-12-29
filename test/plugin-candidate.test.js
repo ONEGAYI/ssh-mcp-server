@@ -36,6 +36,10 @@ it('candidate registration keeps constraints and annotations in a 21-tool host-o
     ...['stdoutOffset', 'stderrOffset', 'tail', 'maxBytes'].map(k => ({ jobIds: ['a'], [k]: k === 'tail' ? false : 1 }))]) {
     assert.equal(valid('remote_output', args), false, 'published output: ' + JSON.stringify(args));
   }
+  for (const args of [{}, { jobId: 'a', jobIds: ['b'] }, { jobIds: ['a','a'] }, { jobIds: ['../a'] }]) {
+    assert.equal(valid('remote_wait', args), false);
+  }
+  assert.ok(valid('remote_wait', { jobIds: ['a','b'], waitTimeoutMs: 10000 }));
   for (const args of [{ jobId: 'a', tail: true }, { jobIds: ['a', 'b'], format: 'base64' }]) assert.ok(valid('remote_output', args));
   assertPluginDirectory(tools, t, 'candidate');
   const call = (name, args = {}) => client.callTool({ name, arguments: args, _meta: { callId: 'call' } });

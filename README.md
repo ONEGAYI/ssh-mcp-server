@@ -310,7 +310,7 @@ ZCode / Codex 插件的 `remote_search`（搜内容）与 `remote_find`（找文
 }
 ```
 
-`results` 与输入顺序一致，每条任务有自己的 `jobId`。用 `remote_output({ "jobIds": ["job_A", "job_B"] })` 一次取回多个结果，处理后用 `remote_ack` 批量确认。失败按项处理，不整批重发。详见[并行调用与续读](docs/design/usage.md#parallel-commands)。
+每条任务有自己的 `jobId`，`results` 与输入顺序一致。直接用 `remote_output({ "jobIds": ["job_A", "job_B"] })` 取现有输出。只有下一步必须等结果或需核对启动时，才用 `remote_wait({ "jobIds": ["job_A", "job_B"], "waitTimeoutMs": 10000 })` 并行观察一次，整批最多 10 秒。超时不轮询，失败不重发整批，处理完终态结果再用 `remote_ack` 确认。详见[并行调用与续读](docs/design/usage.md#parallel-commands)。
 
 **全局调整等待时间**：直接告诉 Agent“把 SSH MCP 默认等待时间改为 5 秒”，或在本机用户目录的 `~/.ssh-mcp-settings.json` 中设置 `inlineWaitMs`。例如希望最多等待 5 秒：
 

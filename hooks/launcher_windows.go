@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -250,6 +251,22 @@ func tryResident(host, exe string, body []byte, gate *atomic.Bool) string {
 }
 
 func main() {
+	// No PID argument: report only the invoking service's own Windows
+	// creation FILETIME, in the same 100 ns ticks as ToFileTimeUtc().
+	if len(os.Args) == 2 && os.Args[1] == "parent-start" {
+		const queryLimitedInformation = 0x1000
+		parent, err := syscall.OpenProcess(queryLimitedInformation, false, uint32(os.Getppid()))
+		if err != nil {
+			return
+		}
+		defer syscall.CloseHandle(parent)
+		var created, exited, kernel, user syscall.Filetime
+		if syscall.GetProcessTimes(parent, &created, &exited, &kernel, &user) == nil {
+			ticks := uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)
+			os.Stdout.WriteString(strconv.FormatUint(ticks, 10))
+		}
+		return
+	}
 	if len(os.Args) != 2 || (os.Args[1] != "codex" && os.Args[1] != "zcode") {
 		return
 	}

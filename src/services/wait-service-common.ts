@@ -4,6 +4,9 @@ import { chmod, link, mkdir, open, readFile, rename, stat, unlink } from "node:f
 import { createConnection } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+declare const __SSH_MCP_NATIVE_HOOK__: boolean;
 
 export const WAIT_SERVICE_PROTOCOL_VERSION = 2;
 export const WAIT_SERVICE_STATE_DIR_ENV = "SSH_MCP_SERVICE_STATE_DIR";
@@ -347,6 +350,13 @@ async function linuxProcessStartTime(pid: number): Promise<string | undefined> {
 }
 
 async function windowsProcessStartTime(pid: number): Promise<string | undefined> {
+  // Only a packaged service asking about itself may use the parent probe.
+  // Existing process inspection and non-native builds retain the old path.
+  if (pid === process.pid && typeof __SSH_MCP_NATIVE_HOOK__ !== "undefined" && __SSH_MCP_NATIVE_HOOK__) {
+    const launcher = fileURLToPath(new URL("../cli/hook-windows.exe", import.meta.url));
+    const native = await runCommand(launcher, ["parent-start"], 500);
+    if (native.code === 0 && /^[1-9]\d{15,18}$/.test(native.stdout)) return `win:${native.stdout}`;
+  }
   const script = `try { $p = Get-Process -Id ${pid} -ErrorAction Stop; [Console]::Out.Write($p.StartTime.ToFileTimeUtc()) } catch { exit 3 }`;
   const result = await runCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], 5000);
   if (result.code !== 0) return undefined;

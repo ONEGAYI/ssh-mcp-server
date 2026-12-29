@@ -196,7 +196,8 @@ function isAuthMethodAllowedByServer(
  */
 export class SSHConnectionManager {
   private static instance: SSHConnectionManager;
-  private taskChannels = new Map<string, TaskChannel>();
+  // One independent stream per parallel command. No queue or replay.
+  private readonly taskChannels = new Map<string, Set<TaskChannel>>();
   private clients: Map<string, Client> = new Map();
   private configs: SshConnectionConfigMap = {};
   private connected: Map<string, boolean> = new Map();
@@ -524,19 +525,27 @@ export class SSHConnectionManager {
         !config.commandWhitelist?.length && !config.commandBlacklist?.length) {
       this.assertCommandAllowed(frame.command, name);
       const key = name || this.defaultName;
-      let channel = this.taskChannels.get(key);
-      if (channel && !channel.busy && (channel.expired || channel.client !== client || channel.command !== frame.command)) {
-        channel.close();
-        channel = undefined;
+      const channels = this.taskChannels.get(key) ?? new Set<TaskChannel>();
+      for (const channel of channels) {
+        if (channel.busy) continue;
+        if (channel.expired || channel.client !== client || channel.command !== frame.command) {
+          channel.close();
+          continue;
+        }
+        return channel.exchange(frame, input, timeout, options.beforeSend);
       }
-      if (!channel && frame.action !== "ack_batch") {
+      // A cold acknowledgement or overflow uses the ordinary one-shot
+      // exchange. Once a stream has been selected, never retry its frame.
+      if (frame.action !== "ack_batch" && channels.size < 4) {
         const limit = this.getMaxOutputBytes(config);
-        channel = new TaskChannel(client, frame.command, Math.min(limit || 1024 * 1024, 1024 * 1024), () => {
-          if (this.taskChannels.get(key) === channel) this.taskChannels.delete(key);
+        const channel = new TaskChannel(client, frame.command, Math.min(limit || 1024 * 1024, 1024 * 1024), () => {
+          channels.delete(channel);
+          if (!channels.size && this.taskChannels.get(key) === channels) this.taskChannels.delete(key);
         });
-        this.taskChannels.set(key, channel);
+        channels.add(channel);
+        this.taskChannels.set(key, channels);
+        return channel.exchange(frame, input, timeout, options.beforeSend);
       }
-      if (channel && !channel.busy) return channel.exchange(frame, input, timeout, options.beforeSend);
     }
     const finalCommand = config.commandTemplate ? applyCommandTemplate(config.commandTemplate, command) : command;
     return new Promise((resolve, reject) => {
@@ -1139,7 +1148,9 @@ export class SSHConnectionManager {
    * Disconnect SSH connection
    */
   public disconnect(): void {
-    for (const channel of this.taskChannels.values()) channel.close();
+    for (const channels of this.taskChannels.values()) {
+      for (const channel of channels) channel.close();
+    }
     for (const timeoutId of this.pendingStatusCollections.values()) {
       clearTimeout(timeoutId);
     }
@@ -2658,7 +2669,7 @@ export class SSHConnectionManager {
   }
 
   private clearConnectionState(key: string): void {
-    this.taskChannels.get(key)?.close();
+    for (const channel of this.taskChannels.get(key) ?? []) channel.close();
     const pendingStatusCollection = this.pendingStatusCollections.get(key);
     if (pendingStatusCollection) {
       clearTimeout(pendingStatusCollection);

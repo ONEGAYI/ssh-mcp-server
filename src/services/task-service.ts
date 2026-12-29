@@ -5,7 +5,7 @@ import { isAbsolute, join } from "node:path";
 import { identityStateDirectory } from "../config/workspace.js";
 import { DEFAULT_INLINE_WAIT_MS } from "../config/inline-wait.js";
 import { RemoteAgentError, type ExchangeOptions, type ExchangePhase } from "./remote-agent-client.js";
-import { mapStateFiles, StateFileIndex } from "./local-state-index.js";
+import { HookTaskIndex, mapStateFiles, StateFileIndex, version } from "./local-state-index.js";
 import { launchWallTrace, traceStage, traceWorker } from "./performance-trace.js";
 import { boundedCommandPreview } from "./wait-service-events.js";
 
@@ -373,7 +373,7 @@ export class TaskService {
    * reconciles ambiguity and never starts a second copy of an existing task.
    * Protocol-v2 records replay through task_start; legacy records keep the
    * legacy full-request replay entry. */
-  async reconcile(jobId: string): Promise<void> {
+  async reconcile(jobId: string, signal?: AbortSignal): Promise<void> {
     const record = await this.record(jobId);
     if (record.dispatchGuarded || await this.rejection(jobId)) return;
     try {
@@ -381,9 +381,10 @@ export class TaskService {
       if (receipt.confirmed === true) return;
       throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid startup receipt");
     } catch (error) { if (!isMissing(error)) throw error; }
+    throwIfWaitAborted(signal);
     try {
-      if (record.protocol === 2) await this.remote.call("task_start", { protocol: 2, jobId });
-      else await this.remote.call("start", record as unknown as Record<string, unknown>);
+      if (record.protocol === 2) await this.remote.call("task_start", { protocol: 2, jobId }, { signal });
+      else await this.remote.call("start", record as unknown as Record<string, unknown>, { signal });
     } catch (error) { if (await this.saveRejection(jobId, error)) return; throw error; }
     await atomicJson(join(this.taskPath(jobId), "started.json"), { confirmed: true });
   }
@@ -407,10 +408,17 @@ export class TaskService {
     return this.unacknowledged(record => record.sessionId === sessionId && sameOrigin(record.origin, origin), id => this.record(id));
   }
 
-  /** ZCode's recovery hook also checks the pre-v2 eligibility of legacy rows. */
+  /** Legacy ZCode callers additionally include unscoped registrations. */
   async pendingForZcode(sessionId: string, origin: TaskOrigin): Promise<TaskRecord[]> {
     return this.unacknowledged(record => record.sessionId === sessionId && origin.host === "zcode"
       && (!record.origin || sameOrigin(record.origin, origin)), id => this.record(id));
+  }
+
+  /** Negative history hints are reserved for short-lived, offline hooks. */
+  async pendingForHook(sessionId: string, origin: TaskOrigin): Promise<TaskRecord[]> {
+    return this.unacknowledged(record => record.sessionId === sessionId &&
+      (sameOrigin(record.origin, origin) || (origin.host === "zcode" && !record.origin)),
+      id => this.record(id), this.registryIssues, undefined, sessionId);
   }
 
   /** Binding-level (every session) unacknowledged registrations. The remove
@@ -436,7 +444,7 @@ export class TaskService {
 
   private async unacknowledged<T extends Pick<TaskRecord, "sessionId" | "createdAt">>(
     matches: ((record: T) => boolean | Promise<boolean>) | null, load: (id: string) => Promise<T>,
-    issues = this.registryIssues, acknowledgements?: Map<string, boolean>,
+    issues = this.registryIssues, acknowledgements?: Map<string, boolean>, hookSession?: string,
   ): Promise<T[]> {
     issues.length = 0;
     let entries;
@@ -444,7 +452,11 @@ export class TaskService {
     catch (error) { if (isMissing(error)) return []; throw error; }
     const names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name);
     if (acknowledgements) this.summaries.retain(names.map(id => join(this.directory, id, "record.json")));
+    const history = hookSession ? await HookTaskIndex.open(this.directory, this.workspaceId, names) : undefined;
     const records = await mapStateFiles(names, async jobId => {
+      const path = join(this.directory, jobId);
+      const probe = await history?.probe(jobId, path, hookSession!);
+      if (probe?.skip) return;
       let record: T;
       try { record = await load(jobId); }
       catch (error) {
@@ -453,10 +465,15 @@ export class TaskService {
         issues.push({ jobId, code });
         return;
       }
-      if (matches && !await matches(record)) return;
+      if (matches && !await matches(record)) {
+        if (history && record.sessionId !== hookSession) await history.remember(jobId, path, probe?.stamp, record.sessionId);
+        return;
+      }
       try {
+        const ack = history && await version(join(path, "ack.json")).catch(() => undefined);
         const handled = await this.isAcknowledged(jobId);
         acknowledgements?.set(jobId, handled);
+        if (handled && ack) await history?.remember(jobId, path, probe?.stamp, record.sessionId, ack);
         if (!handled) return record;
       } catch {
         issues.push({ jobId, code: "INVALID_ACKNOWLEDGEMENT" });
@@ -464,6 +481,8 @@ export class TaskService {
         return record;
       }
     });
+    const snapshot = history?.snapshot();
+    if (history && snapshot) await atomicJson(history.path, snapshot).catch(() => undefined);
     return records.filter((record): record is T => record !== undefined)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
@@ -601,6 +620,8 @@ export class TaskService {
     waitTimeoutMs?: number;
     /** MCP observes sizes only; CLI output streaming keeps its original path. */
     snapshotOnly?: boolean;
+    /** Preserve observed progress if the outer batch deadline wins the race. */
+    onSnapshot?: (task: RemoteTask) => void;
     onOutput?: (stream: "stdout" | "stderr", data: Buffer) => void;
     displayBytes?: number;
     signal?: AbortSignal;
@@ -638,7 +659,7 @@ export class TaskService {
         throwIfWaitAborted(signal);
         try {
           if (!reconciled) {
-            if (await guarded(observedBefore(this.reconcile(jobId), deadline)) === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
+            if (await guarded(observedBefore(this.reconcile(jobId, signal), deadline)) === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
             reconciled = true;
             if (await guarded(this.rejection(jobId))) return { task: await guarded(this.status(jobId)), timedOut: false, stdoutOffset, stderrOffset };
           }
@@ -647,7 +668,7 @@ export class TaskService {
             traceStage("snapshot");
             const snapshot = await guarded(observedBefore(this.remote.call<{
               task: RemoteTask; stdoutOffset: number; stderrOffset: number;
-            }>("wait_snapshot", { jobId }), deadline));
+            }>("wait_snapshot", { jobId }, { signal }), deadline));
             traceStage("result");
             if (snapshot === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
             if (!snapshot?.task || ![snapshot.stdoutOffset, snapshot.stderrOffset].every(n => Number.isSafeInteger(n) && n >= 0)) {
@@ -657,6 +678,7 @@ export class TaskService {
             traceWorker(snapshot.task);
             ({ stdoutOffset, stderrOffset } = snapshot);
             last = { jobId, state: snapshot.task.state };
+            options.onSnapshot?.(last);
             if (TERMINAL.has(last.state) || last.state === "unknown") {
               const task = await guarded(observedBefore(this.saveCompletion(jobId, snapshot.task), deadline));
               return { task: task === WAIT_ELAPSED ? last : task, timedOut: task === WAIT_ELAPSED, stdoutOffset, stderrOffset };
@@ -695,6 +717,7 @@ export class TaskService {
           firstSnapshot = false;
           if (!(error as { retriable?: boolean })?.retriable) throw error;
           last = { jobId, state: "unknown", reason: "CONNECTION_UNAVAILABLE" };
+          options.onSnapshot?.(last);
           if (Date.now() >= deadline) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
           retryDelay = Math.min(Math.max(500, retryDelay) * 2, 8000);
         }

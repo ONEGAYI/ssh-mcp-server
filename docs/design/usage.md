@@ -398,6 +398,7 @@ ZCode / Codex 插件的 `remote_search` 和 `remote_find` 按以下优先级选�
 
 按输入顺序读取 `results`（`index` 从 0 开始），逐条保留 `jobId`。没有整批编号。所有命令共用一段首屏等待窗口，不按条数累加；长任务可整批传 `background: true`。一条仍在运行不影响处理其他终态结果。检查非零退出码和每项的 `code`、`nextAction`；即使有失败也不要整批重发。涉及不确定派发时只查原编号，丢失回执则在原会话用 `remote_pending` 找回。
 
+- **一次短观察**：只在确有依赖或启动回执不明时，用 `remote_wait({ "jobIds": ["job_A", "job_B"], "waitTimeoutMs": 10000 })`。同绑定传 1–4 个不同编号，共用一次等待时间（默认 1 秒，最多 10 秒）。逐项看 `task.state`、`timedOut` 或 `code`；部分超时不抹掉已完成项。超时不取消任务，不轮询、不重发。单任务仍用 `jobId`，不要和 `jobIds` 一起传。
 - **一次取回**：`remote_output({ "jobIds": ["job_A", "job_B"] })`，示例编号换成实际值。同一绑定、同一会话内传 1–4 个不同编号，按输入顺序读取一次快照。检查每项的状态、已有退出码和输出。允许 `format: "base64"`；指定偏移、尾读或页长时用单条 `jobId`。
 - **续读与确认**：批量首屏每流最多 4096 字节。体积较大时可返回 Base64，或用 `hasMore: true` 和 `nextOffset: 0` 表示此流尚未读取；按各流字节游标单独续读。只确认已处理的终态：`remote_ack({ "jobIds": ["job_A", "job_B"] })`。若只想停止一条，用它自己的 `jobId` 调用 `remote_cancel`。
 
