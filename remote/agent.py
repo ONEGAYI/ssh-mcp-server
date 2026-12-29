@@ -15,7 +15,15 @@ import subprocess
 import sys
 import time
 import uuid
-from common import AgentError, atomic_json, read_json
+sys.dont_write_bytecode = True
+from common import AgentError, read_json
+import ledger
+
+
+def atomic_json(path, value):
+    """Agent-owned records are under jobs/<id>, except the protocol marker."""
+    root = path.parent if path.name == 'protocol.json' else path.parents[2]
+    ledger.state_json(root, path, value)
 
 
 PROTOCOL = 'SSH_MCP_V1 '
@@ -23,9 +31,6 @@ PROTOCOL_VERSION = 2
 DEFAULT_INLINE_WAIT_MS = 10000
 MAX_INLINE_WAIT_MS = 20000
 TERMINAL = frozenset(('exited', 'cancelled', 'interrupted'))
-# Task log writes are an unbounded unknown increment: past this many bytes
-# the worker re-checks the workspace quota (spec 7.2) before saving more.
-LOG_QUOTA_CHECK_BYTES = 1024 * 1024
 # Query actions that also trigger a throttled lazy reclamation round (#16).
 # Single definition lives in reclaim.py; importing keeps the copies from
 # drifting apart when an action is added or renamed.
@@ -316,7 +321,8 @@ def task_start(root, request, channel=False, launch_id=None):
             # The following durable state commit also syncs this directory
             # entry before a worker can exist. Preserve the copy on non-link FS.
             try:
-                os.link(str(path / 'registration.json'), str(path / 'request.json'))
+                with ledger.state_change(root, path / 'request.json'):
+                    os.link(str(path / 'registration.json'), str(path / 'request.json'))
             except FileExistsError:
                 raise
             except OSError:
@@ -437,7 +443,7 @@ def publish_running(path, state):
 def worker(root, job_id, channel=False):
     path = job_path(root, job_id)
     # Never run a second worker for the same task, including after a crash.
-    with (path / 'worker.claim').open('x') as claim:
+    with ledger.state_change(root, path / 'worker.claim'), (path / 'worker.claim').open('x') as claim:
         claim.write(str(os.getpid()))
     request = read_json(path / 'request.json')
     state = read_json(path / 'state.json')
@@ -480,14 +486,13 @@ def worker(root, job_id, channel=False):
 
 
 def log_allowance(root, first_chunk_bytes, job_id, written, before_scan=None):
-    # Preserve the established fail-open behavior for an unavailable ledger:
-    # do not discard diagnostics, and retry accounting at the next block.
+    # Drain the pipes even on accounting failure, but never issue credit
+    # without a durable grant. Cancellation and timeout remain observable.
     try:
-        import ledger
         return ledger.log_allowance(root, 0 < first_chunk_bytes <= ledger.SHORT_LOG_BYTES,
                                     job_id, written, before_scan=before_scan)
-    except Exception:
-        return LOG_QUOTA_CHECK_BYTES
+    except (AgentError, OSError, ValueError):
+        return 0
 
 
 def collect_process(root, process, path, request, stdout, stderr, finish_running=None):
@@ -712,7 +717,8 @@ def cleanup(root, request):
         atomic_json(path / 'purged.json', {'purgedAt': time.time()})
         for name in ('stdout', 'stderr', 'launcher.log'):
             try:
-                (path / name).unlink()
+                with ledger.state_change(root, path / name):
+                    (path / name).unlink()
             except FileNotFoundError:
                 pass
         purged.append(path.name)
@@ -743,7 +749,6 @@ def task_channel(root):
     """Short-lived, one request at a time on an existing SSH exec channel."""
     # Load worker libraries once while the channel is single-threaded.
     # Threads are created only in the detached worker after starting bash.
-    import ledger
     import threading
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # reap detached workers
     original = root.stat()

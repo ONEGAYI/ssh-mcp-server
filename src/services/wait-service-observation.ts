@@ -226,6 +226,17 @@ function taskDirectoryFor(config: WorkspaceConfig, jobId: string): string {
   return join(identityStateDirectory(config.localStateDir, config.identity), "tasks", jobId);
 }
 
+function remoteDurationMs(task: RemoteTask): number | undefined {
+  const end = task.completedAt;
+  if (typeof end !== "number" || !Number.isFinite(end)) return undefined;
+  for (const start of [task.createdAt, task.startedAt]) {
+    if (typeof start !== "number" || start <= 0 || start > end) continue;
+    const elapsed = Math.round((end - start) * 1000);
+    if (Number.isSafeInteger(elapsed)) return elapsed;
+  }
+  return undefined;
+}
+
 function completedAtIso(task: RemoteTask, nowMs: number): string {
   const completed = task.completedAt;
   if (typeof completed === "number" && Number.isFinite(completed)) {
@@ -918,6 +929,7 @@ export class TaskObservationEngine {
         ...(typeof task.exitCode === "number" && Number.isFinite(task.exitCode) ? { exitCode: Math.trunc(task.exitCode) } : {}),
         ...(typeof task.reason === "string" && task.reason.length > 0 ? { reason: task.reason.slice(0, 500) } : {}),
         createdAt: Number.isFinite(Date.parse(record.createdAt)) ? record.createdAt : registration.createdAt,
+        remoteDurationMs: remoteDurationMs(task),
         completedAt,
       });
       const written = await writeCompletionEvent(event, { stateDir: this.paths.stateDir });

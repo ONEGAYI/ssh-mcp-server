@@ -24,7 +24,7 @@ import secrets
 import stat
 import time
 import uuid
-from common import AgentError, atomic_json, read_json
+from common import AgentError, read_json
 import ledger
 from locks import acquire_slots
 
@@ -721,16 +721,16 @@ class FileService:
         record = {'session': self.session, 'path': str(path), 'version': version, 'ranges': ranges, 'size': size,
                   'lastSuccessAt': now, 'expiresAt': now + READ_TOKEN_TTL_SECONDS}
         if key is not None:
-            atomic_json(self.reads / (key + '.json'), record)
+            ledger.state_json(self.root, self.reads / (key + '.json'), record)
         else:
             while True:
                 key = 'r_' + ''.join(secrets.choice(READ_TOKEN_ALPHABET) for _ in range(12))
                 try:
-                    atomic_json(self.reads / (key + '.json'), record, overwrite=False)
+                    ledger.state_json(self.root, self.reads / (key + '.json'), record, overwrite=False)
                 except FileExistsError:
                     continue
                 break
-        atomic_json(self.read_index(path), {'readToken': key, 'editHistory': prune_edit_history(history or [], now)})
+        ledger.state_json(self.root, self.read_index(path), {'readToken': key, 'editHistory': prune_edit_history(history or [], now)})
         return {'readToken': key, 'version': version, 'size': size, 'complete': covers(ranges, 0, size)}
 
     def grant_read(self, path, version, size, bom_size, start, delivered_end):

@@ -237,7 +237,9 @@ it('observes an inbox registration to a terminal state, writes one completion ev
       assert.equal('lastError' in runningStatus, false);
       assert.equal(JSON.stringify(runningStatus).includes('SECRET_ENV'), false);
 
-      remote.complete(record.jobId, { state: 'exited', exitCode: 0, completedAt: completedAtSeconds });
+      // The remote clock is 1.63 s behind the local task record.
+      remote.complete(record.jobId, { state: 'exited', exitCode: 0,
+        createdAt: completedAtSeconds - 6.63, startedAt: completedAtSeconds - 6, completedAt: completedAtSeconds });
       const expectedEventId = createHash('sha256')
         .update(JSON.stringify([config.identity, record.jobId, 'exited', completedAtSeconds]))
         .digest('hex');
@@ -253,7 +255,7 @@ it('observes an inbox registration to a terminal state, writes one completion ev
       assert.equal(stored.profilePath, profilePath);
       assert.equal(stored.state, 'exited');
       assert.equal(stored.exitCode, 0);
-      assert.equal(stored.durationMs, 5000);
+      assert.equal(stored.durationMs, 6630);
       assert.equal(stored.createdAt, record.createdAt);
       assert.equal(stored.completedAt, new Date(completedAtSeconds * 1000).toISOString());
       assert.deepEqual(stored.delivery, { status: 'pending', attempts: 0 });
