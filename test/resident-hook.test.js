@@ -60,6 +60,12 @@ test('native launcher uses the pinned MCP, never grants unpaired ownership, and 
     const { hooks } = JSON.parse(await readFile(join(plugin, 'hooks/hooks.json'), 'utf8'));
     const [exe, args] = hookCommand(process.execPath, plugin, host, hooks.PreToolUse[0].hooks[0]);
     assert.match(exe, /hook-windows\.exe$/);
+    // The bundled launcher's parent creation FILETIME must match the
+    // established registry identity exactly (including the low ticks).
+    const { queryProcessStartTime } = await import('../build/services/wait-service-common.js');
+    const { stdout: ticks } = await promisify(execFile)(exe, ['parent-start'], { cwd, env, timeout: 2000, windowsHide: true });
+    assert.match(ticks, /^[0-9]+$/);
+    assert.equal('win:' + ticks, await queryProcessStartTime(process.pid));
     assert.match(await readFile(join(plugin, 'THIRD_PARTY_NOTICES.txt'), 'utf8'), /The Go Authors/);
     const client = new Client({ name: 'test', version: '1' });
     const wire = new StdioClientTransport({ command: process.execPath, args: [codex ? 'build/core/codex-server.js' : 'build/core/plugin-zcode.js'], cwd: plugin, env });

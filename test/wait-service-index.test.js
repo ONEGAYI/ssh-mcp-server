@@ -83,6 +83,61 @@ async function fixture(t) {
   return { tasks, pending, engine, taskDir, eventPaths, ids, meta, sample, stateDir };
 }
 
+it('fresh Stop and Prompt processes skip unchanged foreign and acknowledged history but detect replacements', async t => {
+  const { taskDir, eventPaths, ids, meta, stateDir, sample } = await fixture(t);
+  const { runUserPromptSubmitInput, runStopHookInput } = await import('../build/cli/plugin-hook.js');
+  const config = await loadWorkspaceConfig(meta.profilePath, 'zcode');
+  const root = dirname(meta.profilePath);
+  const env = { ...process.env, HOME: root, USERPROFILE: root, SSH_MCP_SERVICE_STATE_DIR: stateDir };
+  const status = async () => ({ running: false, service: null });
+  const deps = { env, getServiceStatus: status, ensureService: status };
+  const event = { cwd: root, session_id: 'own' };
+  const stop = () => runStopHookInput({ ...event, hook_event_name: 'Stop' }, deps);
+  const prompt = async () => (await runUserPromptSubmitInput(
+    { ...event, hook_event_name: 'UserPromptSubmit' }, deps)).hookSpecificOutput.additionalContext;
+  const record = id => join(taskDir(id), 'record.json');
+  const ack = id => join(taskDir(id), 'ack.json');
+  const { taskOriginFor } = await import('../build/services/task-origin.js');
+  const origin = await taskOriginFor(config, 'zcode');
+  await Promise.all(eventPaths.map(file => fs.unlink(file)));
+  for (const [index, jobId] of ids.entries()) {
+    const row = JSON.parse(await fs.readFile(record(jobId)));
+    await fs.writeFile(record(jobId), JSON.stringify({ ...row, origin, protocol: 2, schemaVersion: 2,
+      sessionId: index % 2 ? 'foreign' : 'own', command: 'private-command', env: { secret: 'not-in-cache' } }));
+    if (!(index % 2)) await fs.writeFile(ack(jobId), JSON.stringify({ jobId, acknowledgedAt: row.createdAt }));
+  }
+  sample('seed');
+  assert.equal((await stop()).workFound, false);
+  assert.equal(sample('cold Stop').record, ids.length);
+  assert.doesNotMatch(await prompt(), /未确认任务/);
+  const warm = sample('warm Prompt');
+  assert.equal(warm.record + warm.ack, 0);
+  const cache = join(dirname(taskDir(ids[0])), '.hook-index.json');
+  assert.doesNotMatch(await fs.readFile(cache, 'utf8'), /private-command|not-in-cache|\/work/);
+  const changed = record(ids[1]);
+  const row = JSON.parse(await fs.readFile(changed));
+  await fs.writeFile(changed + '.new', JSON.stringify({ ...row, sessionId: 'own' }));
+  await fs.rename(changed + '.new', changed);
+  await fs.unlink(ack(ids[0]));
+  await fs.writeFile(ack(ids[2]), '{broken');
+  await fs.writeFile(record(ids[3]), '{broken');
+  const digest = await prompt();
+  for (const id of ids.slice(0,3)) assert.ok(digest.includes(id), digest);
+  assert.match(digest, /无法读取/);
+  assert.doesNotMatch(digest, /job-04|job-05/);
+  await fs.writeFile(cache, '{broken');
+  assert.equal((await stop()).workFound, true, 'a corrupt projection is never a negative result');
+});
+
+it('offline prompt does not reopen the entire completion ledger just to show service status', async t => {
+  const { meta, stateDir, sample } = await fixture(t);
+  const { runUserPromptSubmitInput } = await import('../build/cli/plugin-hook.js');
+  const cwd = dirname(meta.profilePath);
+  const env = { ...process.env, HOME: cwd, USERPROFILE: cwd, SSH_MCP_SERVICE_STATE_DIR: stateDir };
+  await runUserPromptSubmitInput({ cwd, session_id: 'unrelated', hook_event_name: 'UserPromptSubmit' }, { env });
+  assert.equal(sample('offline idle').scans, 1);
+});
+
 it('reuses the task summary index without borrowing another origin or its receipts', async t => {
   const { tasks, taskDir, eventPaths, ids, pending } = await fixture(t);
   const origin = { host: 'codex', environmentId: 'a'.repeat(64), bindingKey: 'b'.repeat(64) };

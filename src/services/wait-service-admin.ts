@@ -167,7 +167,9 @@ async function readOfflineLedgerSummary(options: WaitServiceAdminOptions): Promi
   };
 }
 
-export async function getWaitServiceStatus(options: WaitServiceAdminOptions & { codexEnvironmentId?: string } = {}): Promise<WaitServiceStatusResult> {
+export async function getWaitServiceStatus(options: WaitServiceAdminOptions & {
+  codexEnvironmentId?: string; skipOfflineSummary?: boolean;
+} = {}): Promise<WaitServiceStatusResult> {
   const paths = adminPaths(options);
   const registryRead = await readWaitServiceRegistry(paths.registryPath);
   let incompatible = false;
@@ -194,8 +196,9 @@ export async function getWaitServiceStatus(options: WaitServiceAdminOptions & { 
       }
     }
   }
-  // A notification grant check only needs the live service, never offline task data.
-  const ledger = options.codexEnvironmentId ? undefined : await readOfflineLedgerSummary(options);
+  // Prompt recovery already read both registries. Do not duplicate the
+  // offline walk for a lookup that only consumes the live service status.
+  const ledger = options.codexEnvironmentId || options.skipOfflineSummary ? undefined : await readOfflineLedgerSummary(options);
   if (registryRead.status === "valid") {
     return {
       running: false,

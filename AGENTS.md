@@ -64,7 +64,7 @@
 - `docs/design/plugin-wake-service.md` / `plugin-wake-service-tickets.md` / `plugin-wake-service-acceptance.md`：ZCode 插件化共享等待服务规格（#62–#70 已在集成分支实现，待审查/真实环境验收/合入发布）、票据与集成状态快照、真实 ZCode Desktop 4.2.1 / CentOS 7 验收清单与本地回归记录。
 - `docs/design/wake-single-flight.md`：ZCode 唯一主动唤醒、宿主操作追踪、全局 Prompt 摘要及被动恢复。
 - `docs/design/v5-dual-plugin-spec.md` / `v5-dual-plugin-tickets.md`：v5.0.0 双宿主插件、共享 MCP 与原会话唤醒的目标规格和实施票据（#80–#98）；`docs/design/wake-lab/` 收录立项前的实验与反例，非成品验收。
-- `docs/design/parallel-bash.md`：双端插件批量并行启动、独立任务恢复、批量输出和只读注解契约；`src/core/batch-reply.ts` 处理批量首屏体积，回环验收见 `scripts/probes/v5-field.mjs --batch`。
+- `docs/design/parallel-bash.md`：双端插件批量并行启动、独立任务恢复、批量等待与输出、只读注解和恢复索引契约；`src/core/batch-reply.ts` 处理批量首屏体积，回环验收见 `scripts/probes/v5-field.mjs --batch` 和 `--batch --channels`。
 - `docs/design/lean-workflow-plan.md`：插件轻量回包、单次短观察和按绑定或单次切换的搜索忽略规则；`src/core/task-view.ts`、`src/core/payload-view.ts` 分别处理插件任务和文件、日志、传输视图。
 - `GLOSSARY.md`：工作区、绑定、任务、完成事件、共享等待服务、唤醒账本与插件 hook 等领域术语。
 - `docs/adr/`：已确认的远端兼容约束、ZCode 后台 Shell 回传（已被 ADR-0014 取代）、文件写保护范围，以及非交互任务断线恢复要求；`0014` 记录 ZCode 插件优先与共享等待服务决策（已实现，待验收）。
@@ -84,10 +84,10 @@
 - `src/services/wait-service-*.ts`：共享等待服务协议/服务端/客户端/管理、任务观察、完成事件账本与投递状态机、传输托管；状态目录默认 `~/.ssh-mcp-agent/service/`。`src/cli/service-host.ts` 是服务宿主入口。
 - `src/services/codex-identity.ts` / `windows-sid.ts` / `codex-migration.ts`：Codex 调用配对、Windows 进程 SID 查询、成功探测和旧项目逐绑定迁移。
 - `src/services/warm-preflight.ts` / `plugin-preflight.ts`：ZCode 和 Codex 的 PreToolUse 分别走已绑定热服务握手或本地绑定选择和服务预启动；Codex 的身份配对保留在 `src/cli/codex-pretool.ts`。
-- `hooks/launcher_windows.go` / `src/services/resident-hook.ts`：Windows x64 正式包的原生热钩子，复用现有 MCP 进程并保留 Node 冷回退；开发构建默认关闭，边界和测量方法见 `docs/design/resident-hook.md`。
+- `hooks/launcher_windows.go` / `src/services/resident-hook.ts`：Windows x64 正式包的原生热钩子，复用现有 MCP 并保留 Node 冷回退；启动器还可向父进程提供其 Windows 创建时间。开发构建默认关闭，边界见 `docs/design/resident-hook.md`。
 - `src/cli/codex-wake.ts`：本机用户逐绑定授权、查询和关闭实验提醒。
-- `src/services/task-channel.ts`：同一 SSH 连接内短时复用远端任务执行器，配合 `remote/agent.py` 的 `task_channel`；对照测量见 `docs/design/ssh-latency.md`。
-- `src/services/local-state-index.ts`：任务摘要与完成事件的进程内只读索引；按文件版本复用解析结果，限制并发读取。回归见 `test/wait-service-index.test.js`。
+- `src/services/task-channel.ts` / `src/services/ssh-connection-manager.ts`：同一 SSH 连接按需复用最多四条任务通道，配合 `remote/agent.py` 的 `task_channel`；测量见 `docs/design/ssh-latency.md`。
+- `src/services/local-state-index.ts`：任务摘要与完成事件的进程内只读索引、钩子跨进程任务筛选索引。按文件版本复用结果，限制并发读取。回归见 `test/wait-service-index.test.js`。
 - `src/services/plugin-bindings.ts` / `src/services/workspace-setup.ts`：插件绑定发现与会话归属解析、ZCode/Codex/AGY 项目接入及 `migrate_zcode` 迁移预览/应用。
 - `src/cli/transfer-worker.ts`：旧版独立本机传输驱动入口，仅兼容既有旧记录；当前任务与传输驱动由共享等待服务托管，不再由 MCP/CLI 派生，不是人工 CLI 入口。
 - `src/services/transfer-driver.ts`：驱动、状态与维护共用的 IPC 执行权端点与存活判断。

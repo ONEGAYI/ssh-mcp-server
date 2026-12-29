@@ -10,8 +10,8 @@ export interface TaskFrame {
 
 type Reply = { stdout: Buffer; stderr: string; exitCode: number };
 
-/** A single outstanding request per exec stream. A busy stream is never
- * queued behind: the caller uses an independent one-shot exchange instead. */
+/** One outstanding request per stream. The manager selects another idle
+ * stream, opens a bounded sibling or dispatches a separate one-shot exec. */
 export class TaskChannel {
   private stream?: ClientChannel;
   private id = 0;

@@ -1,7 +1,7 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import { identityStateDirectory } from '../build/config/workspace.js';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
@@ -35,6 +35,97 @@ function chunk(bytes, totalBytes = bytes.length) {
 }
 const page = jobId => ({ jobId, state: 'exited', terminal: true, exitCode: 0, stdout: chunk('ok'), stderr: chunk('') });
 const owned = { record: async () => owner, rejection: async () => undefined };
+
+it('v5 waits once for 1-4 unique owned jobs, preserving scalar and legacy contracts', async () => {
+  const tool = tools({}).get('remote_wait');
+  assert.equal(tool.annotations?.readOnlyHint, undefined, 'wait can reconcile a launch and save completion');
+  const batch = { jobIds: ['first', 'second'] };
+  assert.deepEqual(tool.schema.parse(batch), { ...batch, waitTimeoutMs: 1000 });
+  assert.equal(tools({}, {}, false).get('remote_wait').schema.safeParse(batch).success, false);
+  assert.equal(tool.schema.parse({ jobId: 'first' }).waitTimeoutMs, 1000);
+  for (const args of [{}, { jobIds: [] }, { jobIds: ['../job'] }, { jobIds: ['a', 'a'] },
+    { jobIds: ['1','2','3','4','5'] }, { ...batch, jobId: 'first' }, { ...batch, waitTimeoutMs: 10001 }]) {
+    assert.equal(tool.schema.safeParse(args).success, false, JSON.stringify(args));
+  }
+  const seen = [], gates = [];
+  let released = 0;
+  const wait = tools({ tasks: {
+    record: async id => id === 'foreign' ? { ...owner, sessionId: 'other' } : owner,
+    async wait(jobId, { signal, waitTimeoutMs, snapshotOnly }) {
+      assert.ok(snapshotOnly && waitTimeoutMs <= 700 && !signal.aborted);
+      seen.push(jobId);
+      await new Promise(resolve => {
+        gates.push(resolve);
+        if (gates.length === 3) for (const done of [...gates].reverse()) done();
+      });
+      if (jobId === 'bad') throw new RemoteAgentError('JOB_NOT_FOUND', 'missing');
+      return { task: { jobId, workerPid: 123, state: 'exited' }, stdoutOffset: 42, timedOut: false };
+    },
+  } }, { release() { released++; } }).get('remote_wait');
+  const { results } = await wait.call({ jobIds: ['a','foreign','bad','b'], waitTimeoutMs: 700 });
+  assert.deepEqual(seen.sort(), ['a','b','bad']);
+  assert.equal(released, 1);
+  assert.deepEqual(results.map(r => [r.index,r.jobId,r.code ?? r.task?.state]),
+    [[0,'a','exited'],[1,'foreign','TASK_SCOPE_MISMATCH'],[2,'bad','JOB_NOT_FOUND'],[3,'b','exited']]);
+  assert.deepEqual(results[0].task, { jobId: 'a', state: 'exited' });
+  assert.equal(results[0].stdoutOffset, undefined);
+});
+
+it('one wait budget includes ownership; cancellation never dispatches late waits or erases a finished row', async () => {
+  for (const cancel of [false, true]) {
+    const controller = new AbortController();
+    let unblock, release = 0;
+    const gate = new Promise(resolve => { unblock = resolve; });
+    const seen = [];
+    const wait = tools({ tasks: {
+      async record(id) { if (id === 'blocked') await gate; return owner; },
+      async wait(jobId) {
+        seen.push(jobId);
+        if (cancel) setImmediate(() => controller.abort());
+        return { task: { jobId, state: 'exited' }, timedOut: false };
+      },
+    } }, { release() { release++; } }).get('remote_wait');
+    const safety = setTimeout(() => unblock(), 1500);
+    try {
+      const { results } = await wait.call({ jobIds: ['a','blocked'], waitTimeoutMs: cancel ? 1000 : 70 },
+        { signal: controller.signal });
+      assert.equal(results[0].task.state, 'exited');
+      if (cancel) assert.equal(results[1].code, 'REQUEST_CANCELLED');
+      else assert.equal(results[1].timedOut, true);
+      assert.equal(release, 0);
+      unblock();
+      await nextTurn();
+      assert.deepEqual(seen, ['a']);
+      assert.equal(release, 1);
+    } finally { clearTimeout(safety); unblock(); }
+  }
+});
+
+it('a shared deadline preserves the latest verified state and the original completion file', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'wait-rows-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const actions = [];
+  const remote = { async call(action, request) {
+    if (action === 'task_register') return { jobId: request.command, state: 'prepared' };
+    if (action === 'task_start') return { jobId: request.jobId, state: 'starting' };
+    actions.push([action, request.jobId]);
+    if (action !== 'wait_snapshot') throw new Error('unexpected ' + action);
+    const task = request.jobId === 'done' ? { jobId: 'done', state: 'exited', completedAt: 42, exitCode: 0 }
+      : { jobId: request.jobId, state: 'running' };
+    return { task, stdoutOffset: 4, stderrOffset: 0 };
+  } };
+  const tasks = new TaskService(remote, dir, 'binding');
+  const jobIds = ['one', 'done', 'three'];
+  for (const command of jobIds) await tasks.start({ ...owner, command, cwd: '/work' });
+  const wait = tools({ tasks, remote }).get('remote_wait');
+  const { results } = await wait.call({ jobIds, waitTimeoutMs: 250 });
+  assert.deepEqual(results.map(row => [row.task.state, row.timedOut]),
+    [['running', true], ['exited', false], ['running', true]]);
+  assert.equal(actions.some(([name]) => name !== 'wait_snapshot'), false);
+  const file = join(identityStateDirectory(dir, 'binding'), 'tasks', 'done', 'completion.json');
+  assert.equal(JSON.parse(await readFile(file)).jobId, 'done');
+  assert.equal(await tasks.isAcknowledged('done'), false);
+});
 
 it('v5 accepts unique jobIds only for first pages, keeping legacy output and single limits', async () => {
   const legacy = tools({}, {}, false);

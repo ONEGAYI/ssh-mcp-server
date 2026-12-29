@@ -58,6 +58,15 @@ export function assertPluginDirectory(tools, t, host) {
       assert.match(tool.description, /UTF-8/);
       assert.match(tool.description, /jobIds/);
     }
+    if (previous.name === 'remote_wait') {
+      delete expected.required;
+      expected.if = { required: ['jobIds'] };
+      expected.then = { properties: { jobId: false } };
+      expected.else = { required: ['jobId'] };
+      expected.properties.jobIds = { type: 'array', minItems: 1, maxItems: 4, uniqueItems: true,
+        items: { ...expected.properties.jobId, pattern: '^[A-Za-z0-9_-]+$' } };
+      assert.match(tool.description, /jobIds/);
+    }
     if (['remote_search', 'remote_find'].includes(previous.name)) {
       assert.match(tool.description, /respectGitignore=false/);
       assert.doesNotMatch(tool.description, /gitignore ignored/);

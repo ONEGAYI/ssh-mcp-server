@@ -10,6 +10,7 @@
 import { join, resolve } from "node:path";
 import { pinZcodeProject, zcodeProject } from "../services/zcode-identity.js";
 import { isRecord, parseJsonRecord, parseZcodeInput, readHookInputText, runPreToolUseInput, writeStdout } from "./zcode-pretool.js";
+import { mapStateFiles } from "../services/local-state-index.js";
 export { MAX_HOOK_INPUT_BYTES, runPreToolUseInput, writeStdout } from "./zcode-pretool.js";
 import { codexHookIdentity } from "../services/codex-identity.js";
 import { canWakeZcode, identityStateDirectory, type WorkspaceConfig } from "../config/workspace.js";
@@ -166,8 +167,7 @@ async function collectBindingWork(
   if (selected.length === 0) {
     return { discovery, bindings: [], inboxIssues: [], ledgerIssues: [], workFound: false };
   }
-  const inbox = await readTaskObservations(stateOptions);
-  const ledger = await readCompletionEvents(stateOptions);
+  const [inbox, ledger] = await Promise.all([readTaskObservations(stateOptions), readCompletionEvents(stateOptions)]);
   const bindings: DiscoveredBindingWork[] = [];
   for (const { binding, config } of selected) {
     let origin: TaskOrigin;
@@ -178,24 +178,14 @@ async function collectBindingWork(
       continue;
     }
     const tasks = new TaskService(OFFLINE_REMOTE, config.localStateDir, config.identity);
-    let pendingTasks: TaskRecord[] = [];
-    try {
-      pendingTasks = host === "codex"
-        ? await tasks.pending(sessionId, origin)
-        : await tasks.pendingForZcode(sessionId, origin);
-    } catch {
-      pendingTasks = [];
-    }
     const transfers = new TransferService(OFFLINE_REMOTE, config, OFFLINE_REMOTE, { origin });
-    let pendingTransfers: PendingTransfer[] = [];
-    try {
-      // pending() omits internal owner fields from the public response.
-      pendingTransfers = host === "codex"
-        ? (await transfers.pending(sessionId)).map(transfer => ({ ...transfer, origin }))
-        : await transfers.pendingForZcode(sessionId, origin);
-    } catch {
-      pendingTransfers = [];
-    }
+    const [foundTasks, pendingTransfers] = await Promise.all([
+      tasks.pendingForHook(sessionId, origin).catch(() => []),
+      (host === "codex"
+        ? transfers.pending(sessionId).then(rows => rows.map(transfer => ({ ...transfer, origin })))
+        : transfers.pendingForZcode(sessionId, origin)).catch(() => []),
+    ]);
+    let pendingTasks = foundTasks;
     const matchesScope = (subject: TaskObservationRegistration | CompletionEvent): boolean =>
       (subject.origin ? sameOrigin(subject.origin, origin) : host === "zcode")
       && subject.sessionId === sessionId && subject.workspaceId === config.workspaceId
@@ -215,9 +205,10 @@ async function collectBindingWork(
     }
     const directory = join(identityStateDirectory(config.localStateDir, config.identity), "tasks");
     // The ledger can lag a direct MCP ack while the service is stopped.
-    for (const id of new Set([...scoped, ...results].map(row => row.jobId))) {
+    const ids = new Set([...scoped, ...results].map(row => row.jobId));
+    await mapStateFiles([...ids], async id => {
       if (!hidden.has(id) && (await readAckFile(join(directory, id), id)).state === "valid") hidden.add(id);
-    }
+    });
     pendingTasks = pendingTasks.filter(task => !hidden.has(task.jobId));
     const legacyOwned = new Set(pendingTasks.filter(t => !t.origin).map(t => t.jobId));
     const registrations = scoped.filter(item => !hidden.has(item.jobId)
@@ -343,7 +334,7 @@ async function lookupServiceStatus(
 ): Promise<ServiceStatusSnapshot> {
   const getStatus = deps.getServiceStatus ?? getWaitServiceStatus;
   try {
-    const result = await getStatus({ ...stateOptions, clientType: "hook" });
+    const result = await getStatus({ ...stateOptions, clientType: "hook", skipOfflineSummary: true });
     if (result.running && result.service) {
       return { running: true, buildVersion: result.service.buildVersion };
     }
