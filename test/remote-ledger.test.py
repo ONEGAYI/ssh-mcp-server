@@ -108,6 +108,203 @@ class RemoteLedgerTest(unittest.TestCase):
             clock.monotonic.side_effect = [1, 1.08]
             self.assertEqual(ledger.measure_state_bytes(self.state), expected + 3)
 
+    def test_review_reinstall_after_legacy_writer_invalidates_once(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        # Run the installer's actual inline Python against a disposable image.
+        source = (HELPER.parents[1] / 'src/services/remote-agent-client.ts').read_text()
+        lines = source.split('const INSTALL_HELPER = [', 1)[1].split('].join(', 1)[0]
+        script = '\n'.join(json.loads(line.strip().rstrip(',')) for line in lines.splitlines() if line.strip())
+        image = json.dumps({'files': {'agent.py': 'Iw=='}}).encode()
+        digest = hashlib.sha256(image).hexdigest()
+        target = self.state / 'helpers' / digest / 'agent.py'
+
+        def install():
+            subprocess.run([sys.executable, '-c', script, str(target), digest], input=image,
+                           stdout=subprocess.PIPE, timeout=5, check=True)
+
+        legacy = self.state / 'helpers' / ('a' * 64)
+        legacy.mkdir(parents=True)
+        (legacy / 'agent.py').write_bytes(b'old')
+        install()
+        ledger.usage(self.state)
+        # A stopped old client reinstalled its own image and wrote a read
+        # credential without knowing about the new meter. No mixed writers.
+        (legacy / 'new').write_bytes(b'old')
+        os.replace(str(legacy / 'new'), str(legacy / 'agent.py'))
+        (self.state / 'reads').mkdir()
+        (self.state / 'reads' / 'legacy.json').write_bytes(b'x' * 50)
+        install()
+        with mock.patch.object(ledger, 'measure_state_bytes', wraps=ledger.measure_state_bytes) as walk:
+            self.assertEqual(ledger.reserve(self.state, {'bytes': 1})['usedBytes'], 55)
+            install()
+            self.assertEqual(ledger.reserve(self.state, {'bytes': 1})['usedBytes'], 56)
+            self.assertEqual(walk.call_count, 1)
+
+    def test_review_unknown_holder_never_reissues_a_live_grant(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        self.set_limit(7)
+        for name in ('first', 'second'):
+            (self.state / 'jobs' / name).mkdir(parents=True)
+        self.assertEqual(ledger.log_allowance(self.state, True, 'first'), 7)
+        read = Path.read_text
+        def inaccessible(path, *args, **kwargs):
+            if str(path) == '/proc/{}/stat'.format(os.getpid()):
+                raise PermissionError('inaccessible')
+            return read(path, *args, **kwargs)
+        with mock.patch.object(Path, 'read_text', inaccessible):
+            with self.assertRaises(ledger.AgentError):
+                ledger.reserve(self.state, {'bytes': 1})
+        self.assertEqual(ledger.log_allowance(self.state, True, 'second'), 0)
+
+    def test_review_half_failed_lane_does_not_leak_deleted_sizes(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        self.state.mkdir()
+        (self.state / 'kept').write_bytes(b'x' * 100)
+        for i in range(80):
+            path = self.state / 'jobs' / str(i)
+            path.mkdir(parents=True)
+            (path / 'stdout').write_bytes(b'x' * 40)
+
+        def partial(fn, lanes):
+            fn(lanes[0])
+            path = Path(lanes[0][0]) / 'stdout'
+            with ledger.state_change(self.state, path):
+                path.unlink()
+            raise OSError('lane failed')
+
+        # Feed a private stack: the directory walker consumes its argument.
+        def lane(fn, lanes):
+            return partial(lambda paths: fn(list(paths)), lanes)
+
+        with mock.patch('concurrent.futures.ThreadPoolExecutor') as pool, \
+                mock.patch.object(ledger.time, 'monotonic', side_effect=[1, 2, 3, 3]):
+            pool.return_value.__enter__.return_value.map.side_effect = lane
+            self.assertEqual(ledger.usage(self.state)['stateBytes'], 100 + 79 * 40)
+        self.assertEqual(ledger.reserve(self.state, {'bytes': 1})['usedBytes'], 100 + 79 * 40 + 1)
+
+    def test_review_warm_audit_death_does_not_grow_a_journal(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        self.state.mkdir()
+        ledger.usage(self.state)
+        child = os.fork()
+        if child == 0:
+            with mock.patch.object(ledger, 'measure_state_bytes', side_effect=lambda *_: os._exit(0)):
+                ledger.usage(self.state)
+            os._exit(2)
+        self.assertEqual(os.waitpid(child, 0)[1], 0)
+        with mock.patch.object(ledger, 'measure_state_bytes', side_effect=AssertionError('unexpected rebuild')):
+            for i in range(5):
+                ledger.state_json(self.state, self.state / str(i), {})
+            self.assertEqual(ledger.reserve(self.state, {'bytes': 1})['usedBytes'], 11)
+            self.assertNotIn('scan', ledger._log_window(self.state))
+
+    def test_review_reports_wait_for_a_shared_audit_but_debits_do_not(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        self.state.mkdir()
+        ledger.usage(self.state)
+        (self.state / 'new').write_bytes(b'1234567')
+        entered, resume = threading.Event(), threading.Event()
+        walk = ledger.measure_state_bytes
+
+        def pause(*args):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            return walk(*args)
+
+        with mock.patch.object(ledger, 'measure_state_bytes', pause), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(ledger.usage, self.state)
+            self.assertTrue(entered.wait(5))
+            second = pool.submit(ledger.usage, self.state)
+            try:
+                ledger.reserve(self.state, {'bytes': 1})
+                time.sleep(.1)
+                self.assertFalse(second.done())
+            finally:
+                resume.set()
+            self.assertEqual(first.result()['usedBytes'], 8)
+            self.assertEqual(second.result()['usedBytes'], 8)
+
+    def test_review_crash_before_publication_stays_with_its_owner(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        import reclaim
+        job = self.state / 'jobs' / 'crash'
+        job.mkdir(parents=True)
+        ledger.usage(self.state)
+        child = os.fork()
+        if child == 0:
+            replace = os.replace
+            def stop(source, target):
+                if Path(target) == job / 'request.json':
+                    os._exit(0)
+                replace(source, target)
+            with mock.patch.object(os, 'replace', stop):
+                ledger.state_json(self.state, job / 'request.json', {'command': 'body'})
+            os._exit(2)
+        self.assertEqual(os.waitpid(child, 0)[1], 0)
+        self.assertTrue(list(job.glob('.pending-*')))
+        self.assertEqual(ledger.reserve(self.state, {'bytes': 1})['usedBytes'], ledger.measure_state_bytes(self.state) + 1)
+        ledger.state_json(self.state, job / 'request.json', {})
+        reclaim._remove_tree(job)
+        self.assertFalse(list(self.state.rglob('.pending-*')))
+        self.assertEqual(ledger.reserve(self.state, {'bytes': 1})['usedBytes'], 2)
+
+    def test_review_manifest_rewrite_interleaves_with_an_audit(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        import transfer
+        job = 'f' * 32
+        path = self.state / 'transfers' / job
+        path.mkdir(parents=True)
+        (path / 'chunks.jsonl').write_bytes(b'{}\n{}\n')
+        ledger.usage(self.state)
+        sync = os.fsync
+        def during_sync(fd):
+            if '.manifest-pending-' in os.readlink('/proc/self/fd/{}'.format(fd)):
+                ledger.usage(self.state)
+            return sync(fd)
+        with mock.patch.object(os, 'fsync', during_sync):
+            transfer._truncate_manifest(self.state, job, 1)
+        self.assertEqual(ledger.reserve(self.state, {'bytes': 1})['usedBytes'], 4)
+
+    def test_review_launcher_failure_is_included_in_warm_meter(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        job = self.state / 'jobs' / 'broken'
+        job.mkdir(parents=True)
+        (job / 'worker.claim').touch()
+        ledger.usage(self.state)
+        with (job / 'launcher.log').open('ab') as stream:
+            subprocess.run([sys.executable, str(HELPER), '--root', str(self.state), '_worker',
+                            '--job-id', 'broken'], stdout=stream, stderr=stream, check=True, timeout=10)
+        self.assertGreater((job / 'launcher.log').stat().st_size, 0)
+        self.assertEqual(ledger.reserve(self.state, {'bytes': 1})['usedBytes'], ledger.measure_state_bytes(self.state) + 1)
+
+    def test_review_ack_and_cleanup_share_the_maintenance_job_lock(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import agent
+        job = self.state / 'jobs' / 'done'
+        job.mkdir(parents=True)
+        (job / 'state.json').write_text('{"jobId":"done","state":"exited"}')
+        locks = self.state / 'locks'
+        locks.mkdir()
+        write = agent.atomic_json
+
+        def checked(file, value):
+            with (locks / 'done').open('a') as probe:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            write(file, value)
+
+        with mock.patch.object(agent, 'atomic_json', checked):
+            agent.acknowledge_task(self.state, 'done')
+            self.assertEqual(agent.cleanup(self.state, {'retentionDays': 0})['purgedJobs'], ['done'])
+
     def test_scan_never_holds_the_ledger_even_during_upgrade_or_audit(self):
         sys.path.insert(0, str(HELPER.parent))
         import ledger

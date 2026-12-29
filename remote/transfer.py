@@ -422,15 +422,17 @@ def _truncate_manifest(root, transfer_id, keep):
                                             dir=str(directory), delete=False)
     try:
         with temporary as stream:
-            for entry in kept:
-                stream.write(json.dumps(entry, ensure_ascii=True, sort_keys=True) + '\n')
-            stream.flush()
+            with ledger.state_change(root, temporary.name):
+                for entry in kept:
+                    stream.write(json.dumps(entry, ensure_ascii=True, sort_keys=True) + '\n')
+                stream.flush()
             os.fsync(stream.fileno())
-        with ledger.state_change(root, directory / 'chunks.jsonl'):
+        with ledger.state_change(root, temporary.name, directory / 'chunks.jsonl'):
             os.replace(temporary.name, str(directory / 'chunks.jsonl'))
     except BaseException:
         try:
-            os.unlink(temporary.name)
+            with ledger.state_change(root, temporary.name):
+                os.unlink(temporary.name)
         except OSError:
             pass  # Preserve the original write or replacement error.
         raise

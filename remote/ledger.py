@@ -44,7 +44,7 @@ ID_PATTERN = re.compile(r'[a-f0-9]{32}')
 SAFE_INTEGER_MAX = 9007199254740991
 
 
-def process_identity(pid):
+def process_identity(pid, strict=False):
     """Boot-anchored start identity of a PID; None when it cannot be observed.
 
     Same evidence model as agent.py's worker identity: /proc stat starttime
@@ -56,6 +56,16 @@ def process_identity(pid):
             return None
         return Path('/proc/sys/kernel/random/boot_id').read_text().strip() + ':' + fields[19]
     except (OSError, ValueError, IndexError):
+        if strict:
+            # /proc may be temporarily unreadable. Only confirmed absence
+            # permits releasing a previously issued grant in that case.
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return None
+            except (OSError, OverflowError):
+                pass
+            raise AgentError('LEDGER_UNAVAILABLE', 'Cannot verify accounting holder')
         return None
 
 
@@ -152,7 +162,11 @@ def _measure_wide_tree(pending, tracked):
             with ThreadPoolExecutor(max_workers=4) as pool:
                 # Four private stacks, not one queued future per historical job.
                 lanes = [pending[i::4] for i in range(4)]
-                return sample + sum(pool.map(lambda lane: _measure_directories(lane, tracked=tracked), lanes))
+                partial = {} if tracked is not None else None
+                total = sum(pool.map(lambda lane: _measure_directories(lane, tracked=partial), lanes))
+                if tracked is not None:
+                    tracked.update(partial)
+                return sample + total
         except (RuntimeError, OSError):
             # E.g. the remote user's thread limit. No partial counts escape.
             pass
@@ -215,6 +229,9 @@ def _log_window(root):
                 or not isinstance(scan.get('changed'), dict)
                 or any(k.startswith('/') or '..' in k.split('/') for k in scan['changed'])):
             raise AgentError('LEDGER_UNAVAILABLE', 'Invalid state audit record')
+        if process_identity(scan['pid'], strict=True) != scan['identity']:
+            del value['scan']
+            _save_window(root, value)
     return value
 
 
@@ -299,7 +316,7 @@ def _refresh_logs(root, window):
     outstanding = 0
     for job, grant in list(window['grants'].items()):
         # Observe death BEFORE the final stat: a worker exiting between a
-        # stat and a liveness probe could otherwise lose its very last write.
+        alive = process_identity(grant['pid'], strict=True) == grant['identity']
         alive = process_identity(grant['pid']) == grant['identity']
         size = sum(_size(root / name) for name in _logs(job))
         window['stateBytes'] += size - grant['observed']
@@ -329,7 +346,8 @@ def _audit(root, token):
                 sizes[str(root / key)] = current
             for job, grant in window['grants'].items():
                 grant['observed'] = sum(sizes.get(str(root / key), 0) for key in _logs(job))
-            window.update(meterVersion=1, scope=_scope(root), stateBytes=total, pending={}, remaining=0)
+            window.update(meterVersion=1, scope=_scope(root), stateBytes=total, pending={},
+                          remaining=0, audited=token)
             _refresh_logs(root, window)
             _save_window(root, window)
     except BaseException:
@@ -344,6 +362,7 @@ def _audit(root, token):
 @contextmanager
 def _meter(root, audit=False):
     """Single-flight cold migration. Existing meters stay usable during audit."""
+    waiting_for = None
     while True:
         token = None
         with ledger_lock(root):
@@ -354,13 +373,15 @@ def _meter(root, audit=False):
                 window.pop('scan', None)
                 _save_window(root, window)
                 invalid.unlink()
+            if waiting_for and window.get('audited') == waiting_for:
+                audit = False
             if not audit and _ready(root, window):
                 _settle(root, window)
                 outstanding = _refresh_logs(root, window)
                 yield window, outstanding
                 return
             scan = window.get('scan')
-            if not scan or process_identity(scan['pid']) != scan['identity']:
+            if not scan:
                 pid, identity = _holder()
                 if not identity:
                     raise AgentError('LEDGER_UNAVAILABLE', 'Cannot anchor state measurement')
@@ -368,12 +389,11 @@ def _meter(root, audit=False):
                 window['scan'] = {'pid': pid, 'identity': identity, 'token': token, 'changed': {}}
                 _watch(window, [key for job in window['grants'] for key in _logs(job)])
                 _save_window(root, window)
+            waiting_for = window['scan']['token']
         if token:
             _audit(root, token)
-            audit = False
         else:
             time.sleep(0.025)
-            audit = False
 
 
 def _sums(ledger, window, outstanding):

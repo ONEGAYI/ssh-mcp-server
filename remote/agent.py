@@ -656,16 +656,25 @@ def cancel(root, request):
         return describe(root, job_id)
 
 
+def _job_lock(root, job_id):
+    job_path(root, job_id)  # Validate the name before joining it to locks.
+    locks = root / 'locks'
+    locks.mkdir(mode=0o700, exist_ok=True)
+    return (locks / job_id).open('a')
+
+
 def acknowledge_task(root, job_id):
-    state = describe(root, job_id)
-    if state.get('jobId') != job_id:
-        raise AgentError('TASK_SCOPE_MISMATCH', 'Remote task identity mismatch')
-    if state['state'] not in TERMINAL:
-        raise AgentError('TASK_NOT_FINISHED', 'Only a terminal result can be acknowledged')
-    path = job_path(root, job_id)
-    if not (path / 'ack.json').exists():
-        atomic_json(path / 'ack.json', {'acknowledgedAt': time.time(), 'jobId': job_id})
-    return state
+    with _job_lock(root, job_id) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = describe(root, job_id)
+        if state.get('jobId') != job_id:
+            raise AgentError('TASK_SCOPE_MISMATCH', 'Remote task identity mismatch')
+        if state['state'] not in TERMINAL:
+            raise AgentError('TASK_NOT_FINISHED', 'Only a terminal result can be acknowledged')
+        path = job_path(root, job_id)
+        if not (path / 'ack.json').exists():
+            atomic_json(path / 'ack.json', {'acknowledgedAt': time.time(), 'jobId': job_id})
+        return state
 
 
 def acknowledge(root, request):
@@ -707,21 +716,25 @@ def cleanup(root, request):
         if candidate.is_symlink() or not candidate.is_dir():
             continue
         path = job_path(root, candidate.name)
-        ack = path / 'ack.json'
-        if not ack.exists() or (path / 'purged.json').exists():
+        if not (path / 'ack.json').exists():
             continue
-        if describe(root, path.name)['state'] not in TERMINAL or read_json(ack)['acknowledgedAt'] > cutoff:
-            continue
-        # Preserve request/state/claim as a permanent no-rerun record. Never recurse
-        # over caller-selected paths or remove unacknowledged results.
-        atomic_json(path / 'purged.json', {'purgedAt': time.time()})
-        for name in ('stdout', 'stderr', 'launcher.log'):
-            try:
-                with ledger.state_change(root, path / name):
-                    (path / name).unlink()
-            except FileNotFoundError:
-                pass
-        purged.append(path.name)
+        with _job_lock(root, path.name) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            ack = path / 'ack.json'
+            if not ack.exists() or (path / 'purged.json').exists():
+                continue
+            if describe(root, path.name)['state'] not in TERMINAL or read_json(ack)['acknowledgedAt'] > cutoff:
+                continue
+            # Preserve request/state/claim as a permanent no-rerun record. Never recurse
+            # over caller-selected paths or remove unacknowledged results.
+            atomic_json(path / 'purged.json', {'purgedAt': time.time()})
+            for name in ('stdout', 'stderr', 'launcher.log'):
+                try:
+                    with ledger.state_change(root, path / name):
+                        (path / name).unlink()
+                except FileNotFoundError:
+                    pass
+            purged.append(path.name)
     return {'purgedJobs': purged, 'retentionDays': days}
 
 
@@ -804,7 +817,15 @@ def main():
         task_channel(root)
         return
     if args.action == '_worker':
-        worker(root, args.job_id)
+        try:
+            worker(root, args.job_id)
+        except Exception as error:
+            # The detached exec worker's stdout is launcher.log. Account
+            # even failures before a running snapshot could be written.
+            with ledger.state_change(root, job_path(root, args.job_id) / 'launcher.log'):
+                emit({'ok': False, 'error': {'code': getattr(error, 'code', 'HELPER_ERROR'),
+                                             'message': str(error)}})
+                sys.stdout.flush()
         return
     if args.action == 'transfer_block':
         # Block exchanges frame their own stdin: a JSON control line followed
