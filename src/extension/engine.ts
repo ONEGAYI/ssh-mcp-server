@@ -121,6 +121,8 @@ function describeError(error: unknown): string {
   return String(error).replace(/\s+/g, " ").trim().slice(0, 240);
 }
 
+type ReceiptReport = Parameters<ExtensionServiceClient["reportDelivery"]>[0];
+
 export class ExtensionWakeEngine {
   private readonly ctx: ExtensionContextLike;
   private readonly options: ResolvedExtensionWakeOptions;
@@ -140,6 +142,10 @@ export class ExtensionWakeEngine {
   private readonly preparing = new Map<string, string>();
   private readonly observing = new Set<string>();
   private readonly operations = new Map<string, unknown>();
+  private readonly receipts = new Map<string, ReceiptReport>();
+  private readonly reporting = new Set<string>();
+  private readonly cancelReads = new Set<() => void>();
+  private generation = 0;
 
   constructor(ctx: ExtensionContextLike, options: ExtensionWakeEngineOptions = {}) {
     this.ctx = ctx ?? {};
@@ -179,6 +185,10 @@ export class ExtensionWakeEngine {
     if (this.stopped) return;
     this.stopped = true;
     this.started = false;
+    this.generation++;
+    for (const cancel of this.cancelReads) cancel();
+    this.preparing.clear();
+    this.receipts.clear();
     this.operations.clear();
     this.clearPollTimer();
     this.clearReconnectTimer();
@@ -311,7 +321,7 @@ export class ExtensionWakeEngine {
     this.clearPollTimer();
     this.clearBatches();
     this.preparing.clear();
-    this.operations.clear();
+    for (const cancel of this.cancelReads) cancel();
     if (!this.stopped) {
       this.log("warn", `Lost connection to shared wait service (${describeError(error)}); reconnecting`);
       this.scheduleReconnect();
@@ -340,6 +350,11 @@ export class ExtensionWakeEngine {
     this.polling = true;
     this.clearPollTimer();
     try {
+      // Restore known operations before asking for new work. The IPC
+      // connection is ordered; never retry the host call itself.
+      for (const report of this.receipts.values()) {
+        void this.reportReceipt(client, report);
+      }
       let result: { events: CompletionEventSummary[]; watches: WakeWatch[] };
       try {
         result = await client.listDeliverableEvents();
@@ -368,11 +383,51 @@ export class ExtensionWakeEngine {
     }
   }
 
+  private hasUnrecordedOperation(sessionId: string): boolean {
+    for (const report of this.receipts.values()) if (report.sessionId === sessionId) return true;
+    return false;
+  }
+
+  private async reportReceipt(client: ExtensionServiceClient, report: ReceiptReport): Promise<void> {
+    const id = report.requestId;
+    if (this.reporting.has(id)) return;
+    this.reporting.add(id);
+    try {
+      await client.reportDelivery(report);
+      this.receipts.delete(id);
+    } catch (error) {
+      this.log("warn", `Could not report wake receipt: ${describeError(error)}`);
+      if (record(error) && ["EVENT_SESSION_MISMATCH", "DELIVERY_NOT_FOUND"].includes(String(error.code))) {
+        this.receipts.delete(id);
+        this.operations.delete(id);
+      }
+      if (this.client === client && isTransportError(error)
+        && !(record(error) && error.code === "SERVICE_REQUEST_TIMEOUT")) this.handleConnectionLost(error);
+    } finally {
+      this.reporting.delete(id);
+    }
+  }
+
+  /** Only host reads have a local deadline. An expired observation never
+   * authorizes sending or reports a terminal state. Late responses are ignored. */
+  private async hostRead(value: unknown): Promise<unknown> {
+    let cancel!: () => void;
+    const expired = new Promise<undefined>(resolve => { cancel = () => resolve(undefined); });
+    this.cancelReads.add(cancel);
+    const timer = this.clock.setTimeout(cancel, this.options.requestTimeoutMs);
+    try {
+      return await Promise.race([value, expired]);
+    } finally {
+      this.clock.clearTimeout(timer);
+      this.cancelReads.delete(cancel);
+    }
+  }
+
   private enqueueEvents(events: CompletionEventSummary[]): void {
     for (const event of events) {
       if (!event || typeof event !== "object") continue;
       if (typeof event.eventId !== "string" || typeof event.sessionId !== "string" || !event.sessionId) continue;
-      if (this.preparing.has(event.sessionId)) continue;
+      if (this.preparing.has(event.sessionId) || this.hasUnrecordedOperation(event.sessionId)) continue;
       let batch = this.batches.get(event.sessionId);
       if (!batch) {
         batch = {
@@ -409,7 +464,7 @@ export class ExtensionWakeEngine {
       // accepts the persisted (sessionId, commandId) target.
       const original = this.operations.get(watch.requestId);
       const target = original ?? { sessionId: watch.sessionId, commandId: watch.commandId };
-      const result = await sessions.waitSessions({ operations: [target], mode: "all", timeoutMs: 0 });
+      const result = await this.hostRead(sessions.waitSessions({ operations: [target], mode: "all", timeoutMs: 0 }));
       if (this.stopped || this.client !== client || !record(result) || !Array.isArray(result.operations)) return;
       const snapshot = result.operations.find(item => record(item) && this.matchesOperation(item.operation, watch));
       const status = snapshot?.status;
@@ -438,12 +493,12 @@ export class ExtensionWakeEngine {
     const sessions = this.ctx.sessions;
     const { sessionId, requestId } = batch;
     if (this.stopped || !client || !sessions?.readSession || !sessions.waitSessions || !sessions.sendToSession
-      || this.preparing.has(sessionId)) return;
+      || this.preparing.has(sessionId) || this.hasUnrecordedOperation(sessionId)) return;
     this.preparing.set(sessionId, requestId);
     try {
       let summary;
       try {
-        const result = await sessions.readSession({ sessionId, view: "summary" });
+        const result = await this.hostRead(sessions.readSession({ sessionId, view: "summary" }));
         if (!record(result) || result.view !== "summary" || !record(result.summary)) return;
         summary = result.summary;
       } catch {
@@ -457,6 +512,7 @@ export class ExtensionWakeEngine {
         }
         return;
       }
+      if (this.hasUnrecordedOperation(sessionId)) return;
       const claim = { sessionId, requestId, eventIds: [...batch.eventIds] };
       let reserved = false;
       try {
@@ -478,16 +534,21 @@ export class ExtensionWakeEngine {
         return;
       }
       if (this.stopped || this.client !== client) return;
+      if (this.hasUnrecordedOperation(sessionId)) {
+        await this.reportReceipt(client, { sessionId, requestId, outcome: "unavailable", reason: "Earlier host receipt pending" });
+        return;
+      }
     } finally {
       // From here the durable request owns exclusion. A host promise may
       // outlive its receipt deadline and must not veto newer service offers.
       if (this.preparing.get(sessionId) === requestId) this.preparing.delete(sessionId);
     }
+    const generation = this.generation;
     let receipt: DeliveryReceipt;
     try {
       const result = await sessions.sendToSession({ sessionId, requestId, prompt: WAKE_PROMPT });
       receipt = classifySendResult(result);
-      if (this.client !== client) return;
+      if (this.stopped || generation !== this.generation) return;
       if (record(result) && receipt.commandId && (receipt.outcome === "accepted" || receipt.outcome === "unknown")) {
         if (this.matchesOperation(result.operation, { sessionId, commandId: receipt.commandId })
           && (result.requestId === undefined || result.requestId === requestId)) {
@@ -499,16 +560,15 @@ export class ExtensionWakeEngine {
     } catch (error) {
       receipt = classifySendError(error);
     }
-    if (this.client !== client) return;
+    if (this.stopped || generation !== this.generation) return;
     if (receipt.outcome !== "accepted") {
       this.log("warn", `Wake for ${sessionId}: ${receipt.outcome} ${receipt.reason ?? ""}`);
     }
-    try {
-      await client.reportDelivery({ sessionId, requestId, ...receipt });
-    } catch (error) {
-      this.log("warn", `Could not report wake receipt: ${describeError(error)}`);
-      if (this.client === client && isTransportError(error)
-        && !(record(error) && error.code === "SERVICE_REQUEST_TIMEOUT")) this.handleConnectionLost(error);
+    const report = { sessionId, requestId, ...receipt };
+    if (receipt.commandId && (receipt.outcome === "accepted" || receipt.outcome === "unknown")) {
+      this.receipts.set(requestId, report);
     }
+    const active = this.client;
+    if (active && (active === client || this.receipts.has(requestId))) await this.reportReceipt(active, report);
   }
 }

@@ -30,6 +30,7 @@ import {
   type CompletionEventReadResult,
   deliveryWindowStart,
   pausedWakeSessions,
+  wakeSnapshotFilter,
   receiptDeadline,
   DEFAULT_CONSUME_TIMEOUT_MS,
   completionEventIssueMessage,
@@ -316,13 +317,15 @@ export class TaskObservationEngine {
   }
 
   pendingEvents(): number {
-    return this.ledgerEvents.filter(event => event.delivery.status === "pending").length;
+    const suppressed = wakeSnapshotFilter(this.ledgerEvents);
+    return this.ledgerEvents.filter(e => e.delivery.status === "pending" && !suppressed(e)).length;
   }
 
   /** A detached extension must not indefinitely pin the shared daemon. */
   hasRunnableEvents(): boolean {
     const paused = pausedWakeSessions(this.ledgerEvents);
-    return this.ledgerEvents.some(e => e.delivery.status === "pending"
+    const suppressed = wakeSnapshotFilter(this.ledgerEvents);
+    return this.ledgerEvents.some(e => e.delivery.status === "pending" && !suppressed(e)
       && (!paused.has(e.sessionId) || receiptDeadline(e, this.consumeTimeoutMs) !== undefined));
   }
 
@@ -1003,6 +1006,12 @@ export class TaskObservationEngine {
     else this.ledgerEvents.push(updated);
   }
 
+  /** Install the already durable claim synchronously before the server replies. */
+  recordClaim(events: CompletionEvent[]): void {
+    for (const event of events) this.replaceLedgerEvent(event);
+    this.scheduleWindowTimer();
+  }
+
   /** An MCP may have written ack.json after the extension's last poll. */
   async syncClaimAcknowledgements(sessionId: string, eventIds: string[]): Promise<void> {
     this.ackConfigs.clear();
@@ -1018,12 +1027,14 @@ export class TaskObservationEngine {
     const activeOnly = background && now < this.nextFullAckCheck;
     if (!activeOnly) this.nextFullAckCheck = now + 15000;
     let changed = false;
+    const suppressed = wakeSnapshotFilter(this.ledgerEvents);
     for (const event of [...this.ledgerEvents]) {
       if (event.delivery.status === "confirmed") continue;
       // Dormant history has no immediate delivery work. Explicit queries,
       // taskAck, startup and claim-time checks never take this shortcut.
       const d = event.delivery;
-      if (activeOnly && (d.coveredAt || d.consumedAt || (d.status === "deferred" && d.attempts > 0))) continue;
+      if (activeOnly && (suppressed(event) || d.coveredAt || d.consumedAt
+        || (d.status === "deferred" && d.attempts > 0))) continue;
       const wasConfirmed = await this.syncSingleEventAcknowledgement(event);
       if (wasConfirmed) changed = true;
     }
@@ -1077,7 +1088,9 @@ export class TaskObservationEngine {
     const now = this.clock.now();
     let earliest: number | undefined;
     const paused = pausedWakeSessions(this.ledgerEvents);
+    const suppressed = wakeSnapshotFilter(this.ledgerEvents);
     for (const event of this.ledgerEvents) {
+      if (suppressed(event)) continue;
       const receipt = receiptDeadline(event, this.consumeTimeoutMs);
       if (receipt === undefined && (event.delivery.status !== "pending" || paused.has(event.sessionId))) continue;
       const deadline = receipt ?? (deliveryWindowStart(event) + this.deliveryWindowMs);

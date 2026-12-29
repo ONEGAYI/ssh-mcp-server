@@ -1840,22 +1840,17 @@ export class WaitService {
       return { requestId, sessionId, eventIds: ids };
     }
     await this.observer.syncClaimAcknowledgements(claim.sessionId, claim.eventIds);
-    const claimed = await claimCompletionEventDeliveries(claim, this.deliveryOptions());
+    const connected = () => !session.closed && !session.socket.destroyed;
+    if (!connected()) throw new WaitServiceError("SERVICE_DISCONNECTED", "Extension closed before claim");
+    const claimed = await claimCompletionEventDeliveries(claim, this.deliveryOptions(), connected);
+    // No asynchronous reload between durable authorization and the reply.
+    // From this point a disconnect may mean the host already has the input.
     this.touchActivity();
     const eventIds = claimed.map(event => event.eventId);
-    if (session.closed || session.socket.destroyed) {
-      // The connection dropped while the attempt was being persisted; reconcile immediately
-      // so the ledger records an unreported attempt instead of an invisible in-flight claim.
-      await this.reconcileDeliveryAttempts(
-        eventIds,
-        "Extension connection closed before the delivery result was reported; recovery required",
-      );
-    } else {
-      for (const eventId of eventIds) {
-        this.deliveryOwners.set(eventId, { connection: session, requestId: claim.requestId });
-      }
+    for (const eventId of eventIds) {
+      this.deliveryOwners.set(eventId, { connection: session, requestId: claim.requestId });
     }
-    await this.observer.reloadLedger();
+    this.observer.recordClaim(claimed);
     this.notifyWorkChanged();
     return { requestId: claim.requestId, sessionId: claim.sessionId, eventIds };
   }

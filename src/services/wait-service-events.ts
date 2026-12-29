@@ -543,10 +543,11 @@ export class CompletionLedgerIndex extends StateFileIndex<CompletionEvent> {
     this.snapshot = undefined;
     const read = await readCompletionEvents(options, this, undefined, fresh);
     if (stamp && !read.issues.length) {
+      const suppressed = wakeSnapshotFilter(read.events);
       const active = read.events.filter(e => {
-        if (e.wakeEligible === false) return false;
+        if (e.wakeEligible === false || suppressed(e)) return false;
         const d = e.delivery;
-        return isCompletionEventDeliveryUnresolved(e) || (holdsWake(e) && !!(d.commandId || e.wakeBacklog))
+        return isCompletionEventDeliveryUnresolved(e) || (holdsWake(e) && !!d.commandId) || !!e.wakeBacklog
           || (!d.coveredAt && (d.status === "pending" || (d.status === "deferred" && !d.attempts)));
       });
       this.snapshot = { stamp, at: performance.now(), all: read.events, active };
@@ -770,7 +771,9 @@ export function holdsWake(event: Pick<CompletionEvent, "wakeEligible" | "deliver
   if (event.wakeEligible === false || d.consumedAt) return false;
   // Old receipts may not carry wakePending; never infer success from elapsed time.
   return d.wakePending === true || isCompletionEventDeliveryUnresolved(event)
-    || d.status === "delivered" || (d.outcome === "unknown" && d.status !== "confirmed");
+    || d.status === "delivered" || (d.outcome === "unknown" && d.status !== "confirmed")
+    || (d.status === "confirmed" && !!d.requestId && !!d.commandId
+      && (d.outcome === "accepted" || d.outcome === "unknown"));
 }
 
 /** Exclusive only while awaiting a receipt or tracking a specific host operation.
@@ -783,6 +786,20 @@ export function pausedWakeSessions(events: CompletionEvent[]): Set<string> {
     }
   }
   return sessions;
+}
+
+/** Overflow was announced by the same bell even if it never acquired
+ * a requestId. A definite rejection returns its snapshot to normal retries. */
+export function wakeSnapshotFilter(events: CompletionEvent[], rejectedRequest?: string) {
+  const snapshots = new Map<string, Set<string>>();
+  for (const e of events) {
+    if (!e.wakeBacklog || e.wakeEligible === false || e.delivery.requestId === rejectedRequest
+      || !(holdsWake(e) || e.delivery.consumedAt)) continue;
+    const ids = snapshots.get(e.sessionId) ?? new Set<string>();
+    for (const id of e.wakeBacklog) ids.add(id);
+    snapshots.set(e.sessionId, ids);
+  }
+  return (e: CompletionEvent) => snapshots.get(e.sessionId)?.has(e.eventId) === true;
 }
 
 export interface WakeWatch {
@@ -806,13 +823,15 @@ export async function refreshWaitingWindowsLocked(
   events: CompletionEvent[],
   releasing: Set<string>,
   options: CompletionEventWindowOptions,
+  rejectedRequest?: string,
 ): Promise<void> {
   if (!releasing.size) return;
   const paths = documentPaths(options);
   const windowStartedAt = new Date(options.now ?? Date.now()).toISOString();
+  const suppressed = wakeSnapshotFilter(events, rejectedRequest);
   for (const event of events) {
     if (!releasing.has(event.sessionId) || event.delivery.status !== "pending"
-      || event.wakeEligible === false || isCompletionEventDeliveryUnresolved(event)) continue;
+      || event.wakeEligible === false || isCompletionEventDeliveryUnresolved(event) || suppressed(event)) continue;
     const updated = await writeCompletionEventDocument(completionEventPath(paths, event.eventId), {
       ...event, delivery: { ...event.delivery, windowStartedAt },
     });
@@ -867,7 +886,11 @@ export async function coverWakeBacklogLocked(
   const anchor = batch.find(e => e.wakeBacklog);
   if (!anchor) return;
   const ids = new Set(anchor.wakeBacklog);
-  await coverEventsLocked(events.filter(e => e.sessionId === anchor.sessionId && ids.has(e.eventId)), options);
+  const overflow = events.filter(e => e.sessionId === anchor.sessionId && ids.has(e.eventId));
+  // A missing, corrupt or foreign row cannot mean the snapshot is covered.
+  if (overflow.length !== ids.size) return;
+  await coverEventsLocked(overflow, options);
+  if (overflow.some(e => !e.delivery.coveredAt && !["confirmed", "delivered"].includes(e.delivery.status))) return;
   await writeCompletionEventDocument(completionEventPath(documentPaths(options), anchor.eventId), {
     ...anchor, wakeBacklog: undefined,
   });
@@ -936,7 +959,20 @@ export async function readAndDeferExpiredEvents(
     const { events, issues } = index instanceof CompletionLedgerIndex
       ? await index.scan(options) : await readCompletionEvents(options, index);
     const paused = pausedWakeSessions(events);
-    const expiredReceipts = new Set<string>();
+    const suppressed = wakeSnapshotFilter(events);
+    const releasing = new Set<string>();
+    const stillHeld = new Set<string>();
+    for (const event of events) {
+      if (!holdsWake(event)) continue;
+      const deadline = receiptDeadline(event, options.consumeTimeoutMs ?? DEFAULT_CONSUME_TIMEOUT_MS);
+      if (event.delivery.commandId && event.delivery.requestId) stillHeld.add(event.sessionId);
+      if (deadline === undefined) continue;
+      (nowMs >= deadline ? releasing : stillHeld).add(event.sessionId);
+    }
+    // Keep the unreported attempt as durable replay evidence until every
+    // independent retry window has been restored, even across a failed write.
+    for (const id of stillHeld) releasing.delete(id);
+    await refreshWaitingWindowsLocked(events, releasing, options);
     const transferred: CompletionEvent[] = [];
     for (const [i, event] of events.entries()) {
       const deadline = receiptDeadline(event, options.consumeTimeoutMs ?? DEFAULT_CONSUME_TIMEOUT_MS);
@@ -947,21 +983,15 @@ export async function readAndDeferExpiredEvents(
             wakePending: true, outcome: "unknown", lastError: "Delivery receipt timed out; recovery required",
           }, paths);
           events[i] = updated.event;
-          expiredReceipts.add(event.sessionId);
           if (updated.changed && updated.event.delivery.status === "deferred") transferred.push(updated.event);
         }
         continue;
       }
-      if (paused.has(event.sessionId) || event.delivery.status !== "pending" || isCompletionEventImmediate(event, nowMs, windowMs)) continue;
+      if (paused.has(event.sessionId) || suppressed(event) || event.delivery.status !== "pending"
+        || isCompletionEventImmediate(event, nowMs, windowMs)) continue;
       const result = await updateEventDeliveryFile(event.eventId, { status: "deferred" }, paths);
       events[i] = result.event;
       if (result.changed) transferred.push(result.event);
-    }
-    if (expiredReceipts.size) {
-      // A lost receipt ends the pause just like disconnect. Do not charge
-      // independent retries for time spent waiting on the previous operation.
-      for (const id of pausedWakeSessions(events)) expiredReceipts.delete(id);
-      await refreshWaitingWindowsLocked(events, expiredReceipts, options);
     }
     return { events, issues, transferred };
   });

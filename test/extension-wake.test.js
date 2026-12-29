@@ -214,6 +214,66 @@ it('never sends when session is busy, archived, unreadable, ambiguous or missing
   } finally { await engine.stop(); }
 });
 
+for (const failure of ['disconnect', 'write-fault']) {
+  it('review: replays only the receipt on ' + failure, async () => {
+    const clock = new ManualClock();
+    const first = createFakeService();
+    const second = createFakeService();
+    let resolveHost;
+    const { ctx, calls } = createFakeContext([], { sendImpl: () => new Promise(resolve => { resolveHost = resolve; }) });
+    first.state.visible = [summaryEvent('one')];
+    let current = first;
+    const engine = makeEngine(ctx, first, clock, { clientFactory: async () => current.client });
+    try {
+      await engine.start();
+      await clock.advance(2000);
+      if (failure === 'disconnect') {
+        first.client.listDeliverableEvents = async () => { throw Object.assign(new Error('lost'), { code: 'SERVICE_DISCONNECTED' }); };
+        current = second;
+        await engine.pollOnce();
+      } else first.state.reportError = new Error('temporary EIO');
+      const { sessionId, requestId } = calls.sendToSession[0];
+      resolveHost({ admission: 'accepted', requestId, delivery: 'queued', operation: { sessionId, commandId: 'op' } });
+      await flushAsync();
+      first.state.reportError = null;
+      if (failure === 'disconnect') await clock.advance(1000);
+      await engine.pollOnce();
+      await flushAsync();
+      assert.equal(current.state.reports.length, 1);
+      assert.equal(current.state.reports[0].requestId, requestId);
+      assert.equal(current.state.reports[0].commandId, 'op');
+      assert.equal(calls.sendToSession.length, 1);
+    } finally { await engine.stop(); }
+  });
+}
+
+it('review: a hung summary or four hung watches cannot consume future read slots', async () => {
+  const clock = new ManualClock();
+  const service = createFakeService();
+  const { ctx, calls } = createFakeContext([]);
+  const read = ctx.sessions.readSession;
+  let late;
+  ctx.sessions.readSession = () => new Promise(resolve => { late = resolve; });
+  let watches = 0;
+  ctx.sessions.waitSessions = () => { watches++; return new Promise(() => {}); };
+  service.client.listDeliverableEvents = async () => ({ events: [summaryEvent('one')],
+    watches: [1,2,3,4].map(n => ({ sessionId: 's'+n, requestId:'r'+n, commandId:'c'+n })) });
+  const engine = makeEngine(ctx, service, clock, { requestTimeoutMs: 100 });
+  try {
+    await engine.start();
+    await clock.advance(2000);
+    await clock.advance(101);
+    ctx.sessions.readSession = read;
+    await engine.pollOnce();
+    await clock.advance(2000);
+    late(await read({ sessionId: 'sess-1' }));
+    await flushAsync();
+    assert.equal(calls.sendToSession.length, 1);
+    assert.equal(watches, 8);
+    assert.ok(!service.state.calls.some(c => c.method === 'wakeProgress'));
+  } finally { await engine.stop(); }
+});
+
 for (const code of ['EVENT_UNREADABLE', 'SERVICE_REQUEST_TIMEOUT']) {
   it('keeps a slow host receipt reportable when a poll fails with ' + code, async () => {
     const clock = new ManualClock();
