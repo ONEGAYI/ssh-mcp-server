@@ -315,9 +315,9 @@ def state_change(root, *paths):
 def _refresh_logs(root, window):
     outstanding = 0
     for job, grant in list(window['grants'].items()):
-        # Observe death BEFORE the final stat: a worker exiting between a
+        # Observe the holder exactly once before the final stat. A worker
+        # can still append between a stat and a later liveness probe.
         alive = process_identity(grant['pid'], strict=True) == grant['identity']
-        alive = process_identity(grant['pid']) == grant['identity']
         size = sum(_size(root / name) for name in _logs(job))
         window['stateBytes'] += size - grant['observed']
         if alive:

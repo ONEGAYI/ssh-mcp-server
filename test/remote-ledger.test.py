@@ -156,6 +156,17 @@ class RemoteLedgerTest(unittest.TestCase):
         with mock.patch.object(Path, 'read_text', inaccessible):
             with self.assertRaises(ledger.AgentError):
                 ledger.reserve(self.state, {'bytes': 1})
+        probes = []
+        def transient(path, *args, **kwargs):
+            if str(path) == '/proc/{}/stat'.format(os.getpid()):
+                probes.append(1)
+                if len(probes) == 2:
+                    raise PermissionError('transient')
+            return read(path, *args, **kwargs)
+        with mock.patch.object(Path, 'read_text', transient):
+            with self.assertRaisesRegex(ledger.AgentError, 'limit'):
+                ledger.reserve(self.state, {'bytes': 1})
+        self.assertEqual(len(probes), 1)
         self.assertEqual(ledger.log_allowance(self.state, True, 'second'), 0)
 
     def test_review_half_failed_lane_does_not_leak_deleted_sizes(self):
@@ -283,6 +294,21 @@ class RemoteLedgerTest(unittest.TestCase):
             subprocess.run([sys.executable, str(HELPER), '--root', str(self.state), '_worker',
                             '--job-id', 'broken'], stdout=stream, stderr=stream, check=True, timeout=10)
         self.assertGreater((job / 'launcher.log').stat().st_size, 0)
+        self.assertEqual(ledger.reserve(self.state, {'bytes': 1})['usedBytes'], ledger.measure_state_bytes(self.state) + 1)
+
+    def test_review_worker_stderr_cannot_bypass_accounting(self):
+        sys.path.insert(0, str(HELPER.parent))
+        import ledger
+        import agent
+        self.state.mkdir()
+        ledger.usage(self.state)
+        job = agent.task_register(self.state, {'protocol': 2, 'command': 'printf ok',
+                                              'cwd': str(self.work)})['jobId']
+        with mock.patch.dict(os.environ, {'PYTHONVERBOSE': '1'}):
+            result = agent.task_start(self.state, {'protocol': 2, 'jobId': job, 'quick': True})
+        self.assertEqual(result['exitCode'], 0)
+        launcher = self.state / 'jobs' / job / 'launcher.log'
+        self.assertFalse(launcher.exists() and launcher.stat().st_size)
         self.assertEqual(ledger.reserve(self.state, {'bytes': 1})['usedBytes'], ledger.measure_state_bytes(self.state) + 1)
 
     def test_review_ack_and_cleanup_share_the_maintenance_job_lock(self):

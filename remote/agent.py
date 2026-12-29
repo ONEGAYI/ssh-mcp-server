@@ -228,7 +228,28 @@ def _cancel_prepared_locked(root, path, job_id):
     return describe(root, job_id)
 
 
-def fork_worker(root, job_id, log):
+def run_worker(root, job_id, channel=False):
+    try:
+        worker(root, job_id, channel=channel)
+        return 0
+    except Exception as error:
+        # Only structured launcher failures go to the diagnostic log.
+        path = job_path(root, job_id) / 'launcher.log'
+        with ledger.state_change(root, path), path.open('a') as log:
+            emit({'ok': False, 'error': {'code': getattr(error, 'code', 'HELPER_ERROR'),
+                                         'message': str(error)}}, stream=log)
+        return 1
+
+
+def spawn_worker(root, job_id, quick=False):
+    return subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root),
+                             '_worker', '--job-id', job_id],
+                            stdin=subprocess.PIPE if quick else subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, close_fds=True)
+
+
+def fork_worker(root, job_id):
     """Only the single-threaded SSH task channel takes this path."""
     done, notify = os.pipe()
     try:
@@ -243,10 +264,9 @@ def fork_worker(root, job_id, log):
     try:
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         os.setsid()
-        with open(os.devnull, 'rb') as empty:
-            os.dup2(empty.fileno(), 0)
-        os.dup2(log.fileno(), 1)
-        os.dup2(log.fileno(), 2)
+        with open(os.devnull, 'r+b') as empty:
+            for fd in (0, 1, 2):
+                os.dup2(empty.fileno(), fd)
         # Do not inherit SSH, the job lock, or other references to the
         # controller. The close-on-exec pipe signals exit without polling.
         for entry in os.listdir('/proc/self/fd'):
@@ -256,8 +276,7 @@ def fork_worker(root, job_id, log):
                     os.close(fd)
                 except OSError:
                     pass  # /proc's directory descriptor has already closed.
-        worker(root, job_id, channel=True)
-        os._exit(0)
+        os._exit(run_worker(root, job_id, channel=True))
     except BaseException:
         os._exit(1)
 
@@ -289,14 +308,10 @@ def task_start(root, request, channel=False, launch_id=None):
                 state = {'schemaVersion': 1, 'jobId': job_id, 'state': 'starting', 'createdAt': time.time(),
                          'requestHash': registration['requestHash']}
                 atomic_json(path / 'state.json', state)
-                with (path / 'launcher.log').open('ab') as log:
-                    if channel:
-                        # The channel ignores SIGCHLD; fork_worker resets it
-                        # before starting bash, including on crash recovery.
-                        fork_worker(root, job_id, log).close()
-                    else:
-                        subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root), '_worker', '--job-id', job_id],
-                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+                if channel:
+                    fork_worker(root, job_id).close()
+                else:
+                    spawn_worker(root, job_id)
             return describe(root, job_id)
         if (path / 'state.json').is_file():
             state = describe(root, job_id)
@@ -333,14 +348,11 @@ def task_start(root, request, channel=False, launch_id=None):
                  'requestHash': registration['requestHash']}
         atomic_json(path / 'state.json', state)
         quick = wait_ms > 0
-        with (path / 'launcher.log').open('ab') as log:
-            if channel:
-                done = fork_worker(root, job_id, log)
-            else:
-                child = subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root), '_worker', '--job-id', job_id],
-                                         stdin=subprocess.PIPE if quick else subprocess.DEVNULL,
-                                         stdout=log, stderr=log, start_new_session=True, close_fds=True)
-                done = child.stdin
+        if channel:
+            done = fork_worker(root, job_id)
+        else:
+            child = spawn_worker(root, job_id, quick)
+            done = child.stdin
         launched = describe(root, job_id)
 
     # Optional early receipt on the framed channel only. No replay, rejection
@@ -408,9 +420,7 @@ def start(root, request):
             atomic_json(path / 'request.json', normalized)
             state = {'schemaVersion': 1, 'jobId': job_id, 'state': 'starting', 'createdAt': time.time(), 'requestHash': digest}
             atomic_json(path / 'state.json', state)
-            with (path / 'launcher.log').open('ab') as log:
-                subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root), '_worker', '--job-id', job_id],
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+            spawn_worker(root, job_id)
         return describe(root, job_id)
 
 
@@ -817,15 +827,7 @@ def main():
         task_channel(root)
         return
     if args.action == '_worker':
-        try:
-            worker(root, args.job_id)
-        except Exception as error:
-            # The detached exec worker's stdout is launcher.log. Account
-            # even failures before a running snapshot could be written.
-            with ledger.state_change(root, job_path(root, args.job_id) / 'launcher.log'):
-                emit({'ok': False, 'error': {'code': getattr(error, 'code', 'HELPER_ERROR'),
-                                             'message': str(error)}})
-                sys.stdout.flush()
+        run_worker(root, args.job_id)
         return
     if args.action == 'transfer_block':
         # Block exchanges frame their own stdin: a JSON control line followed
@@ -901,9 +903,9 @@ def main():
     emit({'ok': True, 'result': result})
 
 
-def emit(value):
+def emit(value, stream=None):
     payload = json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('utf8')
-    print(PROTOCOL + base64.b64encode(payload).decode('ascii'))
+    print(PROTOCOL + base64.b64encode(payload).decode('ascii'), file=stream)
 
 
 if __name__ == '__main__':
