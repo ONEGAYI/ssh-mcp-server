@@ -52,7 +52,7 @@ import tempfile
 import time
 import uuid
 
-from common import AgentError, atomic_json, read_json
+from common import AgentError, read_json
 import ledger
 from locks import acquire_slots
 
@@ -103,7 +103,7 @@ def _load_record(root, transfer_id):
 
 
 def _save_record(root, transfer_id, record):
-    atomic_json(transfer_path(root, transfer_id) / 'record.json', record)
+    ledger.state_json(root, transfer_path(root, transfer_id) / 'record.json', record)
 
 
 def describe(record):
@@ -356,7 +356,7 @@ def register(root, request):
                 raise AgentError('REQUEST_CONFLICT', 'Transfer identifier was already assigned')
         _save_record(root, transfer_id, record)
         if assigned:
-            atomic_json(receipt, {'transferId': assigned, 'expiresAt': request['registrationExpiresAt']})
+            ledger.state_json(root, receipt, {'transferId': assigned, 'expiresAt': request['registrationExpiresAt']})
     return describe(record)
 
 
@@ -422,14 +422,17 @@ def _truncate_manifest(root, transfer_id, keep):
                                             dir=str(directory), delete=False)
     try:
         with temporary as stream:
-            for entry in kept:
-                stream.write(json.dumps(entry, ensure_ascii=True, sort_keys=True) + '\n')
-            stream.flush()
+            with ledger.state_change(root, temporary.name):
+                for entry in kept:
+                    stream.write(json.dumps(entry, ensure_ascii=True, sort_keys=True) + '\n')
+                stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary.name, str(directory / 'chunks.jsonl'))
+        with ledger.state_change(root, temporary.name, directory / 'chunks.jsonl'):
+            os.replace(temporary.name, str(directory / 'chunks.jsonl'))
     except BaseException:
         try:
-            os.unlink(temporary.name)
+            with ledger.state_change(root, temporary.name):
+                os.unlink(temporary.name)
         except OSError:
             pass  # Preserve the original write or replacement error.
         raise
@@ -602,7 +605,7 @@ def receive_block(root, transfer_id, control, payload):
                 raise AgentError('STORAGE_FULL', 'Remote filesystem reported ENOSPC while receiving a block')
             raise
         manifest = transfer_path(root, transfer_id) / 'chunks.jsonl'
-        with manifest.open('a') as stream:
+        with ledger.state_change(root, manifest), manifest.open('a') as stream:
             stream.write(json.dumps({'index': index, 'offset': offset, 'size': size,
                                      'sha256': checksum}, ensure_ascii=True, sort_keys=True) + '\n')
             stream.flush()
@@ -797,7 +800,7 @@ def commit(root, request):
                 # completion; record it now (idempotent on retry).
                 receipt = {'schemaVersion': 1, 'committedAt': _now(), 'bytes': record['totalBytes'],
                            'targetIdentity': request.get('targetIdentity')}
-                atomic_json(receipt_path, receipt)
+                ledger.state_json(root, receipt_path, receipt)
                 record.update(state='completed', completedAt=receipt['committedAt'])
                 _save_record(root, transfer_id, record)
                 return _receipt_result(record, receipt)
@@ -805,7 +808,7 @@ def commit(root, request):
                 raise AgentError('INVALID_STATE', 'Commit requires a verified transfer in state verifying')
             receipt = {'schemaVersion': 1, 'committedAt': _now(), 'bytes': record['totalBytes'],
                        'targetIdentity': request.get('targetIdentity')}
-            atomic_json(directory / 'receipt.json', receipt)
+            ledger.state_json(root, directory / 'receipt.json', receipt)
             record.update(state='completed', completedAt=receipt['committedAt'])
             _save_record(root, transfer_id, record)
             return _receipt_result(record, receipt)
@@ -834,7 +837,7 @@ def commit(root, request):
                 # Same cleanup as the regular publish path: the committed
                 # target must leave space measurement.
                 ledger.release(root, record['resourceId'])
-            atomic_json(receipt_path, receipt)
+            ledger.state_json(root, receipt_path, receipt)
             record.update(state='completed', completedAt=receipt['committedAt'])
             _save_record(root, transfer_id, record)
             return _receipt_result(record, receipt)
@@ -864,7 +867,7 @@ def commit(root, request):
                   'create': record['create'], 'tempIdentity': temp_identity,
                   'totalSha256': record['totalSha256'], 'totalBytes': record['totalBytes'],
                   'plannedAt': _now()}
-        atomic_json(transfer_path(root, transfer_id) / 'intent.json', intent)
+        ledger.state_json(root, transfer_path(root, transfer_id) / 'intent.json', intent)
         record['state'] = 'committing'
         _save_record(root, transfer_id, record)
         committed = False
@@ -921,7 +924,7 @@ def commit(root, request):
             ledger.release(root, record['resourceId'])
         receipt = {'schemaVersion': 1, 'committedAt': _now(), 'bytes': record['totalBytes'],
                    'targetIdentity': temp_identity}
-        atomic_json(transfer_path(root, transfer_id) / 'receipt.json', receipt)
+        ledger.state_json(root, transfer_path(root, transfer_id) / 'receipt.json', receipt)
         record.update(state='completed', completedAt=receipt['committedAt'])
         _save_record(root, transfer_id, record)
         return _receipt_result(record, receipt)
@@ -1004,7 +1007,7 @@ def cancel(root, request):
                     record['resourceId'] = None
                 receipt = {'schemaVersion': 1, 'committedAt': _now(), 'bytes': intent['totalBytes'],
                            'targetIdentity': intent['tempIdentity']}
-                atomic_json(directory / 'receipt.json', receipt)
+                ledger.state_json(root, directory / 'receipt.json', receipt)
                 record.update(state='completed', completedAt=receipt['committedAt'])
                 _save_record(root, transfer_id, record)
                 return describe(record)
@@ -1049,7 +1052,7 @@ def acknowledge(root, request):
                              'Only a terminal transfer result can be acknowledged (state: {})'.format(record['state']))
         ack_path = transfer_path(root, transfer_id) / 'ack.json'
         if not ack_path.is_file():
-            atomic_json(ack_path, {'schemaVersion': 1, 'transferId': transfer_id,
+            ledger.state_json(root, ack_path, {'schemaVersion': 1, 'transferId': transfer_id,
                                    'state': record['state'], 'acknowledgedAt': _now()})
         return {'acknowledged': True, 'transferId': transfer_id, 'state': record['state']}
 

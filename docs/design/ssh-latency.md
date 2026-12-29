@@ -1,5 +1,11 @@
 # 短命令时延诊断（2026-12-24）
 
+## 2026-12-29：一万条历史任务的增量计量回归
+
+WSL Linux 临时盘中生成 10,000 个任务目录、50,000 个文件。四进程合计申请并写入 280 个 4 KiB 日志块，随后预留并释放 10 次。旧版总计扫描 12 次，单次对照中后 10 次预留与释放用时 1.317 秒；增量版只在首次锁外建账时扫描一次，后 10 次合计 0.247 秒。同一合成目录随后并发启动三条短命令，0.561 秒内均从首屏读回 stdout 和 stderr，未再扫描。增量版数据取自并行运行受影响套件时的一次本地观测，不代表 SSH、桌面端或 CentOS 7 耗时。
+
+入口：Linux 下运行 `python3 -B test/remote-ledger.test.py RemoteLedgerTest.test_ten_thousand_historical_jobs_four_processes_cross_the_window`。另有非阻塞抢锁、额度争用、崩溃和显式对账交错测试。下文是旧版本的优化历史；当前口径见[空间额度契约](contracts.md)。
+
 ## 写完一行不等于任务已经结束
 
 现场症状是命令打印时间戳后，客户端在约 20 秒内仍看到 `running`。本地没有现场 `centos7` 绑定。以下是 Windows / 非 root WSL Ubuntu 对照，不是现场服务器的实测。复测入口见[延迟探针](../../scripts/probes/README.md)。

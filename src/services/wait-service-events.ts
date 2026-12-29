@@ -151,6 +151,8 @@ export interface CreateCompletionEventInput {
   reason?: string;
   createdAt: string;
   completedAt: string;
+  /** Remote elapsed time; retain the local creation timestamp for identity and display. */
+  remoteDurationMs?: number;
   outputHint?: string;
   nextAction?: CompletionEventNextAction;
   delivery?: CompletionEventDelivery;
@@ -382,9 +384,9 @@ export function parseCompletionEvent(value: unknown): CompletionEvent | undefine
 export function createCompletionEvent(input: CreateCompletionEventInput): CompletionEvent {
   const created = Date.parse(input.createdAt);
   const completed = Date.parse(input.completedAt);
-  const durationMs = Number.isFinite(created) && Number.isFinite(completed)
+  const durationMs = input.remoteDurationMs ?? (Number.isFinite(created) && Number.isFinite(completed)
     ? Math.max(0, Math.round(completed - created))
-    : NaN;
+    : NaN);
   const event: CompletionEvent = {
     schemaVersion: input.origin ? 2 : 1,
     ...(input.codexWake && { codexWake: input.codexWake }),

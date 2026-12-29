@@ -15,7 +15,15 @@ import subprocess
 import sys
 import time
 import uuid
-from common import AgentError, atomic_json, read_json
+sys.dont_write_bytecode = True
+from common import AgentError, read_json
+import ledger
+
+
+def atomic_json(path, value):
+    """Agent-owned records are under jobs/<id>, except the protocol marker."""
+    root = path.parent if path.name == 'protocol.json' else path.parents[2]
+    ledger.state_json(root, path, value)
 
 
 PROTOCOL = 'SSH_MCP_V1 '
@@ -23,9 +31,6 @@ PROTOCOL_VERSION = 2
 DEFAULT_INLINE_WAIT_MS = 10000
 MAX_INLINE_WAIT_MS = 20000
 TERMINAL = frozenset(('exited', 'cancelled', 'interrupted'))
-# Task log writes are an unbounded unknown increment: past this many bytes
-# the worker re-checks the workspace quota (spec 7.2) before saving more.
-LOG_QUOTA_CHECK_BYTES = 1024 * 1024
 # Query actions that also trigger a throttled lazy reclamation round (#16).
 # Single definition lives in reclaim.py; importing keeps the copies from
 # drifting apart when an action is added or renamed.
@@ -223,7 +228,28 @@ def _cancel_prepared_locked(root, path, job_id):
     return describe(root, job_id)
 
 
-def fork_worker(root, job_id, log):
+def run_worker(root, job_id, channel=False):
+    try:
+        worker(root, job_id, channel=channel)
+        return 0
+    except Exception as error:
+        # Only structured launcher failures go to the diagnostic log.
+        path = job_path(root, job_id) / 'launcher.log'
+        with ledger.state_change(root, path), path.open('a') as log:
+            emit({'ok': False, 'error': {'code': getattr(error, 'code', 'HELPER_ERROR'),
+                                         'message': str(error)}}, stream=log)
+        return 1
+
+
+def spawn_worker(root, job_id, quick=False):
+    return subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root),
+                             '_worker', '--job-id', job_id],
+                            stdin=subprocess.PIPE if quick else subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, close_fds=True)
+
+
+def fork_worker(root, job_id):
     """Only the single-threaded SSH task channel takes this path."""
     done, notify = os.pipe()
     try:
@@ -238,10 +264,9 @@ def fork_worker(root, job_id, log):
     try:
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         os.setsid()
-        with open(os.devnull, 'rb') as empty:
-            os.dup2(empty.fileno(), 0)
-        os.dup2(log.fileno(), 1)
-        os.dup2(log.fileno(), 2)
+        with open(os.devnull, 'r+b') as empty:
+            for fd in (0, 1, 2):
+                os.dup2(empty.fileno(), fd)
         # Do not inherit SSH, the job lock, or other references to the
         # controller. The close-on-exec pipe signals exit without polling.
         for entry in os.listdir('/proc/self/fd'):
@@ -251,8 +276,7 @@ def fork_worker(root, job_id, log):
                     os.close(fd)
                 except OSError:
                     pass  # /proc's directory descriptor has already closed.
-        worker(root, job_id, channel=True)
-        os._exit(0)
+        os._exit(run_worker(root, job_id, channel=True))
     except BaseException:
         os._exit(1)
 
@@ -284,14 +308,10 @@ def task_start(root, request, channel=False, launch_id=None):
                 state = {'schemaVersion': 1, 'jobId': job_id, 'state': 'starting', 'createdAt': time.time(),
                          'requestHash': registration['requestHash']}
                 atomic_json(path / 'state.json', state)
-                with (path / 'launcher.log').open('ab') as log:
-                    if channel:
-                        # The channel ignores SIGCHLD; fork_worker resets it
-                        # before starting bash, including on crash recovery.
-                        fork_worker(root, job_id, log).close()
-                    else:
-                        subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root), '_worker', '--job-id', job_id],
-                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+                if channel:
+                    fork_worker(root, job_id).close()
+                else:
+                    spawn_worker(root, job_id)
             return describe(root, job_id)
         if (path / 'state.json').is_file():
             state = describe(root, job_id)
@@ -316,7 +336,8 @@ def task_start(root, request, channel=False, launch_id=None):
             # The following durable state commit also syncs this directory
             # entry before a worker can exist. Preserve the copy on non-link FS.
             try:
-                os.link(str(path / 'registration.json'), str(path / 'request.json'))
+                with ledger.state_change(root, path / 'request.json'):
+                    os.link(str(path / 'registration.json'), str(path / 'request.json'))
             except FileExistsError:
                 raise
             except OSError:
@@ -327,14 +348,11 @@ def task_start(root, request, channel=False, launch_id=None):
                  'requestHash': registration['requestHash']}
         atomic_json(path / 'state.json', state)
         quick = wait_ms > 0
-        with (path / 'launcher.log').open('ab') as log:
-            if channel:
-                done = fork_worker(root, job_id, log)
-            else:
-                child = subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root), '_worker', '--job-id', job_id],
-                                         stdin=subprocess.PIPE if quick else subprocess.DEVNULL,
-                                         stdout=log, stderr=log, start_new_session=True, close_fds=True)
-                done = child.stdin
+        if channel:
+            done = fork_worker(root, job_id)
+        else:
+            child = spawn_worker(root, job_id, quick)
+            done = child.stdin
         launched = describe(root, job_id)
 
     # Optional early receipt on the framed channel only. No replay, rejection
@@ -402,9 +420,7 @@ def start(root, request):
             atomic_json(path / 'request.json', normalized)
             state = {'schemaVersion': 1, 'jobId': job_id, 'state': 'starting', 'createdAt': time.time(), 'requestHash': digest}
             atomic_json(path / 'state.json', state)
-            with (path / 'launcher.log').open('ab') as log:
-                subprocess.Popen([sys.executable, os.path.abspath(__file__), '--root', str(root), '_worker', '--job-id', job_id],
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+            spawn_worker(root, job_id)
         return describe(root, job_id)
 
 
@@ -437,7 +453,7 @@ def publish_running(path, state):
 def worker(root, job_id, channel=False):
     path = job_path(root, job_id)
     # Never run a second worker for the same task, including after a crash.
-    with (path / 'worker.claim').open('x') as claim:
+    with ledger.state_change(root, path / 'worker.claim'), (path / 'worker.claim').open('x') as claim:
         claim.write(str(os.getpid()))
     request = read_json(path / 'request.json')
     state = read_json(path / 'state.json')
@@ -480,14 +496,13 @@ def worker(root, job_id, channel=False):
 
 
 def log_allowance(root, first_chunk_bytes, job_id, written, before_scan=None):
-    # Preserve the established fail-open behavior for an unavailable ledger:
-    # do not discard diagnostics, and retry accounting at the next block.
+    # Drain the pipes even on accounting failure, but never issue credit
+    # without a durable grant. Cancellation and timeout remain observable.
     try:
-        import ledger
         return ledger.log_allowance(root, 0 < first_chunk_bytes <= ledger.SHORT_LOG_BYTES,
                                     job_id, written, before_scan=before_scan)
-    except Exception:
-        return LOG_QUOTA_CHECK_BYTES
+    except (AgentError, OSError, ValueError):
+        return 0
 
 
 def collect_process(root, process, path, request, stdout, stderr, finish_running=None):
@@ -651,16 +666,25 @@ def cancel(root, request):
         return describe(root, job_id)
 
 
+def _job_lock(root, job_id):
+    job_path(root, job_id)  # Validate the name before joining it to locks.
+    locks = root / 'locks'
+    locks.mkdir(mode=0o700, exist_ok=True)
+    return (locks / job_id).open('a')
+
+
 def acknowledge_task(root, job_id):
-    state = describe(root, job_id)
-    if state.get('jobId') != job_id:
-        raise AgentError('TASK_SCOPE_MISMATCH', 'Remote task identity mismatch')
-    if state['state'] not in TERMINAL:
-        raise AgentError('TASK_NOT_FINISHED', 'Only a terminal result can be acknowledged')
-    path = job_path(root, job_id)
-    if not (path / 'ack.json').exists():
-        atomic_json(path / 'ack.json', {'acknowledgedAt': time.time(), 'jobId': job_id})
-    return state
+    with _job_lock(root, job_id) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = describe(root, job_id)
+        if state.get('jobId') != job_id:
+            raise AgentError('TASK_SCOPE_MISMATCH', 'Remote task identity mismatch')
+        if state['state'] not in TERMINAL:
+            raise AgentError('TASK_NOT_FINISHED', 'Only a terminal result can be acknowledged')
+        path = job_path(root, job_id)
+        if not (path / 'ack.json').exists():
+            atomic_json(path / 'ack.json', {'acknowledgedAt': time.time(), 'jobId': job_id})
+        return state
 
 
 def acknowledge(root, request):
@@ -702,20 +726,25 @@ def cleanup(root, request):
         if candidate.is_symlink() or not candidate.is_dir():
             continue
         path = job_path(root, candidate.name)
-        ack = path / 'ack.json'
-        if not ack.exists() or (path / 'purged.json').exists():
+        if not (path / 'ack.json').exists():
             continue
-        if describe(root, path.name)['state'] not in TERMINAL or read_json(ack)['acknowledgedAt'] > cutoff:
-            continue
-        # Preserve request/state/claim as a permanent no-rerun record. Never recurse
-        # over caller-selected paths or remove unacknowledged results.
-        atomic_json(path / 'purged.json', {'purgedAt': time.time()})
-        for name in ('stdout', 'stderr', 'launcher.log'):
-            try:
-                (path / name).unlink()
-            except FileNotFoundError:
-                pass
-        purged.append(path.name)
+        with _job_lock(root, path.name) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            ack = path / 'ack.json'
+            if not ack.exists() or (path / 'purged.json').exists():
+                continue
+            if describe(root, path.name)['state'] not in TERMINAL or read_json(ack)['acknowledgedAt'] > cutoff:
+                continue
+            # Preserve request/state/claim as a permanent no-rerun record. Never recurse
+            # over caller-selected paths or remove unacknowledged results.
+            atomic_json(path / 'purged.json', {'purgedAt': time.time()})
+            for name in ('stdout', 'stderr', 'launcher.log'):
+                try:
+                    with ledger.state_change(root, path / name):
+                        (path / name).unlink()
+                except FileNotFoundError:
+                    pass
+            purged.append(path.name)
     return {'purgedJobs': purged, 'retentionDays': days}
 
 
@@ -743,7 +772,6 @@ def task_channel(root):
     """Short-lived, one request at a time on an existing SSH exec channel."""
     # Load worker libraries once while the channel is single-threaded.
     # Threads are created only in the detached worker after starting bash.
-    import ledger
     import threading
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # reap detached workers
     original = root.stat()
@@ -799,7 +827,7 @@ def main():
         task_channel(root)
         return
     if args.action == '_worker':
-        worker(root, args.job_id)
+        run_worker(root, args.job_id)
         return
     if args.action == 'transfer_block':
         # Block exchanges frame their own stdin: a JSON control line followed
@@ -875,9 +903,9 @@ def main():
     emit({'ok': True, 'result': result})
 
 
-def emit(value):
+def emit(value, stream=None):
     payload = json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('utf8')
-    print(PROTOCOL + base64.b64encode(payload).decode('ascii'))
+    print(PROTOCOL + base64.b64encode(payload).decode('ascii'), file=stream)
 
 
 if __name__ == '__main__':

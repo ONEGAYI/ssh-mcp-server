@@ -368,10 +368,10 @@ class RemoteAgentTest(unittest.TestCase):
         directory = self.root / 'state'
         directory.mkdir()
         calls = []
-        with mock.patch.object(ledger, 'measure_state_bytes', side_effect=lambda root: calls.append('walk') or 0):
+        with mock.patch.object(ledger, 'measure_state_bytes', side_effect=lambda *_: calls.append('walk') or 0):
             for _ in range(2):
                 ledger.log_allowance(directory, True, before_scan=lambda: calls.append('commit'))
-        self.assertEqual(calls, ['commit', 'walk'])
+        self.assertEqual(calls, ['commit', 'walk', 'commit'])
 
     def test_running_write_failure_cannot_publish_log_bytes_or_a_successful_exit(self):
         sys.path.insert(0, str(HELPER.parent))
@@ -643,6 +643,8 @@ class RemoteAgentTest(unittest.TestCase):
         flock = agent.fcntl.flock
 
         def start_won(lock, mode):
+            if Path(lock.name) == root / 'ledger' / 'ledger.lock':
+                return flock(lock, mode)  # State publication has its own lock.
             self.assertEqual(Path(lock.name), root / 'locks' / job_id)
             self.assertEqual(mode, agent.fcntl.LOCK_EX)
             # Model task_start winning the job lock and publishing state.

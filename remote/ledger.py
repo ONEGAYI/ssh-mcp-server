@@ -44,7 +44,7 @@ ID_PATTERN = re.compile(r'[a-f0-9]{32}')
 SAFE_INTEGER_MAX = 9007199254740991
 
 
-def process_identity(pid):
+def process_identity(pid, strict=False):
     """Boot-anchored start identity of a PID; None when it cannot be observed.
 
     Same evidence model as agent.py's worker identity: /proc stat starttime
@@ -56,6 +56,16 @@ def process_identity(pid):
             return None
         return Path('/proc/sys/kernel/random/boot_id').read_text().strip() + ':' + fields[19]
     except (OSError, ValueError, IndexError):
+        if strict:
+            # /proc may be temporarily unreadable. Only confirmed absence
+            # permits releasing a previously issued grant in that case.
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return None
+            except (OSError, OverflowError):
+                pass
+            raise AgentError('LEDGER_UNAVAILABLE', 'Cannot verify accounting holder')
         return None
 
 
@@ -98,6 +108,10 @@ def space_limit(root):
     return _configured_limit(root) or DEFAULT_SPACE_LIMIT_BYTES
 
 
+def state_json(root, path, value, *, overwrite=True):
+    atomic_json(path, value, overwrite=overwrite, state_root=root)
+
+
 def measure_state_bytes(root, tracked=None):
     """Recursive size of the state root, excluding the ledger directory.
 
@@ -109,8 +123,7 @@ def measure_state_bytes(root, tracked=None):
 
 
 def _measure_directories(pending, base=None, tracked=None):
-    # One iterator per lane. Only the top-level walk can fan out; the
-    # workspace lock remains held until all lanes have completed.
+    # Only an unlocked audit may fan out across historical directories.
     total = 0
     while pending:
         directory = pending.pop()
@@ -127,12 +140,12 @@ def _measure_directories(pending, base=None, tracked=None):
                             info = entry.stat(follow_symlinks=False)
                             if stat_module.S_ISREG(info.st_mode):
                                 total += info.st_size
-                                if tracked and entry.path in tracked:
+                                if tracked is not None:
                                     tracked[entry.path] = info.st_size
-                    except OSError:
+                    except FileNotFoundError:
                         continue  # A concurrent cleanup can remove a file.
-        except OSError:
-            continue  # Match os.walk on disappearing or unreadable directories.
+        except FileNotFoundError:
+            continue  # Other I/O errors cannot establish free space.
         if base is not None and len(pending) >= 64:
             return total + _measure_wide_tree(pending, tracked)
     return total
@@ -149,7 +162,11 @@ def _measure_wide_tree(pending, tracked):
             with ThreadPoolExecutor(max_workers=4) as pool:
                 # Four private stacks, not one queued future per historical job.
                 lanes = [pending[i::4] for i in range(4)]
-                return sample + sum(pool.map(lambda lane: _measure_directories(lane, tracked=tracked), lanes))
+                partial = {} if tracked is not None else None
+                total = sum(pool.map(lambda lane: _measure_directories(lane, tracked=partial), lanes))
+                if tracked is not None:
+                    tracked.update(partial)
+                return sample + total
         except (RuntimeError, OSError):
             # E.g. the remote user's thread limit. No partial counts escape.
             pass
@@ -183,37 +200,9 @@ def save(root, ledger):
         raise
 
 
-def _sums(root, ledger, window=None):
-    # Any independent quota measurement supersedes fast-path credit, e.g.
-    # when a transfer is reserved or an explicit report finds a full disk.
-    if window is None:
-        window = _log_window(root)
-        if window.get('remaining'):
-            window['remaining'] = 0
-            atomic_json(ledger_directory(root) / 'log-window.json', window)
-    # Credit and usage must use the very same stat, not two observations
-    # separated by a potentially slow scan while workers keep writing.
-    paths = _active_log_paths(root, window)
-    tracked = {path: 0 for pair in paths.values() for path in pair}
-    state_bytes = measure_state_bytes(root, tracked) if tracked else measure_state_bytes(root)
-    outstanding = sum(max(0, window['grants'][job]['end'] - sum(tracked[p] for p in pair))
-                      for job, pair in paths.items())
-    temp_bytes = sum(entry.get('bytes', 0) for entry in ledger['resources'].values())
-    reserved_bytes = outstanding + sum(entry.get('bytes', 0) for entry in ledger['reservations'].values())
-    return {'stateBytes': state_bytes, 'tempBytes': temp_bytes, 'reservedBytes': reserved_bytes,
-            'usedBytes': state_bytes + temp_bytes + reserved_bytes}
-
-
-def _usage_snapshot(root, ledger):
-    limit = space_limit(root)
-    summary = _sums(root, ledger)
-    summary.update(limitBytes=limit, resourceCount=len(ledger['resources']),
-                   reservationCount=len(ledger['reservations']))
-    return summary
-
-
-# Short log grants are debited under the same workspace lock as reservations.
-# The whole workspace shares a single existing 1 MiB check interval.
+# One atomic file couples the meter, the previous mutation's before-images
+# and live log grants. A crash cannot advance one without the other. Version 1
+# windows have grants but no meter: keep those commitments, NOT their credit.
 SHORT_LOG_BYTES = 4096
 LOG_BLOCK_BYTES = 1024 * 1024
 
@@ -221,57 +210,230 @@ LOG_BLOCK_BYTES = 1024 * 1024
 def _log_window(root):
     try:
         value = read_json(ledger_directory(root) / 'log-window.json')
-        if isinstance(value, dict) and isinstance(value.get('grants'), dict):
-            return value
+    except FileNotFoundError:
+        return {'remaining': 0, 'grants': {}}
     except (OSError, ValueError):
-        pass
-    # Missing, pre-upgrade or damaged credit is never proof of free space.
-    return {'remaining': 0, 'grants': {}}
-
-
-def _active_log_paths(root, window):
-    """Find live holders before walking. The ledger lock prevents new grants."""
-    paths = {}
-    for job_id, grant in list(window['grants'].items()):
-        if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', job_id) or not isinstance(grant, dict):
+        raise AgentError('LEDGER_UNAVAILABLE', 'Cannot verify outstanding log grants')
+    if not isinstance(value, dict) or not isinstance(value.get('grants'), dict):
+        raise AgentError('LEDGER_UNAVAILABLE', 'Invalid log window')
+    for job, grant in value['grants'].items():
+        if (not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', job) or not isinstance(grant, dict)
+                or type(grant.get('pid')) is not int or grant['pid'] <= 0
+                or not isinstance(grant.get('identity'), str) or not grant['identity']
+                or type(grant.get('end')) is not int or grant['end'] < 0):
             raise AgentError('LEDGER_UNAVAILABLE', 'Invalid log grant')
-        pid, identity = grant['pid'], grant['identity']
-        if not identity or process_identity(pid) != identity:
-            del window['grants'][job_id]
-            continue
-        path = root / 'jobs' / job_id
-        paths[job_id] = (str(path / 'stdout'), str(path / 'stderr'))
-    return paths
+    if 'scan' in value:
+        scan = value['scan']
+        if (not isinstance(scan, dict) or type(scan.get('pid')) is not int
+                or not isinstance(scan.get('token'), str) or not isinstance(scan.get('identity'), str)
+                or not isinstance(scan.get('changed'), dict)
+                or any(k.startswith('/') or '..' in k.split('/') for k in scan['changed'])):
+            raise AgentError('LEDGER_UNAVAILABLE', 'Invalid state audit record')
+        if process_identity(scan['pid'], strict=True) != scan['identity']:
+            del value['scan']
+            _save_window(root, value)
+    return value
+
+
+def _save_window(root, window):
+    atomic_json(ledger_directory(root) / 'log-window.json', window)
+
+
+def _scope(root):
+    info = os.stat(str(root))
+    return [info.st_dev, info.st_ino, os.path.dirname(__file__)]
+
+
+def _ready(root, window):
+    return (window.get('meterVersion') == 1 and window.get('scope') == _scope(root)
+            and type(window.get('stateBytes')) is int and window['stateBytes'] >= 0
+            and isinstance(window.get('pending'), dict)
+            and all(type(g.get('observed')) is int and g['observed'] >= 0 for g in window['grants'].values()))
+
+
+def _size(path):
+    try:
+        info = os.lstat(str(path))
+    except FileNotFoundError:
+        return 0
+    return info.st_size if stat_module.S_ISREG(info.st_mode) else 0
+
+
+def _logs(job):
+    return ('jobs/{}/stdout'.format(job), 'jobs/{}/stderr'.format(job))
+
+
+def _watch(window, keys):
+    # Only while an unlocked audit is in flight. Replay affected names once
+    # against the values seen by that walk, irrespective of mutation order.
+    if 'scan' in window:
+        window['scan']['changed'].update(dict.fromkeys(keys, True))
+
+
+def _settle(root, window):
+    for key, old in window['pending'].items():
+        if key.startswith('/') or '..' in key.split('/') or type(old) is not int or old < 0:
+            raise AgentError('LEDGER_UNAVAILABLE', 'Invalid pending state delta')
+        window['stateBytes'] += _size(root / key) - old
+    window['pending'] = {}
+    if window['stateBytes'] < 0:
+        raise AgentError('LEDGER_UNAVAILABLE', 'Inconsistent state meter')
+
+
+@contextmanager
+def state_change(root, *paths):
+    """Write-ahead sizes for the named files, not a directory snapshot.
+
+    The next lock owner settles the delta by stat, even if this process died
+    before, during or after publication. Only one mutation stays pending.
+    Active stdout/stderr have their own cursor and must never be charged twice.
+    """
+    root = Path(root)
+    keys = {str(Path(path).relative_to(root)) for path in paths}
+    with ledger_lock(root):
+        try:
+            window = _log_window(root)
+            ready = _ready(root, window)
+            if ready:
+                _settle(root, window)
+                for job in window['grants']:
+                    keys.difference_update(_logs(job))
+                window['pending'] = {key: _size(root / key) for key in keys}
+            elif 'meterVersion' in window:
+                del window['meterVersion']
+                _save_window(root, window)
+            if ready or 'scan' in window:
+                _watch(window, keys)
+                _save_window(root, window)
+        except (AgentError, OSError):
+            # Keep terminal/cancel metadata writable without overwriting
+            # unverifiable grants. Require a new baseline before any debit.
+            atomic_json(ledger_directory(root) / 'meter.invalid', True)
+        yield
+
+
+def _refresh_logs(root, window):
+    outstanding = 0
+    for job, grant in list(window['grants'].items()):
+        # Observe the holder exactly once before the final stat. A worker
+        # can still append between a stat and a later liveness probe.
+        alive = process_identity(grant['pid'], strict=True) == grant['identity']
+        size = sum(_size(root / name) for name in _logs(job))
+        window['stateBytes'] += size - grant['observed']
+        if alive:
+            grant['observed'] = size
+            outstanding += max(0, grant['end'] - size)
+        else:
+            del window['grants'][job]
+    if window['stateBytes'] < 0:
+        raise AgentError('LEDGER_UNAVAILABLE', 'Invalid log accounting')
+    return outstanding
+
+
+def _audit(root, token):
+    # No flock (not even a shared lock) during the walk. File sizes exist
+    # only in this process until publication, never as a persistent job index.
+    sizes = {}
+    try:
+        total = measure_state_bytes(root, sizes)
+        with ledger_lock(root):
+            window = _log_window(root)
+            if window.get('scan', {}).get('token') != token:
+                return
+            for key in window.pop('scan')['changed']:
+                current = _size(root / key)
+                total += current - sizes.get(str(root / key), 0)
+                sizes[str(root / key)] = current
+            for job, grant in window['grants'].items():
+                grant['observed'] = sum(sizes.get(str(root / key), 0) for key in _logs(job))
+            window.update(meterVersion=1, scope=_scope(root), stateBytes=total, pending={},
+                          remaining=0, audited=token)
+            _refresh_logs(root, window)
+            _save_window(root, window)
+    except BaseException:
+        with ledger_lock(root):
+            window = _log_window(root)
+            if window.get('scan', {}).get('token') == token:
+                del window['scan']
+                _save_window(root, window)
+        raise
+
+
+@contextmanager
+def _meter(root, audit=False):
+    """Single-flight cold migration. Existing meters stay usable during audit."""
+    waiting_for = None
+    while True:
+        token = None
+        with ledger_lock(root):
+            window = _log_window(root)
+            invalid = ledger_directory(root) / 'meter.invalid'
+            if invalid.exists():
+                window.pop('meterVersion', None)
+                window.pop('scan', None)
+                _save_window(root, window)
+                invalid.unlink()
+            if waiting_for and window.get('audited') == waiting_for:
+                audit = False
+            if not audit and _ready(root, window):
+                _settle(root, window)
+                outstanding = _refresh_logs(root, window)
+                yield window, outstanding
+                return
+            scan = window.get('scan')
+            if not scan:
+                pid, identity = _holder()
+                if not identity:
+                    raise AgentError('LEDGER_UNAVAILABLE', 'Cannot anchor state measurement')
+                token = uuid.uuid4().hex
+                window['scan'] = {'pid': pid, 'identity': identity, 'token': token, 'changed': {}}
+                _watch(window, [key for job in window['grants'] for key in _logs(job)])
+                _save_window(root, window)
+            waiting_for = window['scan']['token']
+        if token:
+            _audit(root, token)
+        else:
+            time.sleep(0.025)
+
+
+def _sums(ledger, window, outstanding):
+    state_bytes = window['stateBytes']
+    temp_bytes = sum(entry.get('bytes', 0) for entry in ledger['resources'].values())
+    reserved_bytes = outstanding + sum(entry.get('bytes', 0) for entry in ledger['reservations'].values())
+    return {'stateBytes': state_bytes, 'tempBytes': temp_bytes, 'reservedBytes': reserved_bytes,
+            'usedBytes': state_bytes + temp_bytes + reserved_bytes}
 
 
 def log_allowance(root, short, job_id=None, written=0, before_scan=None):
-    """Debit shared measured credit or reserve an exact block under lock."""
-    with ledger_lock(root):
+    """An interval is a batching hint, never authority to bypass quota."""
+    if before_scan:
+        before_scan()  # The running writer can itself need the ledger lock.
+    with _meter(root) as (window, outstanding):
         configured = _configured_limit(root)
         ledger = load(root)
-        window = _log_window(root)
         eligible = short and configured is None and not ledger['resources'] and not ledger['reservations']
-        credit = window.get('remaining')
-        if eligible and type(credit) is int and SHORT_LOG_BYTES <= credit <= LOG_BLOCK_BYTES:
-            grant = SHORT_LOG_BYTES
+        free = (configured or DEFAULT_SPACE_LIMIT_BYTES) - _sums(ledger, window, outstanding)['usedBytes']
+        grant = min(max(0, free), SHORT_LOG_BYTES if eligible else LOG_BLOCK_BYTES)
+        credit = window.get('remaining', 0)
+        if not eligible or not grant:
+            window['remaining'] = 0
+        elif type(credit) is int and SHORT_LOG_BYTES <= credit <= LOG_BLOCK_BYTES:
             window['remaining'] -= grant
         else:
-            # Only an established credit window can overlap the snapshot.
-            # A full accounting pass must see the committed running file.
-            if before_scan:
-                before_scan()
-            free = (configured or DEFAULT_SPACE_LIMIT_BYTES) - _sums(root, ledger, window)['usedBytes']
-            grant = min(max(0, free), SHORT_LOG_BYTES if eligible else LOG_BLOCK_BYTES)
-            window['remaining'] = LOG_BLOCK_BYTES - grant if eligible and free >= LOG_BLOCK_BYTES else 0
+            window['remaining'] = LOG_BLOCK_BYTES - grant if free >= LOG_BLOCK_BYTES else 0
         if job_id and grant:
             pid, identity = _holder()
             if not identity:
                 return 0
-            window['grants'][job_id] = {'pid': pid, 'identity': identity, 'end': written + grant}
-        try:
-            atomic_json(ledger_directory(root) / 'log-window.json', window)
-        except OSError:
-            return 0  # Never release an uncommitted grant.
+            prior = window['grants'].get(job_id)
+            if prior and (prior['pid'] != pid or prior['identity'] != identity or written < prior['end']):
+                return 0
+            if written != (prior['observed'] if prior else sum(_size(root / k) for k in _logs(job_id))):
+                return 0  # A missing/partial write cannot become fresh credit.
+            _watch(window, _logs(job_id))
+            window['grants'][job_id] = {'pid': pid, 'identity': identity, 'end': written + grant,
+                                        'observed': written}
+        _save_window(root, window)
         return grant
 
 
@@ -309,10 +471,10 @@ def reserve(root, request):
     if not isinstance(note, str) or len(note) > 200:
         raise AgentError('INVALID_REQUEST', 'note must be text of at most 200 characters')
     reservation_id = uuid.uuid4().hex
-    with ledger_lock(root):
+    with _meter(root) as (window, outstanding):
         ledger = load(root)
         limit = space_limit(root)
-        summary = _sums(root, ledger)
+        summary = _sums(ledger, window, outstanding)
         _require_quota(summary, limit, requested)
         pid, identity = _holder()
         ledger['reservations'][reservation_id] = {'bytes': requested, 'holderPid': pid,
@@ -356,7 +518,7 @@ def register(root, request):
     if session is not None and (not isinstance(session, str) or len(session) > 256):
         raise AgentError('INVALID_REQUEST', 'session must be text of at most 256 characters')
     resource_id = uuid.uuid4().hex
-    with ledger_lock(root):
+    with _meter(root) as (window, outstanding):
         ledger = load(root)
         reservation = None
         if reservation_id is not None:
@@ -370,7 +532,7 @@ def register(root, request):
         # only -- the full amount on top of the reservation would double count.
         net = requested if reservation is None else max(0, requested - reservation['bytes'])
         limit = space_limit(root)
-        summary = _sums(root, ledger)
+        summary = _sums(ledger, window, outstanding)
         _require_quota(summary, limit, net)
         if reservation is not None:
             reservation['bytes'] -= requested
@@ -457,8 +619,13 @@ def inspect(root, request):
 
 
 def usage(root):
-    with ledger_lock(root):
-        return _usage_snapshot(root, load(root))
+    # Explicit reports reconcile out-of-band changes without holding a lock.
+    with _meter(root, audit=True) as (window, outstanding):
+        ledger = load(root)
+        summary = _sums(ledger, window, outstanding)
+        summary.update(limitBytes=space_limit(root), resourceCount=len(ledger['resources']),
+                       reservationCount=len(ledger['reservations']))
+        return summary
 
 
 def resource_action(root, action, request):

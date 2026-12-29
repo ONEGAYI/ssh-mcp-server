@@ -45,7 +45,8 @@ import re
 import shutil
 import time
 
-from common import AgentError, atomic_json, read_json
+from common import AgentError, read_json
+import ledger
 
 
 DAY_MS = 86400 * 1000
@@ -114,7 +115,7 @@ def _empty_maintenance_state():
 
 
 def _save_maintenance_state(root, state):
-    atomic_json(_maintenance_state_path(root), state)
+    ledger.state_json(root, _maintenance_state_path(root), state)
 
 
 def _policy_overrides(root):
@@ -201,14 +202,18 @@ def _maintenance_lock(root):
 
 
 def _remove_tree(path):
-    shutil.rmtree(str(path), ignore_errors=False)
+    # Enumerate just this expired record before taking the meter lock.
+    files = [Path(folder) / name for folder, _, names in os.walk(str(path)) for name in names]
+    with ledger.state_change(path.parents[1], *files):
+        shutil.rmtree(str(path), ignore_errors=False)
 
 
 def _purge_job_logs(path, now):
-    atomic_json(path / 'purged.json', {'schemaVersion': 1, 'purgedAt': now})
+    ledger.state_json(path.parents[1], path / 'purged.json', {'schemaVersion': 1, 'purgedAt': now})
     for name in ('stdout', 'stderr', 'launcher.log'):
         try:
-            (path / name).unlink()
+            with ledger.state_change(path.parents[1], path / name):
+                (path / name).unlink()
         except FileNotFoundError:
             pass
 
@@ -247,7 +252,7 @@ def _process_job(root, name, periods, now, summary):
         marker = path / 'unknown.json'
         if not marker.is_file():
             # First observation only; queries and failures never renew it.
-            atomic_json(marker, {'schemaVersion': 1, 'firstObservedAt': now})
+            ledger.state_json(root, marker, {'schemaVersion': 1, 'firstObservedAt': now})
             summary['markedUnknown'].append(name)
             return
         try:
@@ -314,7 +319,8 @@ def _process_transfer(root, name, periods, now, summary):
     if re.fullmatch(r'[.]registration-[a-f0-9]{32}[.]json', name) and not path.is_symlink():
         receipt = read_json(path)
         if _numeric(receipt.get('expiresAt')) and now >= receipt['expiresAt']:
-            path.unlink()
+            with ledger.state_change(root, path):
+                path.unlink()
         return
     if not path.is_dir() or path.is_symlink():
         return
@@ -381,7 +387,6 @@ def _release_transfer_temp(root, record):
     generic resource pass would never revisit. False-on-doubt is preserved:
     after a successful unlink with a failed release the caller keeps the
     record and the next round retries the idempotent release."""
-    import ledger
     temp = record.get('tempPath')
     if temp:
         try:
@@ -451,10 +456,11 @@ def _process_read_entry(root, name, now, summary):
                             retained = prune_edit_history(history, now)
                             if retained != history:
                                 latest['editHistory'] = retained
-                                atomic_json(path, latest)
+                                ledger.state_json(root, path, latest)
                 return  # live credential: its index stays
         try:
-            path.unlink()
+            with ledger.state_change(root, path):
+                path.unlink()
         except FileNotFoundError:
             pass
         summary['removedReadIndexes'].append(name)
@@ -470,7 +476,8 @@ def _process_read_entry(root, name, now, summary):
     expires = record.get('expiresAt')
     if _numeric(expires) and now > expires:
         try:
-            path.unlink()
+            with ledger.state_change(root, path):
+                path.unlink()
         except FileNotFoundError:
             pass
         summary['removedReadTokens'].append(name[:-len('.json')])
@@ -526,7 +533,7 @@ def _reclaim_stale_helper(root, digest, summary):
         keep.add(current)
     if digest in keep:
         return
-    shutil.rmtree(str(Path(root) / 'helpers' / digest), ignore_errors=False)
+    _remove_tree(Path(root) / 'helpers' / digest)
     summary['removedHelpers'].append(digest)
 
 
@@ -573,7 +580,6 @@ def _process_resource(root, resource_id, summary, managed):
     """
     if resource_id in managed:
         return  # a living transfer record owns this entry and its evidence
-    import ledger
     with ledger.ledger_lock(root):
         data = ledger.load(root)
         entry = data['resources'].get(resource_id)
@@ -612,7 +618,6 @@ def _process_resource(root, resource_id, summary, managed):
 
 
 def _ledger_resource_ids(root):
-    import ledger
     try:
         data = ledger.load(root)
     except AgentError:

@@ -20,7 +20,8 @@ import fcntl
 import hashlib
 import time
 
-from common import AgentError, atomic_json
+from common import AgentError
+import ledger
 
 
 LOCK_SLOT_COUNT = 256
@@ -69,8 +70,8 @@ def ensure_slot_protocol(root):
                 except OSError:
                     raise AgentError('LOCK_SWITCH_BLOCKED',
                                      'Refusing to switch to fixed lock slots while a legacy per-path lock is still held; drain old writers first')
-        atomic_json(marker, {'schemaVersion': 1, 'protocol': 'fixed-slots',
-                             'slots': LOCK_SLOT_COUNT, 'switchedAt': time.time()})
+        ledger.state_json(root, marker, {'schemaVersion': 1, 'protocol': 'fixed-slots',
+                                         'slots': LOCK_SLOT_COUNT, 'switchedAt': time.time()})
 
 
 @contextmanager

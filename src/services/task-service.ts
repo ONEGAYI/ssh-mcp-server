@@ -32,6 +32,8 @@ export interface RemoteTask {
   state: "prepared" | "starting" | "running" | "exited" | "cancelled" | "interrupted" | "unknown";
   exitCode?: number;
   errorCode?: string;
+  createdAt?: number;
+  startedAt?: number;
   completedAt?: number;
   reason?: string;
   cancelRequested?: boolean;

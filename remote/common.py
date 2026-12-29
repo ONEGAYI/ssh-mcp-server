@@ -1,4 +1,5 @@
 """Shared persistence and errors; compatible with Python 3.6."""
+from contextlib import contextmanager
 import json
 import os
 import tempfile
@@ -28,21 +29,37 @@ def _sync_parent_directory(path):
         pass
 
 
-def atomic_json(path, value, *, overwrite=True):
+@contextmanager
+def _publication(root, *paths):
+    if root is None:
+        yield
+    else:
+        import ledger
+        with ledger.state_change(root, *paths):
+            yield
+
+
+def atomic_json(path, value, *, overwrite=True, state_root=None):
+    # Crash leftovers belong to the same record as the destination. Meter
+    # both names, but leave serialization and the file fsync outside flock.
+    payload = json.dumps(value, ensure_ascii=True, sort_keys=True)
     descriptor, temporary = tempfile.mkstemp(prefix='.pending-', dir=str(path.parent))
     try:
         with os.fdopen(descriptor, 'w') as stream:
-            json.dump(value, stream, ensure_ascii=True, sort_keys=True)
-            stream.flush()
+            with _publication(state_root, temporary):
+                stream.write(payload)
+                stream.flush()
             os.fsync(stream.fileno())
-        if overwrite:
-            os.replace(temporary, str(path))
-        else:
-            os.link(temporary, str(path))
+        with _publication(state_root, temporary, path):
+            if overwrite:
+                os.replace(temporary, str(path))
+            else:
+                os.link(temporary, str(path))
         _sync_parent_directory(path)
     finally:
         if os.path.exists(temporary):
-            os.unlink(temporary)
+            with _publication(state_root, temporary):
+                os.unlink(temporary)
 
 
 def read_json(path):
