@@ -325,8 +325,15 @@ export class TaskObservationEngine {
   hasRunnableEvents(): boolean {
     const paused = pausedWakeSessions(this.ledgerEvents);
     const suppressed = wakeSnapshotFilter(this.ledgerEvents);
-    return this.ledgerEvents.some(e => e.delivery.status === "pending" && !suppressed(e)
-      && (!paused.has(e.sessionId) || receiptDeadline(e, this.consumeTimeoutMs) !== undefined));
+    const now = this.clock.now();
+    return this.ledgerEvents.some(e => {
+      if (e.delivery.status !== "pending" || suppressed(e)) return false;
+      const receipt = receiptDeadline(e, this.consumeTimeoutMs);
+      if (receipt === undefined && paused.has(e.sessionId)) return false;
+      // A partial scan freezes disk transitions, not the daemon lease.
+      // Keep an outstanding send alive to its own deadline, not the job's.
+      return !this.ledgerIssues.length || now < (receipt ?? (deliveryWindowStart(e) + this.deliveryWindowMs));
+    });
   }
 
   connectionUnavailableCount(): number {
@@ -456,6 +463,7 @@ export class TaskObservationEngine {
         this.maintenanceInFlight = true;
         try {
           const pendingBefore = this.pendingEvents();
+          const incomplete = this.ledgerIssues.length > 0;
           const expired = await this.scanInbox(true);
           if (expired.length > 0) {
             this.recordError(`Deferred ${expired.length} expired completion event(s)`, "DELIVERY_WINDOW_EXPIRED");
@@ -466,7 +474,9 @@ export class TaskObservationEngine {
               this.recordError("Cannot verify local notification ledger", "CODEX_WAKE_UNAVAILABLE"));
           }
           this.scheduleWindowTimer();
-          if (expired.length || this.pendingEvents() !== pendingBefore) this.notifyWorkChanged();
+          if (incomplete || this.ledgerIssues.length || expired.length || this.pendingEvents() !== pendingBefore) {
+            this.notifyWorkChanged();
+          }
         } finally {
           this.maintenanceInFlight = false;
         }
