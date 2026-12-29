@@ -2,6 +2,18 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.2.5] - 2026-12-29
+
+ZCode 和 Codex 现在可以一次等待多个任务，不用按任务数累加等待时间。[专项优化 #140](https://github.com/ONEGAYI/ssh-mcp-server/pull/140)
+
+### 性能与可靠性
+
+- `remote_wait` 支持同绑定下 1–4 个不同的 `jobIds`，共用最多 10 秒。部分超时仍保留已观察的状态和已完成的结果。单条调用仍可传 `jobId`。
+- 每条 SSH 连接按需复用最多四条任务通道。忙时保留一次性执行路径，不重发结果不明的请求。
+- Windows x64 插件使用原生进程时间查询缩短冷启动。恢复钩子按文件版本跳过无关历史，减少重复读取；首次建立索引会有额外开销。
+
+> **升级提示**：先排空旧任务并备份，更新共用状态目录的插件和工具。保存工作后正常重启宿主，在新会话核对版本。无需删除历史记录。
+
 ## [5.2.4] - 2026-12-29
 
 远端不再为了写入几行日志，在账本锁内反复扫描全部历史任务。[修复与复审 #137](https://github.com/ONEGAYI/ssh-mcp-server/pull/137)
