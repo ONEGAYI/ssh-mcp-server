@@ -390,7 +390,7 @@ async function buildHarness(limitBytes = 10 * 1024 ** 3) {
         return { stdout: envelope(true, result), stderr: '', exitCode: 0 };
       } catch (error) {
         if (error.retriable) throw error; // simulate the SSH layer dropping the channel
-        return { stdout: envelope(false, { code: error.code ?? 'HELPER_ERROR', message: error.message }), stderr: '', exitCode: 0 };
+        return { stdout: envelope(false, { code: error.code ?? 'HELPER_ERROR', message: error.message, pathBoundary: error.pathBoundary }), stderr: '', exitCode: 0 };
       }
     },
     async executeBinaryInputCommand(command, input, name, options = {}) {
@@ -431,6 +431,22 @@ async function writeSource(directory, name, data) {
   const info = await stat(target);
   return { target, identity: { size: info.size, mtimeMs: info.mtimeMs } };
 }
+
+it('background status keeps the recovery hint for a remote path denial', async () => {
+  const { fake, transfers } = await buildHarness();
+  try {
+    await writeSource(fake.workspace, 'file.bin', Buffer.from('x'));
+    fake.register = () => {
+      throw Object.assign(new Error('Denied'), { code: 'PATH_NOT_ALLOWED', pathBoundary: 'remoteRoot' });
+    };
+    const { transferId } = await transfers.start('session-a', 'upload', { path: '../target.bin', localPath: 'file.bin' });
+    await transfers.runBackground('session-a', transferId, 'driver');
+    const result = await transfers.status('session-a', transferId);
+    assert.equal(result.state, 'failed');
+    assert.equal(result.error.code, 'PATH_NOT_ALLOWED');
+    assert.match(result.error.message, /remote_setup.*unrestricted/);
+  } finally { await fake.cleanup(); }
+});
 
 it('uploads complete with verified digests and commit the binary-identical target', async () => {
   const { fake, transfers } = await buildHarness();

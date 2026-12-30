@@ -87,6 +87,32 @@ async function fixture(t, exchange = async (_action, request, manager) => ({ ...
   return { base, connect, managers, closed, closeCounts };
 }
 
+for (const host of ['codex', 'zcode']) {
+  it(host + ': file tool hints follow the actual path boundary, not the error code or message', async t => {
+    const { base, connect } = await fixture(t, async (_, { path }) => {
+      const pathBoundary = { '../other': 'remoteRoot', 'private/notes': 'allowedRemotePaths' }[path];
+      const error = { code: 'PATH_NOT_ALLOWED', message: 'Denied', pathBoundary };
+      const stdout = 'SSH_MCP_V1 ' + Buffer.from(JSON.stringify({ ok: false, error })).toString('base64');
+      return { exitCode: 0, stdout };
+    });
+    const root = await project(base, host);
+    const call = await connect(host);
+    const denied = await call(root, 'remote_write', { path: '../other', text: 'x' });
+    assert.equal(denied.code, 'PATH_NOT_ALLOWED');
+    assert.equal(denied.retriable, false);
+    assert.equal(denied.directoryScope, 'restricted');
+    assert.match(denied.hint, /用户明确同意/);
+    assert.match(denied.hint, /remote_setup.*directoryScope.*unrestricted/);
+    assert.match(denied.hint, /不.*Shell.*绕过/i);
+    const blocked = await call(root, 'remote_read', { path: 'private/notes' });
+    assert.match(blocked.hint, /allowedRemotePaths/);
+    assert.doesNotMatch(blocked.hint, /unrestricted|remote_setup/);
+    assert.equal(blocked.directoryScope, undefined);
+    const git = await call(root, 'remote_find', { path: '.git', pattern: '*' });
+    assert.deepEqual(git, { code: 'PATH_NOT_ALLOWED', message: 'Denied', retriable: false });
+  });
+}
+
 it('file grants and cursors partition identical targets by project, binding, host, home and session', async t => {
   const { base, connect } = await fixture(t);
   const a = await project(base, 'a');
@@ -273,6 +299,12 @@ it('interleaved SDK tools enforce real Python read ranges, conflicts, cursors an
   assert.equal((await zcode(a, 'remote_edit', { ...edit, readToken: first.readToken })).code, 'READ_SCOPE_MISMATCH');
   assert.equal((await call(a, 'remote_edit', edit, 'child')).code, 'READ_REQUIRED');
   assert.equal((await call(a, 'remote_read', { path: '../outside' })).code, 'PATH_NOT_ALLOWED');
+  for (const invoke of [call, zcode]) {
+    const denied = await invoke(a, 'remote_write', { path: root + '/outside.txt', text: 'x' });
+    assert.equal(denied.code, 'PATH_NOT_ALLOWED');
+    assert.equal(denied.directoryScope, 'restricted');
+    assert.match(denied.hint, /remote_setup.*unrestricted/);
+  }
   for (const [tool, pattern] of [['remote_list', '*'], ['remote_find', '*.txt'], ['remote_search', 'needle']]) {
     const args = { pattern, limit: 1 };
     const page = await call(a, tool, args);

@@ -19,7 +19,8 @@
 ## 工作区字段
 
 - `pythonPath`：Linux Python 3.6+ 的绝对可执行路径，默认 `/usr/bin/python3`。变更后重启对应工作区 MCP 再验证。
-- `directoryScope`：默认 `restricted`。只有用户明确同意扩大受保护文件工具的访问范围时才用 `unrestricted`。仍受 SSH 层允许路径、读后写和版本检查约束。此范围不是 Shell 沙箱。更改后重启对应工作区 MCP。
+- `directoryScope`：默认 `restricted`，文件工具只能访问 `remoteRoot` 内的路径。只问能否访问时用 `inspect` 查看，不试写。只有用户明确同意放宽整个绑定的范围时才改为 `unrestricted`，下次插件文件调用生效。读后写和版本检查不变。
+- 遇到 `PATH_NOT_ALLOWED` 先看拒绝原因。如果是 SSH 的 `allowedRemotePaths`，更改 `directoryScope` 无效。不要用 Shell 绕过文件保护。
 - 本机状态目录 `localStateDir` 仅新建时指定，已有绑定不能就地移动状态。
 
 ## 策略范围

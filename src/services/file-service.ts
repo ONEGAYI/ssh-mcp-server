@@ -8,6 +8,20 @@ import type { TaskOrigin } from "./task-origin.js";
 
 const PLUGIN_DISCOVERY_TIMEOUT_MS = 25_000;
 
+export const DIRECTORY_SCOPE_HINT = "文件工具当前只能访问远端工作区（remoteRoot）内的路径。如需访问工作区外的文件，先征得用户明确同意，再用 remote_setup 将此绑定的 directoryScope 改为 unrestricted。SSH 白名单和读写保护仍有效。";
+
+// Use the helper's resolved boundary, never the supplied path or error prose.
+// Local transfer paths and .git exclusions also use PATH_NOT_ALLOWED.
+export function pathDenialDetails(error: unknown) {
+  if (!(error instanceof RemoteAgentError) || error.code !== "PATH_NOT_ALLOWED") return;
+  if (error.pathBoundary === "remoteRoot") {
+    return { directoryScope: "restricted", hint: DIRECTORY_SCOPE_HINT + "不要用 Shell 绕过限制。" };
+  }
+  if (error.pathBoundary === "allowedRemotePaths") {
+    return { hint: "请改用 SSH 连接的 allowedRemotePaths 允许的路径。更改 directoryScope 无法解除此限制，不要用 Shell 绕过。" };
+  }
+}
+
 export class FileService {
   constructor(private readonly remote: Pick<RemoteAgentClient, "call">, private readonly config: WorkspaceConfig,
     private readonly origin?: TaskOrigin, private readonly signal?: AbortSignal) {}

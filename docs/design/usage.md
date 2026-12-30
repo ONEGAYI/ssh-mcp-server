@@ -116,6 +116,7 @@ setup 服务还支持 `--config-file <本机 SSH JSON 路径>` 启动参数，�
 - 每个绑定各自选择连接、默认执行目录与状态目录（`localStateDir`），任务登记与恢复按绑定 identity 隔离。两端插件按工作区发现本宿主可见的 `.ssh-mcp-workspace*.json`：只有一个有效绑定时自动选中，多个绑定时必须显式传 `binding`（绑定名或 workspaceId），先调用 `remote_bindings` 查看列表，不会静默择一；项目模式 Codex 使用 `ssh-workspace-*`，AGY 使用 `<插件名>_workspace`，各绑定独立。旧 AGY 项目可用 `inspect` 后 `update` 原 `clients`（带 revision）原位刷新注册；插件名过长时缩为 `ssh-` 加 13 位标识，原目录和 hook 命名空间不变。重复 setup 同一绑定幂等；同名改目标返回 SETUP_CONFLICT。
 - ZCode 插件恢复提示与旧工作区恢复上下文都会标明绑定名、连接名、远端工程根与目录边界模式，避免 Agent 混用目标；插件模式任务/事件/传输按会话与绑定作用域隔离。
 - 文件工具的目录边界默认 `restricted`：受保护读写/查找/搜索只能访问 remoteRoot 内路径。仅当用户明确表示不限制目录时，Agent 才以 `directoryScope: "unrestricted"` 记录；该选择只解除目录边界，readToken、已读区间、外部变更检查与截断保护不变，SSH 配置中显式的 `allowedRemotePaths` 继续作为交集限制生效。未填写一律视为 restricted，不隐式放开。
+- 只想知道文件工具能否访问工作区外的路径，用 `remote_setup` 的 `inspect` 查看绑定范围，无需试写。遇到 `PATH_NOT_ALLOWED` 时先看拒绝原因：若指向 SSH 的 `allowedRemotePaths`，放宽工作区范围也无法访问。不要用 Shell 绕过保护。
 - 无边界绑定仍需 remoteRoot 作为默认执行目录与相对路径基点，建议填远端 home（如 `/home/user`）；不使用 `~` 记号。
 - 显式同名 workspaceId 的两个绑定会在 MCP 服务名上冲突并被拒绝；旧无名绑定的 workspaceId 算法不变，已有任务归属不受影响。
 
@@ -144,7 +145,7 @@ policy 组与默认值（未写的字段按默认生效）：
 | search | scanBudgetBytes / timeBudgetMs / pageSizeBytes | 536870912 / 10000 / 65536 |
 | maintenance | intervalMs / maxItemsPerRun / timeBudgetMs | 3600000 / 100 / 2000 |
 
-生效时点：策略保存后由消费方在下一次操作或维护周期读取新值，无需重启；运行中的操作沿用启动时快照。已写入的到期时间不重算，但按年龄清理时使用当前保留期，延长也会影响旧记录。为避免提前删除，双端插件拒绝缩短已有绑定的清理期限，恢复默认也一样。`directoryScope` 与 `pythonPath` 在工作区 MCP 服务下次启动时生效。额度预留（本机 SpaceLedger 自 #16 起每次额度检查经 loadPolicy 重读 `limits.localWorkspaceBytes`）与到期清理（见「到期回收与在线维护」）已接入强制执行。
+生效时点：策略保存后由消费方在下一次操作或维护周期读取新值，无需重启；运行中的操作沿用启动时快照。已写入的到期时间不重算，但按年龄清理时使用当前保留期，延长也会影响旧记录。为避免提前删除，双端插件拒绝缩短已有绑定的清理期限，恢复默认也一样。Codex 和 ZCode 插件从下一次文件调用开始使用新的 `directoryScope`。旧版固定配置的工作区 MCP 在启动时读取 `directoryScope` 和 `pythonPath`。额度预留（本机 SpaceLedger 自 #16 起每次额度检查经 loadPolicy 重读 `limits.localWorkspaceBytes`）与到期清理（见「到期回收与在线维护」）已接入强制执行。
 
 **仅保存的配置**：目录标记为 `stored_only` 的三项可读写和恢复，但不控制执行。远端配额取自远端 `ledger/policy.json` 的 `spaceLimitBytes`，不取自 `limits.remoteWorkspaceBytes`；读取凭据有效期固定为 3 天，不随 `retention.readTokenMs` 改变；搜索结果页上限固定为 64 KiB。
 

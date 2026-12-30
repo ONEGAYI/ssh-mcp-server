@@ -519,6 +519,21 @@ class RemoteFilesTest(unittest.TestCase):
         self.assertFalse((self.work / 'made').exists())
         self.assertEqual((self.work / 'retired.txt').read_text(), 'target\n')
 
+    def test_denied_write_reports_the_effective_path_boundary(self):
+        target = self.root / 'outside.txt'
+        for scope, allowed, boundary in [
+            (None, None, 'remoteRoot'),
+            ('restricted', [str(self.root)], 'remoteRoot'),
+            ('restricted', [str(self.work)], 'allowedRemotePaths'),
+            ('unrestricted', [str(self.work)], 'allowedRemotePaths'),
+        ]:
+            with self.subTest(scope=scope, allowed=allowed):
+                result = self.scoped_call('file_write', {'path': str(target), 'create': True, 'text': 'x'},
+                                          scope, allowed=allowed)
+                self.assertFalse(target.exists())
+                self.assertEqual(result['error']['code'], 'PATH_NOT_ALLOWED')
+                self.assertEqual(result['error'].get('pathBoundary'), boundary)
+
     def test_directory_scope_keeps_restrictions_by_default_and_only_opens_with_explicit_unrestricted(self):
         outside = self.root / 'outside'
         outside.mkdir()

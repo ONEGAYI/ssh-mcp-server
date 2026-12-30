@@ -912,4 +912,7 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
-        emit({'ok': False, 'error': {'code': getattr(error, 'code', 'HELPER_ERROR'), 'message': str(error)}})
+        fault = {'code': getattr(error, 'code', 'HELPER_ERROR'), 'message': str(error)}
+        if isinstance(error, AgentError) and error.path_boundary:
+            fault['pathBoundary'] = error.path_boundary
+        emit({'ok': False, 'error': fault})

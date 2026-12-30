@@ -7,6 +7,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { registerCandidatePluginTools } from '../build/core/plugin-candidate.js';
+import { RemoteAgentClient } from '../build/services/remote-agent-client.js';
+import { MaintenanceService } from '../build/services/maintenance.js';
 import { setupFromTool } from '../build/core/setup-server.js';
 import { identityStateDirectory, loadWorkspaceConfig, profileSchema } from '../build/config/workspace.js';
 import { removeWorkspaceBinding, revisionOf } from '../build/services/workspace-setup.js';
@@ -51,6 +53,50 @@ async function fixture(t, host, afterDiscovery) {
 }
 
 for (const host of ['codex', 'zcode']) {
+  test(host + ': initial setup advertises configurable file scope without a new prompt', async t => {
+    const { input, setup } = await fixture(t, host);
+    const configured = await setup(input);
+    assert.equal(configured.status, 'configured');
+    assert.equal(configured.sshVerified, false);
+    assert.equal(configured.directoryScope, 'restricted');
+    assert.match(configured.directoryScopeHint, /用户明确同意.*remote_setup.*directoryScope.*unrestricted/);
+    assert.match(configured.directoryScopeHint, /读写保护/);
+    const open = await setup({ ...input, bindingName: 'open', directoryScope: 'unrestricted' });
+    assert.equal(open.directoryScope, 'unrestricted');
+    assert.equal(open.directoryScopeHint, undefined);
+  });
+
+  test(host + ': workspace scope guidance follows inspect/update in the same plugin session', async t => {
+    const { home, input, call, setup } = await fixture(t, host);
+    const previous = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    t.after(() => { if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous; });
+    t.mock.method(MaintenanceService.prototype, 'maybeMaintain', async () => ({}));
+    t.mock.method(RemoteAgentClient.prototype, 'call', async (action, request) =>
+      action === 'file_workspace' ? { remoteRoot: request.workspaceRoot, directoryScope: request.directoryScope } : {});
+    assert.equal((await setup(input)).status, 'configured');
+    for (const args of [{}, { verbose: true }]) {
+      const restricted = await call('remote_workspace', args);
+      assert.equal(restricted.directoryScope, 'restricted');
+      assert.match(restricted.directoryScopeHint, /remote_setup.*unrestricted/);
+    }
+    const { revision } = await setup({ action: 'inspect' });
+    const updated = await setup({ action: 'update', revision, directoryScope: 'unrestricted' });
+    assert.equal(updated.status, 'updated');
+    const open = await call('remote_workspace', {});
+    assert.equal(open.directoryScope, 'unrestricted');
+    assert.equal(open.directoryScopeHint, undefined);
+    assert.match(updated.effective, /directoryScope.*next plugin file call/);
+  });
+
+  test(host + ': offline help gives scope guidance without suggesting a shell bypass', async t => {
+    const { call } = await fixture(t, host);
+    const { guide } = await call('remote_help', {});
+    assert.match(guide, /directoryScope.*restricted.*用户明确同意.*remote_setup.*inspect.*revision.*update.*unrestricted/);
+    assert.match(guide, /allowedRemotePaths/);
+    assert.match(guide, /不.*Shell.*绕过/i);
+  });
+
   test(host + ': new single and shared bindings are immediately usable without project registration', async t => {
     const { root, auth, input, setup, list } = await fixture(t, host);
     assert.deepEqual((await list()).bindings, []);

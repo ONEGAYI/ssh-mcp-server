@@ -250,7 +250,9 @@ ZCode 插件模式下无需重新打开项目或确认项目钩子信任；新�
 
 **移除绑定**：某个绑定不再使用时，让 Agent 先 `inspect` 拿到 revision，再执行 `action: "remove"`（或用 `node scripts/setup-workspace.mjs --workspace <profile> --remove`，先预览再带 revision 执行）。移除是纯本地操作、不连 SSH：该绑定仍有未确认任务或传输时会被硬拒绝，需先逐个确认；通过后删除 profile、生成的连接文件和本机状态目录，并摘除属于该绑定的 项目模式 Codex/AGY 工作区条目与旧版 ZCode 条目（ZCode 插件模式没有项目 hook/MCP 条目；插件全局 MCP 自动停止发现已删除 profile），其他绑定与自有配置不受影响，外部 SSH 配置永不删除。远端状态目录只报告路径供手工清理。
 
-**目录边界**默认开启：文件工具只能访问远端工程目录内的路径。如果明确希望让文件工具访问远端任意绝对路径（例如要同时改工程目录之外的配置文件），在 setup 时向 Agent 明确说明"不限制目录"，Agent 会以 `directoryScope: "unrestricted"` 记录该选择；无边界绑定的默认执行目录通常建议填远端 home（如 `/home/user`）。解除边界**不会**取消读取凭据、已读区间、外部变更检查等保护；SSH 配置中显式写明的 `allowedRemotePaths` 仍会继续生效。未说明时一律按默认受限处理，不会隐式放开。
+**目录边界**：`remote_write` 等文件工具默认只能访问远端工程目录。想知道能否改另一个目录的文件，直接问“lab 这个绑定能写工作区外的文件吗？”Agent 可以通过 `remote_setup` 的 `inspect` 查看设置，无需试写。
+
+如需放宽整个绑定的范围，首次接入或之后都可以说：“允许 lab 的文件工具访问远端工作区外的路径。”只有得到明确授权，Agent 才会将 `directoryScope` 设为 `unrestricted`。相对路径仍以 `remoteRoot` 为起点，通常可选远端 home（如 `/home/user`）。读取凭据、已读范围、外部变更检查和 SSH 连接配置的 `allowedRemotePaths` 仍然生效。
 
 ## 6. 日常怎么用
 
