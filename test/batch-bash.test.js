@@ -114,7 +114,10 @@ it('validates the complete batch before any registration; background bypasses br
       { commands: [{ ...cmd('a'), intent: 'x'.repeat(501) }] }, { commands: [{ ...cmd('a'), env: {} }] }]) {
       assert.equal(schema.safeParse(invalid).success, false, JSON.stringify(invalid));
     }
-    await call({ commands: [cmd('a'), cmd('blocked')] }, undefined, 'COMMAND_VALIDATION_FAILED');
+    const denied = await call({ commands: [cmd('a'), cmd('blocked')] }, undefined, 'COMMAND_VALIDATION_FAILED');
+    assert.match(denied.message, /commands\[1\].*blacklist/);
+    assert.match(denied.hint, /permitted command/);
+    assert.doesNotMatch(denied.message, /blocked/);
     await call({ commands: [cmd('a'), cmd('bad\0command')] }, undefined, 'INVALID_COMMAND');
     await call({ commands, cwd: 'bad\0cwd' }, undefined, 'INVALID_CWD');
     await call({ commands, env: { 'bad-key': 'value' } }, undefined, 'INVALID_ENV');

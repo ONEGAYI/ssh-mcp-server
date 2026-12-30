@@ -290,25 +290,25 @@ export class TransferService {
   private async localRecord(transferId: string, sessionId: string): Promise<LocalTransferRecord> {
     const record = await this.localRecordAny(transferId);
     if (record.sessionId !== sessionId || !sameOrigin(record.origin, this.options.origin)) {
-      throw new RemoteAgentError("TRANSFER_SCOPE_MISMATCH", "Transfer belongs to another conversation");
+      throw new RemoteAgentError("TRANSFER_SCOPE_MISMATCH", "Use the original host, binding and conversation for this transferId.");
     }
     return record;
   }
 
   private async localRecordAny(transferId: string): Promise<LocalTransferRecord> {
-    if (!/^[a-f0-9]{32}$/.test(transferId)) throw new RemoteAgentError("TRANSFER_NOT_FOUND", "No local registration for this transfer");
+    if (!/^[a-f0-9]{32}$/.test(transferId)) throw new RemoteAgentError("TRANSFER_NOT_FOUND", "Invalid transferId. Copy it from remote_transfer_pending.");
     let record: LocalTransferRecord;
     try { record = JSON.parse(await readFile(join(this.directory, transferId, "record.json"), "utf8")); }
     catch (error) {
-      if (isMissing(error)) throw new RemoteAgentError("TRANSFER_NOT_FOUND", "No local registration for this transfer");
-      throw new RemoteAgentError("REGISTRY_CORRUPT", "Could not read the transfer registration");
+      if (isMissing(error)) throw new RemoteAgentError("TRANSFER_NOT_FOUND", "No local transfer. Check binding and remote_transfer_pending; do not restart.");
+      throw new RemoteAgentError("REGISTRY_CORRUPT", "Cannot read transfer registration. Check local state access before continuing.");
     }
     if (!record || (record.origin === undefined ? record.schemaVersion !== 1
       : record.schemaVersion !== 2 || !isTaskOrigin(record.origin))) {
       throw new RemoteAgentError("REGISTRY_CORRUPT", "Invalid transfer registration version or origin");
     }
     if (record.workspaceId !== this.config.workspaceId || record.transferId !== transferId) {
-      throw new RemoteAgentError("TRANSFER_SCOPE_MISMATCH", "Transfer registration does not match this workspace");
+      throw new RemoteAgentError("TRANSFER_SCOPE_MISMATCH", "Transfer workspace mismatch. Check the original binding and transferId.");
     }
     return record;
   }
@@ -335,7 +335,8 @@ export class TransferService {
     let sourceIdentity;
     if (direction === "upload") {
       const info = await stat(localPath);
-      if (!info.isFile()) throw new RemoteAgentError("UNSUPPORTED_FILE", "Upload requires a regular local file");
+      if (!info.isFile()) throw new RemoteAgentError("UNSUPPORTED_FILE", info.isDirectory()
+        ? "Upload source is a directory. Set localPath to a file." : "Choose a regular file for localPath.");
       sourceIdentity = { size: info.size, mtimeMs: info.mtimeMs };
     } else await this.checkLocalTarget(request, localPath);
     if (request.create && request.overwrite) throw new RemoteAgentError("INVALID_REQUEST", "Choose create or overwrite, not both");
@@ -628,11 +629,12 @@ export class TransferService {
     const handle = await open(localPath, "r");
     try {
       const info = await handle.stat();
-      if (!info.isFile()) throw new RemoteAgentError("UNSUPPORTED_FILE", "Upload requires a regular local file");
+      if (!info.isFile()) throw new RemoteAgentError("UNSUPPORTED_FILE", info.isDirectory()
+        ? "Upload source is a directory. Set localPath to a file." : "Choose a regular file for localPath.");
       const sourceIdentity = { size: info.size, mtimeMs: info.mtimeMs };
       const queued = assignedId ? await this.localRecord(assignedId, sessionId) : undefined;
       if (queued && (queued.sourceIdentity!.size !== info.size || queued.sourceIdentity!.mtimeMs !== info.mtimeMs)) {
-        throw new RemoteAgentError("FILE_CONFLICT", "Local source changed since the durable start registration");
+        throw new RemoteAgentError("FILE_CONFLICT", "Local source changed after start. Verify it before a new upload.");
       }
       const totalSha256 = await this.digest(handle, info.size, signal);
       const after = await handle.stat();
@@ -699,7 +701,7 @@ export class TransferService {
       await this.assertSourceStable(handle, record.localPath, record.sourceIdentity!);
       const length = Math.min(chunkSize, totalBytes - offset);
       const read = await handle.read(buffer, 0, length, offset);
-      if (read.bytesRead !== length) throw new RemoteAgentError("FILE_CONFLICT", "Local upload source shrank while transferring");
+      if (read.bytesRead !== length) throw new RemoteAgentError("FILE_CONFLICT", "Upload source shrank. Verify the local file before a new upload.");
       const block = buffer.subarray(0, length);
       const control = Buffer.from(JSON.stringify({ transferId: record.transferId, index: Math.floor(offset / chunkSize),
         offset, size: length, sha256: createHash("sha256").update(block).digest("hex"), sessionId }) + "\n", "utf8");
@@ -763,21 +765,24 @@ export class TransferService {
       if (isMissing(error)) return null;
       throw error;
     });
+    if (info && !info.isFile()) {
+      throw new RemoteAgentError(overwriting ? "UNSUPPORTED_FILE" : "FILE_CONFLICT", info.isDirectory()
+        ? "Download target is a directory. Include a filename in localPath." : "Choose a regular file for localPath.");
+    }
     if (!overwriting) {
       if (info) {
         throw new RemoteAgentError("FILE_CONFLICT",
-          `Local download target already exists; to replace it re-issue with overwrite=true and expectedVersion "${localTargetVersion(info)}"`);
+          `Local file exists. To replace it, use overwrite=true and expectedVersion "${localTargetVersion(info)}".`);
       }
       return { overwrite: false, create: creating, expectedVersion: null, targetIdentity: null };
     }
     if (!info) {
       throw new RemoteAgentError("FILE_CONFLICT", "Overwrite target does not exist; keep overwrite bound to an existing observed version or create instead");
     }
-    if (!info.isFile()) throw new RemoteAgentError("UNSUPPORTED_FILE", "Only regular files are supported as download targets");
     const observed = localTargetVersion(info);
     if (request.expectedVersion !== observed) {
       throw new RemoteAgentError("FILE_CONFLICT",
-        `Local target changed since the observed version; it is now "${observed}"`);
+        `Local target changed. Review it before using expectedVersion "${observed}".`);
     }
     return { overwrite: true, create: false, expectedVersion: observed, targetIdentity: { size: info.size, mtimeMs: info.mtimeMs } };
   }
@@ -922,7 +927,7 @@ export class TransferService {
             await handle.close();
             await this.resetLocalTemp(record);
             await this.resetLocalProgress(record);
-            throw new RemoteAgentError("STORAGE_FULL", "Local filesystem reported ENOSPC while receiving a block");
+            throw new RemoteAgentError("STORAGE_FULL", "Local disk full. Check local free space and download status.");
           }
           throw error;
         }
@@ -1270,7 +1275,7 @@ export class TransferService {
       const snapshot = await this.status(sessionId, transferId);
       return { ...snapshot, resumeAttempted,
         ...(snapshot.state === "failed" && !resumeAttempted ? {
-          message: "This is the previously stored failed result. Resume did not start a new attempt. Resolve the cause and create a new transfer if needed; acknowledge only after handling this result." } : {}),
+          message: "Showing the stored failed result. Resume did not start a new attempt. Resolve the cause before a new transfer." } : {}),
         ...(resumeAttempted && snapshot.state === "paused" ? {
           message: this.options.origin
             ? `Driver dispatched; this paused snapshot predates the restart. Check remote_${record.direction} action=status in this session with the same transferId.`
@@ -1589,7 +1594,7 @@ export class TransferService {
     }
     if ((record.background || record.direction === "download") && !TERMINAL_TRANSFER_STATES.has(state ?? "")) {
       throw new RemoteAgentError("TRANSFER_NOT_FINISHED",
-        "Resume the original transfer until its local result is saved before acknowledging it");
+        "Transfer not terminal. Check action=status; resume only if required.");
     }
     const localOnly = record.background && record.initialRequest && !record.registrationPending;
     if (!localOnly) {
@@ -1624,7 +1629,7 @@ export class TransferService {
       }
     }
     if (!state || !TERMINAL_TRANSFER_STATES.has(state)) {
-      throw new RemoteAgentError("TRANSFER_NOT_FINISHED", "Only a terminal transfer result can be acknowledged");
+      throw new RemoteAgentError("TRANSFER_NOT_FINISHED", "Transfer not terminal. Handle the result before ack.");
     }
     await atomicJson(join(this.directory, transferId, "ack.json"),
       { schemaVersion: 1, transferId, state, acknowledgedAt: new Date().toISOString() });

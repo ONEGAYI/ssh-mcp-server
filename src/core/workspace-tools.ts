@@ -87,7 +87,25 @@ export function toolSuccess(value: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
 }
 
-export function serializeToolError(error: unknown, input: Record<string, any> = {}): Record<string, unknown> {
+// A lost exchange does not imply a rolled-back mutation. Launch and ACK have
+// their own dispatch-aware recovery and must not inherit a generic retry.
+function exchangeHint(tool: string, code?: string) {
+  if (!code || !/^(SSH_CONNECTION_(FAILED|TIMEOUT)|COMMAND_(TIMEOUT|EXECUTION_ERROR|STATE_UNKNOWN)|HELPER_EXECUTION_FAILED|INVALID_HELPER_RESPONSE)$/.test(code)) return;
+  switch (tool) {
+    case "remote_edit":
+    case "remote_write": return "Verify the target with remote_read; do not replay blindly.";
+    case "remote_wait":
+    case "remote_status":
+    case "remote_cancel": return "Check remote_status later with the original jobId; do not rerun.";
+    case "remote_output": return "Retry remote_output with this jobId, not the command.";
+    case "remote_upload":
+    case "remote_download": return "Check remote_transfer_pending before any new transfer.";
+    case "remote_ack": return "Check remote_pending before retrying ack.";
+    default: return "Verify the binding and SSH connection.";
+  }
+}
+
+export function serializeToolError(error: unknown, input: Record<string, any> = {}, tool?: string): Record<string, unknown> {
   const fault = error as {
     code?: string;
     message?: string;
@@ -103,13 +121,15 @@ export function serializeToolError(error: unknown, input: Record<string, any> = 
     ...pathDenialDetails(error),
     transferId: fault?.transferId ?? input.transferId,
   };
+  const hint = tool && exchangeHint(tool, fault?.code);
+  if (hint) payload.hint = hint;
   if (fault?.jobId !== undefined) payload.jobId = fault.jobId;
   if (Array.isArray(fault?.bindings)) payload.bindings = fault.bindings;
   return payload;
 }
 
-export function toolFailure(error: unknown, input: Record<string, any> = {}) {
-  return { isError: true as const, content: [{ type: "text" as const, text: JSON.stringify(serializeToolError(error, input)) }] };
+export function toolFailure(error: unknown, input: Record<string, any> = {}, tool?: string) {
+  return { isError: true as const, content: [{ type: "text" as const, text: JSON.stringify(serializeToolError(error, input, tool)) }] };
 }
 
 /** Shared workspace tool wiring for the legacy single-profile server and the plugin-global server. */
@@ -171,7 +191,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       }
       catch (error) {
         failure = error;
-        return toolFailure(error, rawInput);
+        return toolFailure(error, rawInput, name);
       } finally {
         // Start routine work only after the foreground operation; keep its
         // binding alive in case the profile is replaced while maintenance runs.
@@ -214,6 +234,29 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       // gate stays with the remote helper (remote/files.py) as the authority.
       text: z.string().max(64 * 1024 * 1024).optional(), data: z.string().max(64 * 1024 * 1024).optional() }),
     ({ input, sessionId: owner, context }) => context.files.call("file_write", owner, input));
+  const transferInputError: z.core.$ZodErrorMap = issue => {
+    if (issue.code !== "unrecognized_keys") return;
+    const tuning = issue.keys.some(key => key === "chunkSize" || key === "budgetMs");
+    return `Remove unsupported fields: ${issue.keys.join(", ")}.` + (tuning ? " For tuning use CLI --chunk-size/--budget." : "");
+  };
+  const transfer = (direction: "upload" | "download") =>
+    async ({ input, sessionId: owner, context, signal }: WorkspaceToolActionArgs) => {
+      if (input.action === "start") {
+        if (!input.localPath || !input.path) {
+          throw new RemoteAgentError("INVALID_REQUEST", direction === "upload"
+            ? "Upload needs localPath (source file) and path (remote target)."
+            : "Download needs path (remote source) and localPath (target file).");
+        }
+        return context.transfers.start(owner, direction, input as { localPath: string; path: string });
+      }
+      const { action, transferId } = input;
+      if (!transferId) throw new RemoteAgentError("INVALID_REQUEST",
+        action + " needs transferId. Recover it with remote_transfer_pending.");
+      if (action === "cancel") return context.transfers.cancel(owner, transferId);
+      if (action === "ack") return context.transfers.acknowledge(owner, transferId, signal);
+      if (action === "status") return context.transfers.status(owner, transferId);
+      return resumeWorkspaceTransfer(context, owner, transferId);
+    };
   register("remote_upload", options.uploadDescription,
     z.strictObject(scope({
       action: z.enum(["start", "status", "resume", "cancel", "ack"]).default("start").describe("Transfer operation; start also registers, resume continues an existing transferId"),
@@ -222,23 +265,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       path: path.optional().describe("Remote target path (start only)"),
       create: z.boolean().optional(), overwrite: z.boolean().optional().describe("Explicit whole-file replacement intent; must pair with expectedVersion"),
       expectedVersion: z.string().optional().describe("Version from a metadataOnly read; required with overwrite"),
-    }), { error: issue => issue.code === "unrecognized_keys"
-      ? `Unsupported MCP transfer arguments: ${issue.keys.join(", ")}; use CLI --chunk-size/--budget for advanced tuning.` : undefined }), async ({ input, sessionId: owner, context, signal }) => {
-      if (input.action === "cancel" || input.action === "ack") {
-        if (!input.transferId) throw new RemoteAgentError("INVALID_REQUEST", input.action + " requires the transferId returned by start");
-        return input.action === "cancel"
-          ? context.transfers.cancel(owner, input.transferId)
-          : context.transfers.acknowledge(owner, input.transferId, signal);
-      }
-      if (input.action === "start") {
-        if (!input.localPath || !input.path) throw new RemoteAgentError("INVALID_REQUEST", "start requires localPath and path");
-        return context.transfers.start(owner, "upload", input as { localPath: string; path: string;
-          create?: boolean; overwrite?: boolean; expectedVersion?: string });
-      }
-      if (!input.transferId) throw new RemoteAgentError("INVALID_REQUEST", input.action + " requires the transferId returned by start");
-      if (input.action === "status") return context.transfers.status(owner, input.transferId);
-      return resumeWorkspaceTransfer(context, owner, input.transferId);
-    }, false);
+    }), { error: transferInputError }), transfer("upload"), false);
   register("remote_download", options.downloadDescription,
     z.strictObject(scope({
       action: z.enum(["start", "status", "resume", "cancel", "ack"]).default("start").describe("Transfer operation; start also registers, resume continues an existing transferId"),
@@ -247,29 +274,14 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       localPath: z.string().optional().describe("Local destination inside the workspace or allowed roots (start only)"),
       create: z.boolean().optional(), overwrite: z.boolean().optional().describe("Explicit whole-file replacement intent for the local target; must pair with expectedVersion"),
       expectedVersion: z.string().optional().describe("Version reported for the existing local target; required with overwrite"),
-    }), { error: issue => issue.code === "unrecognized_keys"
-      ? `Unsupported MCP transfer arguments: ${issue.keys.join(", ")}; use CLI --chunk-size/--budget for advanced tuning.` : undefined }), async ({ input, sessionId: owner, context, signal }) => {
-      if (input.action === "cancel" || input.action === "ack") {
-        if (!input.transferId) throw new RemoteAgentError("INVALID_REQUEST", input.action + " requires the transferId returned by start");
-        return input.action === "cancel"
-          ? context.transfers.cancel(owner, input.transferId)
-          : context.transfers.acknowledge(owner, input.transferId, signal);
-      }
-      if (input.action === "start") {
-        if (!input.path || !input.localPath) throw new RemoteAgentError("INVALID_REQUEST", "start requires path and localPath");
-        return context.transfers.start(owner, "download", input as { path: string; localPath: string;
-          create?: boolean; overwrite?: boolean; expectedVersion?: string });
-      }
-      if (!input.transferId) throw new RemoteAgentError("INVALID_REQUEST", input.action + " requires the transferId returned by start");
-      if (input.action === "status") return context.transfers.status(owner, input.transferId);
-      return resumeWorkspaceTransfer(context, owner, input.transferId);
-    }, false);
+    }), { error: transferInputError }), transfer("download"), false);
   register("remote_transfer_pending", "List this session's unacknowledged transfers offline; recover lost transferId here. Entries are registration snapshots, not remote progress. Use nextOffset to continue.",
     scope({ offset: z.number().int().nonnegative().default(0) }), async ({ input, sessionId: owner, context }) => {
       const pending = await context.transfers.pending(owner);
+      const registryIssueCount = context.transfers.transferRegistryIssues.length;
       return { transfers: pending.slice(input.offset, input.offset + 50),
-        nextOffset: pending.length > input.offset + 50 ? input.offset + 50 : null,
-        registryIssueCount: context.transfers.transferRegistryIssues.length };
+        nextOffset: pending.length > input.offset + 50 ? input.offset + 50 : null, registryIssueCount,
+        ...(plugin && registryIssueCount > 0 && { hint: "List may be incomplete. Use action=status with the original transferId; do not restart." }) };
     }, false);
   // Issue #20 / ADR 0007: remote_move/delete/mkdir/rmdir are retired. Moving,
   // deleting and directory management go through remote shell commands
@@ -297,7 +309,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
   const own = async (context: WorkspaceToolContext, owner: string, job: string, legacy = legacyZcode(context, owner)) => {
     const record = await context.runtime.tasks.record(job);
     if (record.sessionId !== owner || !await matchesTaskOrigin(record, context.origin, legacy)) {
-      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another conversation or host");
+      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Use the original host, binding and conversation for this jobId.");
     }
     return record;
   };
@@ -334,7 +346,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
                 waitTimeoutMs: remaining, snapshotOnly: true, signal,
                 onSnapshot: task => { snapshots[index] = task; },
               });
-              if (row.task.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Wait identity mismatch");
+              if (row.task.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Mismatched wait jobId. Verify the original task with remote_status.");
               rows[index] = { index, jobId, ...taskView(name, row) as object };
               return;
             }
@@ -350,15 +362,15 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
             if (remaining <= 0) return;
             const page = await remote.call("output", { jobId, maxBytes: 4096, includeOutcome: true },
               { signal, timeoutMs: Math.min(remaining, sshTimeout ?? budget) });
-            if (page?.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
+            if (page?.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Mismatched output jobId. Discard the page and verify the task.");
             if (typeof page.state !== "string" || typeof page.terminal !== "boolean" || !validFirstPage(page)) {
-              throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Invalid first output page");
+              throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Invalid first output page.");
             }
             rows[index] = { ...page, index };
           } catch (error) {
             if (signal.aborted && error === signal.reason) return;
             context.onExchangeFailure?.(error);
-            rows[index] = { ...serializeToolError(error), index, jobId };
+            rows[index] = { ...serializeToolError(error, input, name), index, jobId };
           }
         }));
       } finally {
@@ -379,12 +391,12 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     const results = jobIds.map((jobId, index) => {
       if (rows[index]) return rows[index];
       if (cancelled) return { index, jobId, code: "REQUEST_CANCELLED",
-        message: waiting ? "Wait cancelled" : "Output read cancelled", retriable: false };
+        message: waiting ? "Wait cancelled; keep the jobId." : "Output read cancelled; keep the jobId.", retriable: false };
       if (waiting) {
         const task = snapshots[index] ?? { jobId, state: "unknown" };
         return { index, jobId, ...taskView(name, { task, timedOut: true }) as object };
       }
-      return { index, jobId, code: "COMMAND_TIMEOUT", message: "Output read timed out", retriable: true };
+      return { index, jobId, code: "COMMAND_TIMEOUT", message: "Output timed out. Retry remote_output with this jobId.", retriable: true };
     });
     return batchReply(waiting ? { results } : payloadView(name, { results }, input) as { results: Record<string, unknown>[] });
   };
@@ -420,7 +432,8 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       }
       const pending = [...rows.values()];
       return { tasks: pending.slice(input.offset, input.offset + 50),
-        nextOffset: pending.length > input.offset + 50 ? input.offset + 50 : null, registryIssueCount };
+        nextOffset: pending.length > input.offset + 50 ? input.offset + 50 : null, registryIssueCount,
+        ...(plugin && registryIssueCount > 0 && { hint: "List may be incomplete. Use remote_status with the original jobId; do not rerun." }) };
     }, false);
   register("remote_status", "Observe an owned task without restarting it.", job(), async ({ input, sessionId: owner, context }) => {
     await own(context, owner, input.jobId);
@@ -431,7 +444,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
   const maxBytes = z.number().int().min(1).max(16000);
   const batchJobs = {
     jobId: jobId.optional(), jobIds: z.array(jobId.regex(/^[A-Za-z0-9_-]+$/)).min(1).max(4)
-      .refine(ids => new Set(ids).size === ids.length, "Duplicate jobIds").optional().meta({ uniqueItems: true }),
+      .refine(ids => new Set(ids).size === ids.length, "Send each jobId only once").optional().meta({ uniqueItems: true }),
   };
   const outputSchema = plugin ? z.strictObject(scope({
     ...batchJobs,
@@ -452,7 +465,7 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
       await own(context, owner, input.jobId);
       const { sessionId: _owner, format: _format, ...request } = input;
       const result = await context.runtime.remote.call("output", request);
-      if (result?.jobId !== input.jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
+      if (result?.jobId !== input.jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Mismatched output jobId. Discard the page and verify the task.");
       return result;
     }, false);
   const waitTimeoutMs = z.number().int().min(0).max(10000).default(1000);

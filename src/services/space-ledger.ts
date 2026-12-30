@@ -275,7 +275,7 @@ export class SpaceLedger {
   private requireQuota(summary: UsageSummary, requested: number): void {
     if (summary.usedBytes + requested > summary.limitBytes) {
       throw new RemoteAgentError("WORKSPACE_QUOTA_EXCEEDED",
-        `Workspace space limit is ${summary.limitBytes} bytes (used ${summary.usedBytes}, requesting ${requested}); rejecting the new usage`);
+        `Local quota limit ${summary.limitBytes} B (used ${summary.usedBytes}, need ${requested}). Check remote_workspace(includeStorage=true).`);
     }
   }
 

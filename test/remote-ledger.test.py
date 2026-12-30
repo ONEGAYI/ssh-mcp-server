@@ -712,6 +712,7 @@ class RemoteLedgerTest(unittest.TestCase):
         denied = self.call('file_write', {'path': 'blocked.txt', 'text': 'x' * 8192, 'create': True})
         self.assertFalse(denied['ok'], denied)
         self.assertEqual(denied['error']['code'], 'WORKSPACE_QUOTA_EXCEEDED')
+        self.assertRegex(denied['error']['message'], 'Remote.*remote_workspace.*includeStorage')
         self.assertEqual(self.temp_files(), [])
         self.assertFalse((self.work / 'blocked.txt').exists())
         self.assertEqual(self.call('resource_usage', {})['result']['tempBytes'], 0)

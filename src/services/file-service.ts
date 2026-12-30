@@ -8,17 +8,17 @@ import type { TaskOrigin } from "./task-origin.js";
 
 const PLUGIN_DISCOVERY_TIMEOUT_MS = 25_000;
 
-export const DIRECTORY_SCOPE_HINT = "文件工具当前只能访问远端工作区（remoteRoot）内的路径。如需访问工作区外的文件，先征得用户明确同意，再用 remote_setup 将此绑定的 directoryScope 改为 unrestricted。SSH 白名单和读写保护仍有效。";
+export const DIRECTORY_SCOPE_HINT = "文件工具限于 remoteRoot。经用户明确同意，可用 remote_setup 将本绑定的 directoryScope 改为 unrestricted。白名单和读写保护仍有效。";
 
 // Use the helper's resolved boundary, never the supplied path or error prose.
 // Local transfer paths and .git exclusions also use PATH_NOT_ALLOWED.
 export function pathDenialDetails(error: unknown) {
   if (!(error instanceof RemoteAgentError) || error.code !== "PATH_NOT_ALLOWED") return;
   if (error.pathBoundary === "remoteRoot") {
-    return { directoryScope: "restricted", hint: DIRECTORY_SCOPE_HINT + "不要用 Shell 绕过限制。" };
+    return { directoryScope: "restricted", hint: "经用户明确同意，可用 remote_setup 将本绑定的 directoryScope 改为 unrestricted。不要用 Shell 绕过。" };
   }
   if (error.pathBoundary === "allowedRemotePaths") {
-    return { hint: "请改用 SSH 连接的 allowedRemotePaths 允许的路径。更改 directoryScope 无法解除此限制，不要用 Shell 绕过。" };
+    return { hint: "请改用 allowedRemotePaths 内的路径。调整 directoryScope 无效，不要用 Shell 绕过。" };
   }
 }
 
@@ -101,8 +101,13 @@ export class FileService {
     let canonical: string;
     try { canonical = await realpath(absolute); }
     catch (error) {
-      if (!writing || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      canonical = join(await realpath(parent), relative(parent, absolute));
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (!writing) throw new RemoteAgentError("ENOENT", "Local upload source missing. Check localPath.");
+      const base = await realpath(parent).catch(cause => {
+        if (cause.code !== "ENOENT") throw cause;
+        throw new RemoteAgentError("ENOENT", "Download parent missing. Set localPath to a file in an existing directory.");
+      });
+      canonical = join(base, relative(parent, absolute));
     }
     const roots = [this.config.localRoot, ...(this.config.sshConfigs[this.config.connectionName].allowedLocalPaths ?? [])];
     for (const root of roots) {
@@ -110,12 +115,14 @@ export class FileService {
       const child = relative(base, canonical);
       if (!isAbsolute(child) && child !== ".." && !child.startsWith(".." + sep)) {
         if (writing) {
-          try { if ((await lstat(absolute)).isSymbolicLink()) throw new RemoteAgentError("UNSUPPORTED_LINK", "Download destination must not be a symlink"); }
+          try { if ((await lstat(absolute)).isSymbolicLink()) throw new RemoteAgentError("UNSUPPORTED_LINK", "Download target is a symlink. Choose a non-link localPath."); }
           catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         }
         return canonical;
       }
     }
-    throw new RemoteAgentError("PATH_NOT_ALLOWED", `Local transfer path ${canonical} is outside the allowed roots: ${roots.join(", ")}. Place the source in the local workspace (${this.config.localRoot}), or configure a specific allowedLocalPaths root; temporary directories are not allowed automatically`);
+    const role = writing ? "Download target" : "Upload source";
+    throw new RemoteAgentError("PATH_NOT_ALLOWED",
+      `${role} outside allowed roots. Choose localPath under ${this.config.localRoot} or an allowedLocalPaths root.`);
   }
 }

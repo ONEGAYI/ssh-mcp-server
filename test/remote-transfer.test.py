@@ -287,6 +287,10 @@ class RemoteTransferTest(unittest.TestCase):
             self.assertEqual(response['error']['code'], code, overrides)
 
     def test_register_early_checks_target_state_like_file_write(self):
+        for reply in (self.register(b'x', target='.'), self.call('file_write', {'path': '.', 'text': 'x'})):
+            self.assertEqual(reply['error']['code'], 'FILE_CONFLICT')
+            self.assertRegex(reply['error']['message'], 'directory.*file')
+            self.assertNotIn('overwrite', reply['error']['message'])
         existing = self.work / 'existing.bin'
         existing.write_bytes(b'old content')
         # The create-only default refuses an existing target before any bytes move.

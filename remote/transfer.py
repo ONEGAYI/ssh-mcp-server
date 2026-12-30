@@ -156,7 +156,7 @@ def _match_source(record, source_identity):
 def _require_session(record, request):
     """Every action (not just block exchange) belongs to the registering session."""
     if request.get('sessionId') != record['sessionId']:
-        raise AgentError('TRANSFER_SCOPE_MISMATCH', 'Transfer belongs to a different session')
+        raise AgentError('TRANSFER_SCOPE_MISMATCH', 'Use the original session for this transferId.')
 
 
 def _validate_source_version(value):
@@ -195,9 +195,9 @@ def _observe_source(path):
     try:
         stream = path.open('rb')
     except FileNotFoundError:
-        raise AgentError('PATH_NOT_FOUND', 'Download source does not exist')
+        raise AgentError('PATH_NOT_FOUND', 'Remote source missing. Check path with remote_list.')
     except IsADirectoryError:
-        raise AgentError('UNSUPPORTED_FILE', 'Only regular files are supported')
+        raise AgentError('UNSUPPORTED_FILE', 'Download source is a directory. Set path to a remote file.')
     with stream:
         before = os.fstat(stream.fileno())
         require_regular_file(before)
@@ -281,23 +281,21 @@ def register(root, request):
         if source['size'] != total:
             raise AgentError('INVALID_REQUEST', 'sourceIdentity.size must equal totalBytes (one stat, one registration)')
         target = service.path(request.get('targetPath'), writing=True)
-        from files import content_version, current_version, replaceable
+        from files import check_create_target, content_version, current_version, replaceable
         # Fail fast on the target state (issue #10 semantics); the authoritative
         # recheck still happens inside commit.
         if overwriting:
             try:
                 info = target.stat()
             except FileNotFoundError:
-                raise AgentError('FILE_CONFLICT', 'Overwrite target does not exist; keep overwrite bound to an existing observed version or create instead')
+                raise AgentError('FILE_CONFLICT', 'Remote target missing. Check path before choosing create instead.')
             if not stat_module.S_ISREG(info.st_mode):
-                raise AgentError('UNSUPPORTED_FILE', 'Only regular files are supported')
+                raise AgentError('UNSUPPORTED_FILE', 'Choose a regular file as the remote upload target.')
             replaceable(info)
             if current_version(target) != expected:
-                raise AgentError('FILE_CONFLICT', 'File changed since the observed version; read the metadata again and re-issue the upload')
-        elif target.exists():
-            raise AgentError('FILE_CONFLICT',
-                             'Target already exists; uploads default to create-only. To replace it, observe the version '
-                             'with a metadataOnly read and re-issue with overwrite=true and that expectedVersion')
+                raise AgentError('FILE_CONFLICT', 'Remote version changed; review the target before a fresh remote_read(metadataOnly=true).')
+        else:
+            check_create_target(target)
     else:
         # Downloads compute their own facts about the source: the caller cannot
         # assert a size or digest for a file only the remote end can see.
@@ -329,7 +327,7 @@ def register(root, request):
                 raise AgentError('FILE_CONFLICT', 'Source changed while registering; register again after it settles')
         if _active_transfer_count(root) >= MAX_ACTIVE_TRANSFERS:
             raise AgentError('TRANSFER_LIMIT_REACHED',
-                             'At most {} active transfers are allowed per workspace'.format(MAX_ACTIVE_TRANSFERS))
+                             '{} transfers already active. Wait for a slot before starting another.'.format(MAX_ACTIVE_TRANSFERS))
         now = _now()
         record = {'schemaVersion': 1, 'transferId': transfer_id, 'direction': direction,
                   'registrationKey': registration_key,
@@ -602,7 +600,7 @@ def receive_block(root, transfer_id, control, payload):
             raise AgentError('INVALID_STATE', 'Received data file is missing; resume the transfer first')
         except OSError as error:
             if error.errno == errno.ENOSPC:
-                raise AgentError('STORAGE_FULL', 'Remote filesystem reported ENOSPC while receiving a block')
+                raise AgentError('STORAGE_FULL', 'Remote disk full. Check remote free space and upload status.')
             raise
         manifest = transfer_path(root, transfer_id) / 'chunks.jsonl'
         with ledger.state_change(root, manifest), manifest.open('a') as stream:
@@ -653,7 +651,7 @@ def fetch_exchange(root, stdin):
         if record['direction'] != 'download':
             raise AgentError('INVALID_REQUEST', 'Only download transfers serve blocks')
         if control.get('sessionId') != record['sessionId']:
-            raise AgentError('TRANSFER_SCOPE_MISMATCH', 'Transfer belongs to a different session')
+            raise AgentError('TRANSFER_SCOPE_MISMATCH', 'Use the original session for this transferId.')
         if record['state'] != 'transferring':
             raise AgentError('INVALID_STATE', 'This transfer is not serving blocks in state {}'.format(record['state']))
         chunk_size = record['chunkSize']
@@ -877,7 +875,7 @@ def commit(root, request):
                 target_info = target.stat()
                 replaceable(target_info)
                 if current_version(target) != record['expectedVersion']:
-                    raise AgentError('FILE_CONFLICT', 'Target changed since the observed version; refusing to overwrite')
+                    raise AgentError('FILE_CONFLICT', 'Target changed before commit. Review it with remote_read before replacing.')
                 # Preserve the replaced target's ownership and mode (#10).
                 with temp.open('r+b') as stream:
                     os.fchown(stream.fileno(), -1, target_info.st_gid)
@@ -888,7 +886,7 @@ def commit(root, request):
                 committed = True
             else:
                 if target.exists():
-                    raise AgentError('FILE_CONFLICT', 'Creation target appeared before commit')
+                    raise AgentError('FILE_CONFLICT', 'Target appeared before commit. Inspect it before any replacement.')
                 os.link(str(temp), str(target))
                 committed = True
                 os.unlink(str(temp))
@@ -1046,7 +1044,7 @@ def acknowledge(root, request):
         record = _load_record(root, transfer_id)
         _require_session(record, request)
         if record['state'] == 'unknown':
-            raise AgentError('TRANSFER_STATE_UNKNOWN', 'An unverified transfer cannot be acknowledged')
+            raise AgentError('TRANSFER_STATE_UNKNOWN', 'Unverified commit. Inspect the target before ack; do not restart.')
         if record['state'] not in TERMINAL_STATES:
             raise AgentError('TRANSFER_NOT_FINISHED',
                              'Only a terminal transfer result can be acknowledged (state: {})'.format(record['state']))

@@ -190,7 +190,8 @@ it('four snapshots overlap, settle out of order, and keep independent byte curso
   assert.deepEqual(results[1], { index: 1, jobId: 'running', state: 'running', terminal: false,
     stderr: { text: 'err', startOffset: 0, nextOffset: 3, totalBytes: 9, hasMore: true } });
   assert.deepEqual(results[2].stdout, chunk([0xe4], 3));
-  assert.deepEqual(results[3], { index: 3, jobId: 'timeout', code: 'COMMAND_TIMEOUT', message: 'deadline', retriable: true });
+  assert.deepEqual(results[3], { index: 3, jobId: 'timeout', code: 'COMMAND_TIMEOUT', message: 'deadline',
+    retriable: true, hint: 'Retry remote_output with this jobId, not the command.' });
   assert.deepEqual(failures, ['COMMAND_TIMEOUT']);
 });
 

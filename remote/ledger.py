@@ -440,8 +440,8 @@ def log_allowance(root, short, job_id=None, written=0, before_scan=None):
 def _require_quota(summary, limit, requested):
     if summary['usedBytes'] + requested > limit:
         raise AgentError('WORKSPACE_QUOTA_EXCEEDED',
-                         'Workspace space limit is {} bytes (used {}, requesting {}); '
-                         'rejecting the new usage'.format(limit, summary['usedBytes'], requested))
+                         'Remote quota limit {} B (used {}, need {}). '
+                         'Check remote_workspace(includeStorage=true).'.format(limit, summary['usedBytes'], requested))
 
 
 def _holder():

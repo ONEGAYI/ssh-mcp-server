@@ -609,6 +609,31 @@ class RemoteFilesTest(unittest.TestCase):
         self.assertTrue(again['ok'], again)
         self.assertEqual(path.read_bytes(), b'\xef\xbb\xbfalpha\r\ndelta\r\n')
 
+    def test_actionable_file_errors(self):
+        target = self.work / 'a.txt'
+        target.write_text('value')
+        for action, request, code, suggestion in [
+            ('file_read', {'path': '.'}, 'UNSUPPORTED_FILE', 'remote_list'),
+            ('file_read', {'path': 'a.txt', 'expectedVersion': 'old'}, 'FILE_CONFLICT', 'restart.*expectedVersion'),
+            ('file_edit', {'path': 'gone', 'edits': [{'oldText': 'x', 'newText': 'y'}]},
+             'PATH_NOT_FOUND', 'remote_list'),
+            ('file_write', {'path': 'a.txt', 'text': 'x'}, 'FILE_CONFLICT', 'metadataOnly.*expectedVersion'),
+            ('file_write', {'path': 'missing/child', 'text': 'x'}, 'PATH_NOT_FOUND', 'parent'),
+            ('file_write', {'path': 'a.txt', 'overwrite': True, 'expectedVersion': 'old', 'text': 'x'},
+             'FILE_CONFLICT', 'review.*metadataOnly'),
+            ('file_list', {'path': 'gone'}, 'PATH_NOT_FOUND', 'parent'),
+        ]:
+            with self.subTest(action=action, request=request):
+                error = self.call(action, request)['error']
+                self.assertEqual(error['code'], code)
+                self.assertRegex(error['message'], suggestion)
+        for action in ['file_list', 'file_find', 'file_search']:
+            with self.subTest(action=action):
+                error = self.call(action, {'cursor': 'invalid', 'pattern': 'value'})['error']
+                self.assertEqual(error['code'], 'STALE_CURSOR')
+                self.assertIn('without cursor', error['message'])
+        self.assertEqual(target.read_text(), 'value')
+
     def test_partial_read_only_authorizes_edits_inside_the_delivered_range(self):
         path = self.work / 'partial.txt'
         path.write_text('first\nmiddle\nlast\n')
@@ -620,6 +645,7 @@ class RemoteFilesTest(unittest.TestCase):
                                          'edits': [{'oldText': 'first', 'newText': 'unread'}]})
         self.assertFalse(blocked['ok'])
         self.assertEqual(blocked['error']['code'], 'READ_REQUIRED')
+        self.assertRegex(blocked['error']['message'], 'remote_read.*range')
         accepted = self.call('file_edit', {'path': 'partial.txt', 'readToken': read['result']['readToken'],
                                           'edits': [{'oldText': 'middle', 'newText': 'changed'}]})
         self.assertTrue(accepted['ok'], accepted)
@@ -649,6 +675,10 @@ class RemoteFilesTest(unittest.TestCase):
         original = b'\x00\xff\x01'
         (self.work / 'binary').write_bytes(original)
         token = self.call('file_read', {'path': 'binary', 'encoding': 'base64'})['result']['readToken']
+        refused = self.call('file_edit', {'path': 'binary', 'readToken': token,
+                                          'edits': [{'oldText': 'x', 'newText': 'y'}]})['error']
+        self.assertEqual(refused['code'], 'UNSUPPORTED_ENCODING')
+        self.assertRegex(refused['message'], 'UTF-8.*remote_write.*remote_upload')
         observed = self.call('file_read', {'path': 'binary', 'metadataOnly': True})['result']
         write = self.call('file_write', {'path': 'binary', 'data': base64.b64encode(b'\xffNEW').decode(),
                                          'overwrite': True, 'expectedVersion': observed['version']})
@@ -904,7 +934,7 @@ class RemoteFilesTest(unittest.TestCase):
         with self.assertRaises(files.AgentError) as caught:
             service.write({'path': '.', 'text': 'x', 'overwrite': True, 'expectedVersion': 'm1-anything'})
         self.assertEqual(caught.exception.code, 'UNSUPPORTED_FILE')
-        self.assertEqual(str(caught.exception), 'Only regular files are supported')
+        self.assertRegex(str(caught.exception), 'directory.*file')
 
     def test_publish_rechecks_symlink_parent_before_writing_the_temp_file(self):
         # 入口检查与临时文件写入之间父目录被换成指向外部的 symlink：
@@ -1359,6 +1389,7 @@ class RemoteFilesTest(unittest.TestCase):
         (self.work / 'char.txt').write_bytes('a中\n'.encode('utf8'))
         split = self.call('file_read', {'path': 'char.txt', 'offset': 2})
         self.assertEqual(split['error']['code'], 'INVALID_OFFSET')
+        self.assertIn('nextOffset', split['error']['message'])
         whole = self.call('file_read', {'path': 'char.txt', 'offset': 1})['result']
         self.assertEqual(whole['text'], '中\n')
 
