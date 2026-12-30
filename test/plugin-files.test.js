@@ -104,6 +104,7 @@ for (const host of ['codex', 'zcode']) {
     assert.match(denied.hint, /用户明确同意/);
     assert.match(denied.hint, /remote_setup.*directoryScope.*unrestricted/);
     assert.match(denied.hint, /不.*Shell.*绕过/i);
+    assert.ok(denied.hint.length < 100);
     const blocked = await call(root, 'remote_read', { path: 'private/notes' });
     assert.match(blocked.hint, /allowedRemotePaths/);
     assert.doesNotMatch(blocked.hint, /unrestricted|remote_setup/);
@@ -112,6 +113,62 @@ for (const host of ['codex', 'zcode']) {
     assert.deepEqual(git, { code: 'PATH_NOT_ALLOWED', message: 'Denied', retriable: false });
   });
 }
+
+it('workspace failures identify helper setup without exposing remote diagnostics', async t => {
+  const { base, connect } = await fixture(t);
+  const root = await project(base, 'install');
+  t.mock.method(SSHConnectionManager.prototype, 'executeInputCommand', async () =>
+    ({ exitCode: 1, stdout: '', stderr: 'untrusted diagnostic' }));
+  for (const host of ['codex', 'zcode']) {
+    const fault = await (await connect(host))(root, 'remote_workspace');
+    assert.equal(fault.code, 'HELPER_INSTALL_FAILED');
+    assert.match(fault.message, /pythonPath.*remoteStateDir/);
+    assert.doesNotMatch(fault.message, /untrusted/);
+  }
+});
+
+it('oversized helper replies require checking writes, not replaying them', async t => {
+  const { base, connect } = await fixture(t, async () => {
+    throw Object.assign(new Error('Output limit'), { code: 'OUTPUT_LIMIT_EXCEEDED', retriable: false });
+  });
+  const root = await project(base, 'overflow');
+  for (const host of ['codex', 'zcode']) {
+    const call = await connect(host);
+    for (const [name, args] of [
+      ['remote_write', { path: 'a', text: 'x' }],
+      ['remote_edit', { path: 'a', edits: [{ oldText: 'a', newText: 'b' }] }],
+    ]) {
+      const error = await call(root, name, args);
+      assert.equal(error.code, 'OUTPUT_LIMIT_EXCEEDED');
+      assert.equal(error.retriable, false);
+      assert.match(error.hint, /maxOutputBytes.*remote_read.*do not replay/i);
+    }
+    const read = await call(root, 'remote_read', { path: 'a' });
+    assert.match(read.hint, /maxBytes/);
+    assert.doesNotMatch(read.hint, /replay/);
+  }
+});
+
+it('lost file replies distinguish mutations from reads and keep the transport code', async t => {
+  const { base, connect } = await fixture(t, async () => {
+    throw Object.assign(new Error('SSH exchange lost'), { code: 'SSH_CONNECTION_FAILED', retriable: true });
+  });
+  const root = await project(base, 'lost');
+  for (const host of ['codex', 'zcode']) {
+    const call = await connect(host);
+    for (const [name, args] of [
+      ['remote_write', { path: 'a', text: 'x' }],
+      ['remote_edit', { path: 'a', edits: [{ oldText: 'a', newText: 'b' }] }],
+    ]) {
+      const response = await call(root, name, args);
+      assert.equal(response.code, 'SSH_CONNECTION_FAILED');
+      assert.match(response.hint, /remote_read.*do not replay/i);
+    }
+    const check = await call(root, 'remote_workspace');
+    assert.match(check.hint, /binding.*SSH/i);
+    assert.doesNotMatch(check.hint, /remote_read/);
+  }
+});
 
 it('file grants and cursors partition identical targets by project, binding, host, home and session', async t => {
   const { base, connect } = await fixture(t);
@@ -304,6 +361,18 @@ it('interleaved SDK tools enforce real Python read ranges, conflicts, cursors an
     assert.equal(denied.code, 'PATH_NOT_ALLOWED');
     assert.equal(denied.directoryScope, 'restricted');
     assert.match(denied.hint, /remote_setup.*unrestricted/);
+    for (const [tool, args, code, action] of [
+      ['remote_read', { path: '.' }, 'UNSUPPORTED_FILE', /remote_list/],
+      ['remote_edit', { ...edit, readToken: 'bad' }, 'READ_REQUIRED', /remote_read/],
+      ['remote_write', { ...file, text: 'must not replace' }, 'FILE_CONFLICT', /metadataOnly.*expectedVersion/],
+      ...['remote_list', 'remote_find', 'remote_search'].map(name =>
+        [name, { pattern: 'needle', cursor: 'invalid' }, 'STALE_CURSOR', /without cursor/]),
+    ]) {
+      const fault = await invoke(a, tool, args);
+      assert.equal(fault.code, code, tool);
+      assert.match(fault.message, action);
+      assert.ok(fault.message.length <= 125);
+    }
   }
   for (const [tool, pattern] of [['remote_list', '*'], ['remote_find', '*.txt'], ['remote_search', 'needle']]) {
     const args = { pattern, limit: 1 };

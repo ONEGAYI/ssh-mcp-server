@@ -191,7 +191,7 @@ export class TaskService {
   }
 
   private taskPath(jobId: string): string {
-    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(jobId)) throw new RemoteAgentError("INVALID_JOB_ID", "Invalid task identifier");
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(jobId)) throw new RemoteAgentError("INVALID_JOB_ID", "Invalid jobId. Copy the original from remote_pending.");
     return join(this.directory, jobId);
   }
 
@@ -203,13 +203,13 @@ export class TaskService {
     let record: TaskRecord;
     try { record = JSON.parse(await readFile(join(taskDirectory, "record.json"), "utf8")); }
     catch (error) {
-      if (isMissing(error)) throw new RemoteAgentError("JOB_NOT_FOUND", "No local registration for this task");
-      throw new RemoteAgentError("REGISTRY_CORRUPT", "Could not read the task registration");
+      if (isMissing(error)) throw new RemoteAgentError("JOB_NOT_FOUND", "No local task. Check binding and remote_pending; do not rerun.");
+      throw new RemoteAgentError("REGISTRY_CORRUPT", "Cannot read task registration. Check local state access; do not rerun.");
     }
     if (!record || (record.origin === undefined ? record.schemaVersion !== 1
       : record.schemaVersion !== 2 || record.protocol !== 2 || !isTaskOrigin(record.origin))
       || record.jobId !== jobId || record.workspaceId !== workspaceId) {
-      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task registration does not match this workspace");
+      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another workspace. Check the original binding and jobId.");
     }
     return record;
   }
@@ -324,7 +324,7 @@ export class TaskService {
       if (signal && !dispatched) {
         const stopped = new RemoteAgentError("START_NOT_SENT", signal.aborted
           ? "Launch cancelled before sending task_start"
-          : "Could not send task_start; check the SSH connection. The command did not start.");
+          : "Could not send task_start.");
         try { await this.saveRejection(record.jobId, stopped); }
         catch { stopped.message += " Could not persist local rejection; replay remains blocked."; }
         throw Object.assign(stopped, { jobId: record.jobId, cause });
@@ -396,7 +396,7 @@ export class TaskService {
   }
 
   private async saveCompletion(jobId: string, task: RemoteTask): Promise<RemoteTask> {
-    if (task.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote task identity mismatch");
+    if (task.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Mismatched remote jobId. Stop and verify the binding and task record.");
     if (TERMINAL.has(task.state)) {
       task.eventId = createHash("sha256").update(JSON.stringify([this.workspaceId, jobId, task.state, task.completedAt])).digest("hex");
       await atomicJson(join(this.taskPath(jobId), "completion.json"), task);
@@ -503,11 +503,11 @@ export class TaskService {
   async acknowledge(jobId: string, sessionId: string, signal?: AbortSignal, origin?: TaskOrigin): Promise<void> {
     const record = await this.record(jobId);
     if (record.sessionId !== sessionId || !sameOrigin(record.origin, origin)) {
-      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another session");
+      throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Use the original conversation for this jobId.");
     }
     signal?.throwIfAborted();
     const task = await this.status(jobId);
-    if (!TERMINAL.has(task.state)) throw new RemoteAgentError("TASK_NOT_FINISHED", "Only a finished task result can be acknowledged");
+    if (!TERMINAL.has(task.state)) throw new RemoteAgentError("TASK_NOT_FINISHED", `Task is ${task.state}. Use remote_ack only after handling the terminal result.`);
     const rejected = await this.rejection(jobId);
     signal?.throwIfAborted();
     if (!rejected) await this.remote.call("ack", { jobId });
@@ -551,7 +551,7 @@ export class TaskService {
         try {
           const record = await this.record(jobId);
           if (record.sessionId !== sessionId || !await matchesTaskOrigin(record, origin, legacyZcode) || (eligible && !eligible(record))) {
-            throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Task belongs to another conversation or host");
+            throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Use the original host, binding and conversation for this jobId.");
           }
           const rejected = await this.rejection(jobId);
           if (!rejected) return jobId;
@@ -674,7 +674,7 @@ export class TaskService {
             if (!snapshot?.task || ![snapshot.stdoutOffset, snapshot.stderrOffset].every(n => Number.isSafeInteger(n) && n >= 0)) {
               throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Invalid wait snapshot");
             }
-            if (snapshot.task.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote task identity mismatch");
+            if (snapshot.task.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Mismatched remote jobId. Stop and verify the binding and task record.");
             traceWorker(snapshot.task);
             ({ stdoutOffset, stderrOffset } = snapshot);
             last = { jobId, state: snapshot.task.state };
@@ -690,7 +690,7 @@ export class TaskService {
             const output = await guarded(observedBefore(this.remote.call<TaskOutput>("output", { jobId, stdoutOffset, stderrOffset,
               maxBytes: skipping ? 1 : 32768, ...(skipping ? { tail: true } : {}) }), deadline));
             if (output === WAIT_ELAPSED) return { task: last, timedOut: true, stdoutOffset, stderrOffset };
-            if (output.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Remote output identity mismatch");
+            if (output.jobId !== jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Mismatched output jobId. Discard the page and verify the task.");
             last = { jobId, state: output.state };
             for (const name of ["stdout", "stderr"] as const) {
               const chunk = Buffer.from(output[name].data, "base64");

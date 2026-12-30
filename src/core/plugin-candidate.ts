@@ -36,7 +36,11 @@ const importantHints = new Set(["privateKey", "directoryScope", "revision", "ses
 
 // Keep the same Zod fields, defaults and refinements. Remove repeated prose,
 // not constraints. Strict objects also reject forged sessionId before dispatch.
-function compactSchema(schema: z.ZodRawShape | z.ZodObject<any>) {
+function compactSchema(schema: z.ZodRawShape | z.ZodObject<any>): z.ZodObject<any> {
+  if (!(schema instanceof z.ZodObject) && !Object.keys(schema).length) {
+    return z.strictObject({}, { error: issue => issue.code === "unrecognized_keys"
+      ? "Call with {}. Omit sessionId and all other fields." : undefined });
+  }
   const object = schema instanceof z.ZodObject ? schema : z.object(schema);
   const fields: Record<string, z.ZodType> = {};
   for (const [key, field] of Object.entries(object.shape)) {

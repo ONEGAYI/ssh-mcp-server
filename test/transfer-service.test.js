@@ -901,6 +901,27 @@ it('local heal falls back to the last trusted boundary when persisted bytes end 
   } finally { await fake.cleanup(); }
 });
 
+it('local transfer guidance names the correct end and never recommends replacing a directory', async () => {
+  const { fake, transfers } = await buildHarness();
+  try {
+    for (const direction of ['upload', 'download']) {
+      const start = localPath => transfers.start('owner', direction, { path: 'item', localPath });
+      await assert.rejects(start(join(fake.stateRoot, 'profile.json')), error => {
+        assert.equal(error.code, 'PATH_NOT_ALLOWED');
+        assert.match(error.message, direction === 'download' ? /download target/i : /upload source/i);
+        assert.match(error.message, /localPath.*allowedLocalPaths/);
+        assert.doesNotMatch(error.message, /directoryScope/);
+        return true;
+      });
+      await assert.rejects(start('no-parent/item'), error => error.code === 'ENOENT'
+        && (direction === 'download' ? /parent/i : /upload source/i).test(error.message));
+      await assert.rejects(start('.'), error => /directory.*file/i.test(error.message)
+        && !/overwrite|expectedVersion/.test(error.message));
+    }
+    assert.equal(fake.exchanges.length, 0);
+  } finally { await fake.cleanup(); }
+});
+
 it('download enforces the local target overwrite contract', async () => {
   const { fake, transfers } = await buildHarness();
   try {
@@ -970,7 +991,7 @@ it('downloads register their temporary in the ledger before creation and refuse 
     const name = 'quota-dl-' + randomUUID() + '.bin';
     await writeSource(fake.workspace, name, data);
     await assert.rejects(transfers.download('session-a', { path: name, localPath: 'quota-dl.bin', chunkSize: CHUNK }),
-      error => error.code === 'WORKSPACE_QUOTA_EXCEEDED');
+      error => error.code === 'WORKSPACE_QUOTA_EXCEEDED' && /Local.*remote_workspace.*includeStorage/.test(error.message));
     assert.deepEqual(await localTemps(fake.workspace), []);
     const { SpaceLedger } = await import('../build/services/space-ledger.js');
     const usage = await new SpaceLedger(localLedgerPath(fake), 2048).usage();

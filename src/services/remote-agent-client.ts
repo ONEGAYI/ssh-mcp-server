@@ -142,7 +142,7 @@ export class RemoteAgentClient {
         files[name] = (await readFile(new URL(name, directory))).toString("base64");
       }
     }
-    if (!files["agent.py"]) throw new RemoteAgentError("HELPER_INSTALL_FAILED", "Helper image is missing its entry point");
+    if (!files["agent.py"]) throw new RemoteAgentError("HELPER_INSTALL_FAILED", "Missing agent.py. Repair the local MCP installation.");
     const data = Buffer.from(JSON.stringify({ files }), "utf8");
     const digest = createHash("sha256").update(data).digest("hex");
     const target = posix.join(this.options.remoteStateDir, "helpers", digest, "agent.py");
@@ -151,7 +151,7 @@ export class RemoteAgentClient {
       onConnecting: active => this.installProgress(active ? "ssh_connect" : "helper_install"),
     });
     if (result.exitCode !== 0 || result.stdout.trim() !== "installed") {
-      throw new RemoteAgentError("HELPER_INSTALL_FAILED", "Could not install the verified remote helper");
+      throw new RemoteAgentError("HELPER_INSTALL_FAILED", "Remote helper installation failed. Check pythonPath and write access to remoteStateDir.");
     }
     return target;
   }

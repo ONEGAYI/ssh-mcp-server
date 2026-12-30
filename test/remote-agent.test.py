@@ -113,7 +113,9 @@ class RemoteAgentTest(unittest.TestCase):
         (path / 'stderr').unlink()
         self.assertEqual(self.call('wait_snapshot', request)['result']['stderrOffset'], 0)
         (path / 'purged.json').write_text('{}')
-        self.assertEqual(self.call('wait_snapshot', request)['error']['code'], 'LOGS_PURGED')
+        purged = self.call('wait_snapshot', request)['error']
+        self.assertEqual(purged['code'], 'LOGS_PURGED')
+        self.assertIn('remote_status', purged['message'])
 
     def test_retrying_start_returns_original_task_without_reexecuting_command(self):
         request = {'jobId': 'job-retry', 'cwd': str(self.root), 'command': 'printf x >> counter'}
@@ -290,6 +292,11 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertEqual(rows[1]['task']['completedAt'], 123)
         self.assertEqual([r['error']['code'] for r in rows if 'error' in r],
                          ['TASK_NOT_FINISHED', 'JOB_NOT_FOUND', 'TASK_SCOPE_MISMATCH', 'INVALID_JOB_ID'])
+        self.assertRegex(rows[0]['error']['message'], 'starting.*remote_ack')
+        self.assertRegex(rows[2]['error']['message'], 'remote_pending.*[Dd]o not rerun')
+        offset = self.call('output', {'jobId': 'ok', 'stderrOffset': 1})['error']
+        self.assertEqual(offset['code'], 'INVALID_OFFSET')
+        self.assertRegex(offset['message'], 'stderrOffset.*0.*nextOffset')
         receipt = jobs / 'ok' / 'ack.json'
         self.assertEqual(list(jobs.glob('*/ack.json')), [receipt])
         before = receipt.read_bytes()

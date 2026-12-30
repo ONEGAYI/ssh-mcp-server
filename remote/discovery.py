@@ -745,7 +745,7 @@ def file_search(service, root, request):
                                   64 * 1024, 2 * 1024 * 1024 * 1024)
     budget_seconds = scan_budget_seconds(request)
     if any(part == '.git' for part in root.parts):
-        raise AgentError('PATH_NOT_ALLOWED', 'The .git directory is always excluded from search')
+        raise AgentError('PATH_NOT_ALLOWED', '.git is excluded. Choose a path outside .git.')
 
     budget = page_budget(request, budget_bytes, budget_seconds)
     binding = [str(service.workspace), service.session, str(root), 'file_search', pattern,
@@ -792,9 +792,9 @@ def file_search(service, root, request):
                                         or str(files[start_index]) != resume.get('path')):
                 raise ValueError()
         except (ValueError, KeyError, TypeError):
-            raise AgentError('STALE_CURSOR', 'Query or directory changed; restart the search')
+            raise AgentError('STALE_CURSOR', 'Invalid or stale cursor. Restart without cursor.')
         if resume is not None and file_version(files[start_index]) != resume.get('version'):
-            raise AgentError('CURSOR_CONFLICT', 'The file changed while paging; restart the search')
+            raise AgentError('CURSOR_CONFLICT', 'File changed while paging. Restart without cursor.')
 
     primary = available_search_backends()
     primary_name = primary[0][0] if primary else None
@@ -1059,7 +1059,7 @@ def file_find(service, root, request):
                                   64 * 1024, 2 * 1024 * 1024 * 1024)
     budget_seconds = scan_budget_seconds(request)
     if any(part == '.git' for part in root.parts):
-        raise AgentError('PATH_NOT_ALLOWED', 'The .git directory is always excluded from search')
+        raise AgentError('PATH_NOT_ALLOWED', '.git is excluded. Choose a path outside .git.')
 
     binding = [str(service.workspace), service.session, str(root), 'file_find', pattern,
                include_hidden, respect_gitignore, budget_bytes, budget_seconds]
@@ -1075,7 +1075,7 @@ def file_find(service, root, request):
             if after is not None and not isinstance(after, str):
                 raise ValueError()
         except (ValueError, KeyError, TypeError):
-            raise AgentError('STALE_CURSOR', 'Query or directory changed; restart the search')
+            raise AgentError('STALE_CURSOR', 'Invalid or stale cursor. Restart without cursor.')
 
     budget = page_budget(request, budget_bytes, budget_seconds)
     # rg --no-ignore would enumerate entire ignored trees (e.g. dependencies)
@@ -1180,7 +1180,7 @@ def file_find(service, root, request):
 def discover(service, action, request):
     root = service.path(request.get('path', '.'))
     if not root.exists():
-        raise AgentError('PATH_NOT_FOUND', 'Search path does not exist')
+        raise AgentError('PATH_NOT_FOUND', 'Remote path not found. Check the parent with remote_list.')
     if action == 'file_search':
         return file_search(service, root, request)
     if action == 'file_find':
@@ -1206,7 +1206,7 @@ def discover(service, action, request):
             if cursor['digest'] != digest or not isinstance(offset, int) or not 0 <= offset <= len(entries):
                 raise ValueError()
         except (ValueError, KeyError, TypeError):
-            raise AgentError('STALE_CURSOR', 'Directory or query changed; restart listing')
+            raise AgentError('STALE_CURSOR', 'Invalid or stale cursor. Restart without cursor.')
     page, byte_count = [], 0
     for item in entries[offset:offset + limit]:
         count = len(json.dumps(item, ensure_ascii=False).encode('utf8'))

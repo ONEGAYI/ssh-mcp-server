@@ -145,19 +145,19 @@ function profileLoadError(error: unknown): { code: string; message: string } {
   if (error instanceof ZodError) {
     const [issue] = error.issues;
     const path = issue?.path?.length ? issue.path.join(".") : "profile";
-    return { code: "BINDING_PROFILE_INVALID", message: `Invalid binding profile (${path}: ${issue?.message ?? "invalid value"})` };
+    return { code: "BINDING_PROFILE_INVALID", message: `Fix binding field ${path}: ${issue?.message ?? "invalid value"}` };
   }
   if (error instanceof RemoteAgentError) {
     return { code: "BINDING_PROFILE_INVALID", message: error.message };
   }
   if (error instanceof SyntaxError) {
-    return { code: "BINDING_PROFILE_INVALID", message: "Binding profile is not valid JSON" };
+    return { code: "BINDING_PROFILE_INVALID", message: "Fix invalid JSON in the binding profile" };
   }
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   if (code === "ENOENT") {
-    return { code: "BINDING_PROFILE_INVALID", message: "Binding profile or its SSH configuration file is missing" };
+    return { code: "BINDING_PROFILE_INVALID", message: "Missing binding or SSH configuration file; check both paths" };
   }
-  return { code: "BINDING_PROFILE_INVALID", message: "Could not load the binding profile or its SSH connection settings" };
+  return { code: "BINDING_PROFILE_INVALID", message: "Check binding and SSH configuration file access and format" };
 }
 
 async function inspectProfileFile(
@@ -201,7 +201,7 @@ async function inspectProfileFile(
           profileFileName: fileName,
           error: {
             code: "BINDING_NAME_CONFLICT",
-            message: `Binding profile declares bindingName '${config.bindingName}' but file name selects binding '${suffix}'`,
+            message: `Match bindingName '${config.bindingName}' to the file suffix '${suffix}'`,
           },
         },
       };
@@ -258,7 +258,7 @@ async function discover(workspaceRoot: string, host: "zcode" | "codex",
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") entries = [];
-    else throw new RemoteAgentError("WORKSPACE_UNREADABLE", "Could not read the workspace directory");
+    else throw new RemoteAgentError("WORKSPACE_UNREADABLE", "Cannot read workspace; check local directory permissions");
   }
   const profileFiles = entries
     .filter(entry => entry.isFile())
@@ -328,7 +328,7 @@ export function selectWorkspaceBinding(
   if (discovery.profileFiles === 0) {
     throw new WorkspaceBindingError(
       "WORKSPACE_NOT_CONFIGURED",
-      `No SSH binding profile (.ssh-mcp-workspace*.json) found in ${discovery.workspaceRoot}`,
+      `No SSH binding in ${discovery.workspaceRoot}. Check the project or use remote_setup.`,
       [],
     );
   }
@@ -336,7 +336,7 @@ export function selectWorkspaceBinding(
   if (valid.length === 0) {
     throw new WorkspaceBindingError(
       "BINDING_CONFIG_INVALID",
-      `No valid SSH binding could be loaded from ${discovery.workspaceRoot}`,
+      "No usable SSH binding. Fix the listed configuration errors.",
       discovery.summaries,
     );
   }
@@ -344,7 +344,7 @@ export function selectWorkspaceBinding(
     if (valid.length === 1) return valid[0];
     throw new WorkspaceBindingError(
       "BINDING_REQUIRED",
-      `Multiple SSH bindings are configured; pass binding (binding name or workspaceId): ${valid.map(binding => binding.binding).join(", ")}`,
+      "Multiple SSH targets. Pass binding using a listed name or workspaceId.",
       valid,
     );
   }
@@ -352,14 +352,14 @@ export function selectWorkspaceBinding(
   if (matches.length === 0) {
     throw new WorkspaceBindingError(
       "BINDING_NOT_FOUND",
-      `Unknown SSH binding '${selector}'; available: ${valid.map(binding => binding.binding).join(", ")}`,
+      "Unknown SSH binding. Choose a listed name or workspaceId.",
       valid,
     );
   }
   if (matches.length > 1) {
     throw new WorkspaceBindingError(
       "BINDING_AMBIGUOUS",
-      `Binding selector '${selector}' matches multiple SSH bindings`,
+      "Ambiguous binding. Use a unique name or workspaceId from the list.",
       valid,
     );
   }

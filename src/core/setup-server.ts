@@ -113,9 +113,9 @@ async function loadProfileForAction(input: SetupInput, host?: PluginHost): Promi
   }
   let raw: unknown;
   try { raw = JSON.parse(content); }
-  catch { throw new RemoteAgentError("SETUP_INVALID_CONFIG", "The existing profile is not valid JSON; it was left untouched"); }
+  catch { throw new RemoteAgentError("SETUP_INVALID_CONFIG", "Invalid profile JSON. Fix the profile before retrying; nothing was written."); }
   const validated = profileSchema.safeParse(raw);
-  if (!validated.success) throw new RemoteAgentError("SETUP_INVALID_CONFIG", `The existing profile is invalid (${firstIssue(validated.error)}); it was left untouched`);
+  if (!validated.success) throw new RemoteAgentError("SETUP_INVALID_CONFIG", `Fix profile field ${firstIssue(validated.error)}; nothing was written.`);
   if (host && (!(validated.data.clients ?? ["zcode"]).includes(host)
     || (host === "codex" && validated.data.codexIntegration !== "plugin"))) {
     throw new RemoteAgentError("SETUP_PROFILE_NOT_FOUND", "No matching binding for this plugin; check remote_bindings");
@@ -209,14 +209,14 @@ function resetPreference(profile: Record<string, unknown>, setting: string | und
 async function updateFromTool(input: SetupInput, host?: PluginHost) {
   checkBindingName(input);
   if (!input.localRoot) return askLocalRoot;
-  if (!input.revision) throw new RemoteAgentError("SETUP_REVISION_REQUIRED", "Update requires the revision returned by a previous inspect of this binding; inspect first, then retry with that revision");
+  if (!input.revision) throw new RemoteAgentError("SETUP_REVISION_REQUIRED", "Missing revision. Use inspect on this binding before updating.");
   const { profilePath, content, raw } = await loadProfileForAction(input, host);
   if (revisionOf(content) !== input.revision) {
-    throw new RemoteAgentError("SETUP_CONFLICT", "The profile changed since it was inspected (stale revision); inspect again for the current revision and retry");
+    throw new RemoteAgentError("SETUP_CONFLICT", "Stale revision. Run inspect again and review changes before updating.");
   }
   const locked = Object.keys(IDENTITY_LOCKED).find(field => (input as unknown as Record<string, unknown>)[field] !== undefined);
   if (locked) {
-    throw new RemoteAgentError("SETUP_IDENTITY_LOCKED", `'${locked}' cannot be updated in place: ${IDENTITY_LOCKED[locked]}. Changing it would strand this binding's tasks, read credentials, and transfer records. Configure a new binding (a new bindingName via remote_setup) for the new target and keep this binding until its old state is finished and cleaned up`);
+    throw new RemoteAgentError("SETUP_IDENTITY_LOCKED", `${locked}: ${IDENTITY_LOCKED[locked]}. Use a new bindingName; keep this binding for pending work.`);
   }
   if (input.directoryScope !== undefined && input.directoryScope !== "restricted" && input.directoryScope !== "unrestricted") {
     throw new RemoteAgentError("SETUP_INVALID_SCOPE", "directoryScope must be 'restricted' or 'unrestricted'; an unrestricted scope requires the user's explicit decision, never a default");
@@ -352,7 +352,7 @@ async function migrateZcodeFromTool(input: SetupInput) {
 async function removeFromTool(input: SetupInput, host?: PluginHost) {
   checkBindingName(input);
   if (!input.localRoot) return askLocalRoot;
-  if (!input.revision) throw new RemoteAgentError("SETUP_REVISION_REQUIRED", "Remove requires the revision returned by a previous inspect of this binding; inspect first, then retry with that revision");
+  if (!input.revision) throw new RemoteAgentError("SETUP_REVISION_REQUIRED", "Missing revision. Use inspect on this binding before removal.");
   const profilePath = host ? (await loadProfileForAction(input, host)).profilePath : await resolveProfilePath(input);
   return removeWorkspaceBinding(profilePath, input.revision, !!host);
 }

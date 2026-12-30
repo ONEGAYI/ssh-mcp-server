@@ -66,7 +66,7 @@ def describe(root, job_id):
             return {'schemaVersion': 1, 'jobId': job_id, 'state': 'prepared',
                     'registeredAt': registration.get('registeredAt'),
                     'cancelRequested': (path / 'cancel.json').exists()}
-        raise AgentError('JOB_NOT_FOUND', 'Task record not found')
+        raise AgentError('JOB_NOT_FOUND', 'Remote task missing. Check binding and remote_pending. Do not rerun.')
     state = read_json(path / 'state.json')
     if state['state'] == 'starting' and time.time() - state['createdAt'] > 30:
         state = dict(state, state='unknown', reason='START_STATE_UNKNOWN')
@@ -321,7 +321,7 @@ def task_start(root, request, channel=False, launch_id=None):
             raise AgentError('START_STATE_UNKNOWN', 'Existing task has an incomplete startup record; do not rerun')
         registration = read_json(path / 'registration.json')
         if not os.path.isdir(registration['cwd']):
-            raise AgentError('INVALID_CWD', 'Working directory must exist when starting a new task')
+            raise AgentError('INVALID_CWD', 'Invalid cwd. Choose an existing remote directory.')
         # An optional result page never changes the immutable registration
         # or the command's execution timeout. Reject invalid budgets before
         # committing request.json, which can authorize crash recovery.
@@ -415,7 +415,7 @@ def start(root, request):
                 raise AgentError('PROTOCOL_UPGRADE_REQUIRED',
                                  'The register-then-execute protocol is active; create tasks through task_register')
             if not os.path.isdir(normalized['cwd']):
-                raise AgentError('INVALID_CWD', 'Working directory must exist when starting a new task')
+                raise AgentError('INVALID_CWD', 'Invalid cwd. Choose an existing remote directory.')
             path.mkdir(mode=0o700)
             atomic_json(path / 'request.json', normalized)
             state = {'schemaVersion': 1, 'jobId': job_id, 'state': 'starting', 'createdAt': time.time(), 'requestHash': digest}
@@ -597,7 +597,7 @@ def task_logs(root, request):
     state = describe(root, request.get('jobId'))
     path = job_path(root, request['jobId'])
     if (path / 'purged.json').exists():
-        raise AgentError('LOGS_PURGED', 'Acknowledged logs were explicitly cleaned; the task outcome and deduplication record remain')
+        raise AgentError('LOGS_PURGED', 'Acknowledged logs purged. Use remote_status for the outcome; do not rerun.')
     return state, path
 
 
@@ -621,7 +621,7 @@ def output(root, request):
     result = {'jobId': request['jobId'], 'state': state['state'], 'terminal': state['state'] in TERMINAL}
     if request.get('includeOutcome') is True:
         if state.get('jobId') != request['jobId']:
-            raise AgentError('TASK_SCOPE_MISMATCH', 'Remote task identity mismatch')
+            raise AgentError('TASK_SCOPE_MISMATCH', 'Mismatched remote jobId. Stop and verify the binding and task record.')
         # Same observation as the page, without exposing the full worker record.
         for key in ('exitCode', 'reason', 'error', 'outputTruncated', 'cancelRequested'):
             if key in state:
@@ -635,7 +635,7 @@ def output(root, request):
         if request.get('tail', False):
             offset = max(0, size - limit)
         if offset > size:
-            raise AgentError('INVALID_OFFSET', 'Output offset is beyond current log size')
+            raise AgentError('INVALID_OFFSET', '{}Offset exceeds {} bytes. Use that stream\'s nextOffset or restart at 0.'.format(name, size))
         data = b''
         if target.exists():
             with target.open('rb') as stream:
@@ -650,7 +650,7 @@ def cancel(root, request):
     job_id = request.get('jobId')
     path = job_path(root, job_id)
     if not path.is_dir():
-        raise AgentError('JOB_NOT_FOUND', 'Task record not found')
+        raise AgentError('JOB_NOT_FOUND', 'Remote task missing. Check binding and remote_pending. Do not rerun.')
     locks = root / 'locks'
     locks.mkdir(mode=0o700, exist_ok=True)
     with (locks / job_id).open('a') as lock:
@@ -659,7 +659,7 @@ def cancel(root, request):
         if state['state'] in TERMINAL:
             return state
         if state['state'] == 'unknown':
-            raise AgentError('WORKER_UNAVAILABLE', 'Cannot confirm task control; do not signal an unverified PID')
+            raise AgentError('WORKER_UNAVAILABLE', 'Cannot verify the worker. Check remote_status; do not signal an unverified PID.')
         atomic_json(path / 'cancel.json', {'requestedAt': time.time()})
         if state['state'] == 'prepared':
             return _cancel_prepared_locked(root, path, job_id)
@@ -678,9 +678,9 @@ def acknowledge_task(root, job_id):
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = describe(root, job_id)
         if state.get('jobId') != job_id:
-            raise AgentError('TASK_SCOPE_MISMATCH', 'Remote task identity mismatch')
+            raise AgentError('TASK_SCOPE_MISMATCH', 'Mismatched remote jobId. Stop and verify the binding and task record.')
         if state['state'] not in TERMINAL:
-            raise AgentError('TASK_NOT_FINISHED', 'Only a terminal result can be acknowledged')
+            raise AgentError('TASK_NOT_FINISHED', 'Task is {}. Use remote_ack only after handling the terminal result.'.format(state['state']))
         path = job_path(root, job_id)
         if not (path / 'ack.json').exists():
             atomic_json(path / 'ack.json', {'acknowledgedAt': time.time(), 'jobId': job_id})

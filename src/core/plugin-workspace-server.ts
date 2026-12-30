@@ -133,9 +133,14 @@ function validateBatch(input: Record<string, any>, { runtime }: WorkspaceToolCon
       throw new RemoteAgentError("INVALID_ENV", "Environment must contain valid variable names and values without NUL");
     }
   }
-  for (const { command } of input.commands) {
-    if (command.includes("\0")) throw new RemoteAgentError("INVALID_COMMAND", "Command must not contain NUL");
-    runtime.ssh.assertCommandAllowed(command, runtime.config.connectionName);
+  for (const [index, { command }] of input.commands.entries()) {
+    if (command.includes("\0")) throw new RemoteAgentError("INVALID_COMMAND", `Remove NUL from commands[${index}].command`);
+    try { runtime.ssh.assertCommandAllowed(command, runtime.config.connectionName); }
+    catch (error) {
+      const fault = error as { code?: string; message: string };
+      if (fault.code !== "COMMAND_VALIDATION_FAILED") throw error;
+      throw new RemoteAgentError(fault.code, `commands[${index}]: ${fault.message}`);
+    }
   }
 }
 
@@ -149,6 +154,9 @@ function runtimeFailure(error: unknown) {
 
 function launchFailure(error: unknown, stage: LaunchStage, interruption?: Interruption): Record<string, unknown> {
   const fault = serializeToolError(error);
+  if (fault.code === "COMMAND_VALIDATION_FAILED") {
+    return { ...fault, hint: "Use a permitted command or ask the connection owner to review the policy." };
+  }
   const transport = runtimeFailure(error);
   const sent = fault.code === "START_UNCONFIRMED";
   if (!sent && fault.code !== "START_NOT_SENT" && !transport) return fault;
@@ -303,10 +311,10 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
     }
   });
 
-  const intent = z.string().min(1).max(500)
-    .refine(value => value.trim().length > 0, "intent must not be blank")
-    .describe("Short purpose of this remote command");
-  const command = z.string().min(1).refine(value => value.trim().length > 0, "command must not be blank");
+  // Keep minLength in tools/list; report an empty field only once, with its SDK path.
+  const nonblank = z.string().min(1, "Provide text").refine(value => value === "" || value.trim().length > 0, "Replace blank text");
+  const intent = nonblank.max(500).describe("Short purpose of this remote command");
+  const command = nonblank;
   const common = {
     binding,
     cwd: z.string().min(1).optional().describe("Working directory relative to remoteRoot; defaults to remoteRoot"),
@@ -604,7 +612,7 @@ export function registerPluginWorkspaceTools(server: ToolRegistrar, {
   });
 
   const remoteServiceSchema = z.strictObject({
-    action: z.enum(["status", "list"]).describe("Read-only service action: status or list"),
+    action: z.enum(["status", "list"], { error: "Read-only service: use status or list" }).describe("Read-only service action: status or list"),
     binding: z.string().min(1).optional().describe("Binding name or workspaceId scope for list; omit when the workspace has a single binding"),
     ...(!hostSession && { sessionId }),
   });

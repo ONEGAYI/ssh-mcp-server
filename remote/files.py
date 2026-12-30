@@ -63,6 +63,16 @@ def version_fields(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
+def open_content(path):
+    """Open for a guarded read/edit, without converting errors after a write."""
+    try:
+        return path.open('rb')
+    except (FileNotFoundError, NotADirectoryError):
+        raise AgentError('PATH_NOT_FOUND', 'Remote file not found. Check the parent with remote_list.')
+    except IsADirectoryError:
+        raise AgentError('UNSUPPORTED_FILE', 'Path is a directory. Use remote_list to choose a file.')
+
+
 def require_regular_file(info):
     """Snapshot gate: only regular files participate in file tools."""
     if not stat.S_ISREG(info.st_mode):
@@ -185,7 +195,7 @@ def decode_utf8_prefix(chunk):
         expected = 2 if 0xc0 <= lead < 0xe0 else 3 if lead < 0xf0 else 4
         if 0xc0 <= lead < 0xf8 and trim < expected:
             return text, trim
-    raise AgentError('UNSUPPORTED_ENCODING', 'Text reads require UTF-8; use base64 for binary')
+    raise AgentError('UNSUPPORTED_ENCODING', 'Not UTF-8. Read bytes with encoding=base64.')
 
 
 def utf8_stream_validator():
@@ -201,7 +211,7 @@ def utf8_stream_validator():
         try:
             decoder.decode(chunk, final)
         except UnicodeDecodeError:
-            raise AgentError('UNSUPPORTED_ENCODING', 'Text edits require UTF-8; use base64 for binary')
+            raise AgentError('UNSUPPORTED_ENCODING', 'Not UTF-8. For whole-file replacement use remote_write with base64 data or remote_upload.')
         return chunk
     return feed
 
@@ -311,6 +321,21 @@ def preserve_newlines_census(text, census):
     return text.replace('\r\n', '\n').replace('\n', '\r\n') if census.kind() == 'CRLF' else text
 
 
+def check_create_target(path):
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        if not path.parent.is_dir():
+            raise AgentError('PATH_NOT_FOUND', 'Remote parent directory missing. Choose an existing parent.')
+        return
+    if stat.S_ISDIR(info.st_mode):
+        raise AgentError('FILE_CONFLICT', 'Remote target is a directory. Include a filename in path.')
+    if not stat.S_ISREG(info.st_mode):
+        raise AgentError('FILE_CONFLICT', 'Remote target is not a regular file. Choose a new path.')
+    raise AgentError('FILE_CONFLICT', 'Remote file exists. To replace it, use remote_read(metadataOnly=true), '
+                     'then overwrite=true with that expectedVersion.')
+
+
 def replaceable(info):
     if info.st_nlink != 1 or info.st_uid != os.getuid():
         raise AgentError('UNSUPPORTED_METADATA', 'Mutation requires an owned file with a single link')
@@ -414,13 +439,13 @@ def locate_replacements(stream, pairs, ranges, chunk_size=MAX_STREAM_CHUNK):
         for start in matches:
             end = start + len(patterns[index])
             if not covers(ranges, start, end):
-                raise AgentError('READ_REQUIRED', 'The edited range has not been delivered by a read')
+                raise AgentError('READ_REQUIRED', 'Unread edit range. Use remote_read for the full target range, not metadataOnly.')
             if len(replacements) >= MAX_EDIT_REPLACEMENTS:
                 raise AgentError('EDIT_LIMIT', 'Too many replacements; narrow oldText or the edit target')
             replacements.append((start, end, new_bytes, index))
     replacements.sort()
     if any(left[1] > right[0] for left, right in zip(replacements, replacements[1:])):
-        raise AgentError('INVALID_EDIT', 'Replacement ranges must not overlap')
+        raise AgentError('INVALID_EDIT', 'Edits overlap. Combine them into a single replacement.')
     return replacements, [(start, end, len(new_bytes)) for start, end, new_bytes, index in replacements]
 
 
@@ -667,7 +692,7 @@ class FileService:
         if writing:
             for candidate in [original] + list(original.parents):
                 if candidate.is_symlink():
-                    raise AgentError('UNSUPPORTED_LINK', 'Mutations through symlinks are not supported')
+                    raise AgentError('UNSUPPORTED_LINK', 'Write path includes a symlink. Choose an authorized non-link path.')
         return resolved
 
     @contextmanager
@@ -679,13 +704,13 @@ class FileService:
 
     def token(self, value, path, version, allow_stale=False):
         if not isinstance(value, str) or not READ_TOKEN_PATTERN.fullmatch(value):
-            raise AgentError('READ_REQUIRED', 'Read the file with this tool before modifying it')
+            raise AgentError('READ_REQUIRED', 'Invalid readToken. Use remote_read on the target range first.')
         try:
             token = read_json(self.reads / (value + '.json'))
         except (OSError, ValueError):
-            raise AgentError('READ_REQUIRED', 'Read record is unavailable')
+            raise AgentError('READ_REQUIRED', 'Read record missing. Use remote_read on the target range.')
         if not isinstance(token, dict):
-            raise AgentError('READ_REQUIRED', 'Read record is damaged; read the file again')
+            raise AgentError('READ_REQUIRED', 'Damaged read record. Use remote_read again.')
         expires_at, ranges, size = token.get('expiresAt'), token.get('ranges'), token.get('size')
         if not (all(isinstance(token.get(field), str) for field in ('session', 'path', 'version'))
                 and type(expires_at) in (int, float) and 0 <= expires_at < float('inf')
@@ -693,15 +718,15 @@ class FileService:
                 and all(isinstance(item, list) and len(item) == 2
                         and type(item[0]) is int and type(item[1]) is int
                         and 0 <= item[0] <= item[1] <= size for item in ranges)):
-            raise AgentError('READ_REQUIRED', 'Read record is damaged; read the file again')
+            raise AgentError('READ_REQUIRED', 'Damaged read record. Use remote_read again.')
         if token['session'] != self.session or token['path'] != str(path):
-            raise AgentError('READ_SCOPE_MISMATCH', 'Read record belongs to a different file or session')
+            raise AgentError('READ_SCOPE_MISMATCH', 'Wrong file or session for readToken. Use remote_read here.')
         if token['version'] != version and not allow_stale:
             raise AgentError('FILE_CONFLICT', 'File changed since it was read; read it again')
         if _now() > expires_at:
             # Three idle days killed the credential (spec 4.2); failed and
             # query-only calls never renewed it. Expired ranges stay dead.
-            raise AgentError('READ_TOKEN_EXPIRED', 'Read credential expired after three idle days; read the file again')
+            raise AgentError('READ_TOKEN_EXPIRED', 'Expired readToken. Use remote_read again.')
         return token
 
     def read_index(self, path):
@@ -773,7 +798,7 @@ class FileService:
         except FileNotFoundError:
             return {'path': str(path), 'exists': False, 'version': None, 'size': None, 'bom': None}
         except IsADirectoryError:
-            raise AgentError('UNSUPPORTED_FILE', 'Only regular files are supported')
+            raise AgentError('UNSUPPORTED_FILE', 'Path is a directory. Use remote_list to choose a file.')
         with stream:
             info = os.fstat(stream.fileno())
             require_regular_file(info)
@@ -808,23 +833,17 @@ class FileService:
         if expected is not None and not isinstance(expected, str):
             raise AgentError('INVALID_REQUEST', 'expectedVersion must be text')
         with self.lock(path):
-            try:
-                stream = path.open('rb')
-            except FileNotFoundError:
-                raise AgentError('PATH_NOT_FOUND', 'File does not exist')
-            except IsADirectoryError:
-                raise AgentError('UNSUPPORTED_FILE', 'Only regular files are supported')
-            with stream:
+            with open_content(path) as stream:
                 before = os.fstat(stream.fileno())
                 require_regular_file(before)
                 if not same_object(before, path):
-                    raise AgentError('FILE_CONFLICT', 'File changed while reading')
+                    raise AgentError('FILE_CONFLICT', 'File changed during read. Restart the read.')
                 version = content_version(before)
                 size = before.st_size
                 if expected is not None and expected != version:
                     # A cursor issued for another version is refused, not
                     # silently continued into changed content (spec 4.2).
-                    raise AgentError('FILE_CONFLICT', 'File changed since this cursor was issued')
+                    raise AgentError('FILE_CONFLICT', 'Version mismatch; restart the read without the old offset or expectedVersion.')
                 has_bom = size >= 3 and read_window(stream, 0, len(BOM)) == BOM
                 bom_size = 3 if has_bom and not binary else 0
                 line_window = False
@@ -832,13 +851,13 @@ class FileService:
                 if 'offset' in request or binary:
                     offset = request.get('offset', 0)
                     if not isinstance(offset, int) or isinstance(offset, bool) or not 0 <= offset <= size:
-                        raise AgentError('INVALID_OFFSET', 'Byte offset is outside the file')
+                        raise AgentError('INVALID_OFFSET', 'Offset exceeds file size. Use nextOffset or restart at 0.')
                     start = max(bom_size, offset)
                     if not binary and start < size:
                         stream.seek(start)
                         lead = stream.read(1)
                         if lead and lead[0] & 0xc0 == 0x80:
-                            raise AgentError('INVALID_OFFSET', 'Offset must be at a UTF-8 character boundary')
+                            raise AgentError('INVALID_OFFSET', 'Offset splits UTF-8 text. Use nextOffset or encoding=base64.')
                     end = size
                 else:
                     first, last = request.get('fromLine', 1), request.get('toLine')
@@ -875,10 +894,10 @@ class FileService:
                     payload = shown.encode('utf8')
                 delivered_end = start + delivered
                 if delivered_end == start and start < end:
-                    raise AgentError('INVALID_LIMIT', 'maxBytes is too small for the next UTF-8 character')
+                    raise AgentError('INVALID_LIMIT', 'Next character exceeds maxBytes. Allow at least 4 bytes.')
                 after = os.fstat(stream.fileno())
                 if metadata(before) != metadata(after) or not same_object(after, path):
-                    raise AgentError('FILE_CONFLICT', 'File changed while reading')
+                    raise AgentError('FILE_CONFLICT', 'File changed during read. Restart the read.')
                 result = {'path': str(path), 'data' if binary else 'text': shown, 'encoding': encoding,
                           'newline': None if binary or not (payload.count(b'\n') or payload.count(b'\r'))
                                      else newline_kind(payload),
@@ -897,7 +916,7 @@ class FileService:
         path = self.path(request.get('path'), writing=True)
         pairs = validate_edits(request.get('edits'))
         with self.lock(path):
-            with path.open('rb') as stream:
+            with open_content(path) as stream:
                 info = os.fstat(stream.fileno())
                 require_regular_file(info)
                 if not same_object(info, path):
@@ -908,7 +927,7 @@ class FileService:
                     try:
                         read_token = read_json(self.read_index(path))['readToken']
                     except (OSError, ValueError):
-                        raise AgentError('READ_REQUIRED', 'Read record is unavailable; read the file before modifying it')
+                        raise AgentError('READ_REQUIRED', 'No current readToken. Use remote_read on the target range first.')
                 token = self.token(read_token, path, version, allow_stale=True)
                 replaceable(info)
                 history = self.edit_history(path, version)
@@ -934,7 +953,7 @@ class FileService:
                     current_key = read_json(self.read_index(path))['readToken']
                     token = self.token(current_key, path, version)
                 if metadata(os.fstat(stream.fileno())) != metadata(info) or not same_object(info, path):
-                    raise AgentError('FILE_CONFLICT', 'File changed while locating replacements')
+                    raise AgentError('FILE_CONFLICT', 'File changed during edit. Use remote_read and review the new content.')
             output_size = info.st_size + sum(len(new_bytes) - (end - start) for start, end, new_bytes, index in replacements)
             written_info = self.commit_spliced(path, replacements, info, version, output_size, origin='file-edit')
             result = {'path': str(path), 'written': True, 'bytesWritten': output_size, 'editsApplied': len(replacements),
@@ -996,13 +1015,13 @@ class FileService:
             ledger.attach_identity(self.root, resource_id, '{}:{}'.format(written_info.st_dev, written_info.st_ino))
             if version is not None:
                 if current_version(path) != version:
-                    raise AgentError('FILE_CONFLICT', 'File changed before committing the write')
+                    raise AgentError('FILE_CONFLICT', 'Not committed: file changed. Use remote_read and review before retrying.')
                 os.replace(str(temporary), str(path))
             else:
                 try:
                     os.link(str(temporary), str(path))
                 except FileExistsError:
-                    raise AgentError('FILE_CONFLICT', 'Creation target already exists')
+                    raise AgentError('FILE_CONFLICT', 'Target appeared during creation. Inspect it before any replacement.')
             committed = True
             sync_directory(path.parent)
             return written_info
@@ -1014,7 +1033,7 @@ class FileService:
                                  'The write was committed at {}; post-commit bookkeeping failed ({}). '
                                  'Do not retry as a new write; re-read the current file first.'.format(path, error))
             if error.errno == errno.ENOSPC:
-                raise AgentError('STORAGE_FULL', 'Remote filesystem reported ENOSPC while committing the write')
+                raise AgentError('STORAGE_FULL', 'Remote disk full before commit. Check free space and re-read the target.')
             raise
         finally:
             # Cleanup failures after the commit are bookkeeping problems, not
@@ -1055,8 +1074,8 @@ class FileService:
         path = self.path(request.get('path'), writing=True)
         if 'readToken' in request:
             raise AgentError('INVALID_REQUEST',
-                             'Whole-file writes no longer take readToken; observe the target with a metadataOnly read '
-                             'and pass overwrite=true with that expectedVersion to replace it')
+                             'Omit readToken. To replace, use remote_read(metadataOnly=true), '
+                             'then overwrite=true with that expectedVersion.')
         # Inline content stays bounded by the 16 MiB request budget (spec
         # 4.3, large-file extension); larger payloads go through uploads.
         # base64 is estimated by length formula without decoding -- malformed
@@ -1094,9 +1113,9 @@ class FileService:
                 try:
                     stream = path.open('rb')
                 except FileNotFoundError:
-                    raise AgentError('FILE_CONFLICT', 'Overwrite target does not exist; keep overwrite bound to an existing observed version or create instead')
+                    raise AgentError('FILE_CONFLICT', 'Remote target missing. Check path before choosing create instead.')
                 except IsADirectoryError:
-                    raise AgentError('UNSUPPORTED_FILE', 'Only regular files are supported')
+                    raise AgentError('UNSUPPORTED_FILE', 'Remote target is a directory. Include a filename in path.')
                 with stream:
                     info = os.fstat(stream.fileno())
                     require_regular_file(info)
@@ -1105,7 +1124,7 @@ class FileService:
                     version = content_version(info)
                     replaceable(info)
                     if version != expected:
-                        raise AgentError('FILE_CONFLICT', 'File changed since the observed version; read the metadata again and re-issue the overwrite')
+                        raise AgentError('FILE_CONFLICT', 'Remote version changed; review the file before a fresh remote_read(metadataOnly=true).')
                     if 'text' in request:
                         # Text replacement keeps refusing binary targets and
                         # keeps BOM/CRLF style: one streamed pass collects both.
@@ -1122,10 +1141,8 @@ class FileService:
                                 break
                             validate_chunk(census.feed(block))
                         validate_chunk(b'', True)
-            elif path.exists():
-                raise AgentError('FILE_CONFLICT',
-                                 'Target already exists; whole-file writes default to create-only. To replace it, '
-                                 'observe the version with a metadataOnly read and re-issue with overwrite=true and that expectedVersion')
+            else:
+                check_create_target(path)
             data = compose_content(request, has_bom, census)
             self.commit(path, data, info, version, origin='file-write')
             return {'path': str(path), 'written': True, 'created': creating, 'overwritten': overwriting,

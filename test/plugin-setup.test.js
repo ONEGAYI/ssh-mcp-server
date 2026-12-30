@@ -16,6 +16,15 @@ import { legacyV3 } from './legacy-doc-generations.mjs';
 import { CommandLineParser } from '../build/cli/command-line-parser.js';
 import { discoverHookBindings, discoverWorkspaceBindings } from '../build/services/plugin-bindings.js';
 
+function isolateRuntime(t, home) {
+  for (const [key, value] of Object.entries({ CODEX_HOME: home, SSH_MCP_SERVICE_STATE_DIR: join(home, 'service') })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  t.mock.method(MaintenanceService.prototype, 'maybeMaintain', async () => ({}));
+}
+
 async function fixture(t, host, afterDiscovery) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'dual setup ')));
   const workspaceRoot = join(home, 'project');
@@ -53,6 +62,56 @@ async function fixture(t, host, afterDiscovery) {
 }
 
 for (const host of ['codex', 'zcode']) {
+  test(host + ': concise input errors name each field once, before dispatch', async t => {
+    const { client } = await fixture(t, host);
+    const invalid = async (name, args) => {
+      const result = await client.callTool({ name, arguments: args });
+      assert.equal(result.isError, true);
+      return result.content[0].text;
+    };
+    const blank = { intent: '', command: '' };
+    const text = await invalid('remote_bash', { commands: [blank, blank] });
+    for (const i of [0, 1]) for (const field of ['intent', 'command']) {
+      assert.equal(text.split(`commands[${i}].${field}`).length, 2, text);
+    }
+    assert.ok(Buffer.byteLength(text) <= 240, text);
+    assert.match(await invalid('remote_bash', { intent: 'x', command: '  ' }), /blank.*command/i);
+    for (const name of ['remote_help', 'remote_bindings']) {
+      assert.match(await invalid(name, { sessionId: 'forged' }), /\{\}.*sessionId/);
+    }
+    assert.match(await invalid('remote_service', { action: 'start' }), /read.only.*status.*list/i);
+    for (const name of ['remote_upload', 'remote_download']) {
+      const wrong = await invalid(name, { localPaths: ['file'] });
+      assert.match(wrong, /remove.*localPaths/i);
+      assert.doesNotMatch(wrong, /chunk-size|budget/);
+      assert.match(await invalid(name, { chunkSize: 1 }), /CLI --chunk-size\/--budget/);
+    }
+  });
+
+  test(host + ': binding guidance distinguishes missing, damaged and stale profiles', async t => {
+    const { root, input, setup, list, call } = await fixture(t, host);
+    const missing = await call('remote_workspace', {});
+    assert.equal(missing.code, 'WORKSPACE_NOT_CONFIGURED');
+    assert.match(missing.message, /remote_setup/);
+    const broken = join(root, '.ssh-mcp-workspace.bad.json');
+    await writeFile(broken, '{');
+    const { error } = (await list()).bindings[0];
+    assert.equal(error.code, 'BINDING_PROFILE_INVALID');
+    assert.match(error.message, /fix.*JSON/i);
+    const bad = await call('remote_service', { action: 'list' });
+    assert.equal(bad.code, 'BINDING_CONFIG_INVALID');
+    assert.match(bad.message, /fix|repair/i);
+    await setup({ ...input, bindingName: 'lab' });
+    const { revision } = await setup({ action: 'inspect', bindingName: 'lab' });
+    const stale = await setup({ action: 'update', bindingName: 'lab', revision: '0'.repeat(64), pythonPath: '/other' });
+    assert.equal(stale.code, 'SETUP_CONFLICT');
+    assert.match(stale.message, /inspect.*review/i);
+    const locked = await setup({ action: 'update', bindingName: 'lab', revision, remoteRoot: '/other' });
+    assert.equal(locked.code, 'SETUP_IDENTITY_LOCKED');
+    assert.match(locked.message, /remoteRoot.*new binding/);
+    assert.ok(locked.message.length < 165);
+  });
+
   test(host + ': initial setup advertises configurable file scope without a new prompt', async t => {
     const { input, setup } = await fixture(t, host);
     const configured = await setup(input);
@@ -66,12 +125,51 @@ for (const host of ['codex', 'zcode']) {
     assert.equal(open.directoryScopeHint, undefined);
   });
 
+  test(host + ': recover original identifiers without relaunching work, including partial pages and batches', async t => {
+    const { home, input, call, setup } = await fixture(t, host);
+    isolateRuntime(t, home);
+    const configured = await setup(input);
+    const config = await loadWorkspaceConfig(configured.profilePath, host, 'plugin');
+    const state = identityStateDirectory(config.localStateDir, config.identity);
+    const jobId = 'missing', transferId = '1'.repeat(32);
+    for (const name of ['remote_status', 'remote_wait', 'remote_output', 'remote_cancel', 'remote_ack']) {
+      const error = await call(name, { jobId });
+      assert.equal(error.code, 'JOB_NOT_FOUND', name);
+      assert.equal(error.jobId, jobId, name);
+      assert.match(error.message, /remote_pending/, name);
+      assert.equal(error.retriable, false);
+    }
+    for (const name of ['remote_wait', 'remote_output', 'remote_ack']) {
+      const batch = await call(name, { jobIds: [jobId] });
+      const [failed] = batch.results ?? batch.failed;
+      assert.equal(failed.jobId, jobId);
+      assert.match(failed.message, /remote_pending/);
+    }
+    for (const name of ['remote_upload', 'remote_download']) {
+      assert.match((await call(name, { path: 'item' })).message, name === 'remote_upload'
+        ? /localPath.*source/i : /localPath.*target/i);
+      for (const args of [{ action: 'resume' }, { action: 'status', transferId }]) {
+        const error = await call(name, args);
+        assert.equal(error.code, args.transferId ? 'TRANSFER_NOT_FOUND' : 'INVALID_REQUEST');
+        assert.match(error.message, /remote_transfer_pending/);
+        assert.equal(error.transferId, args.transferId);
+      }
+    }
+    for (const [name, folder, id, tool] of [
+      ['remote_pending', 'tasks', jobId, 'remote_status'],
+      ['remote_transfer_pending', 'transfers', transferId, 'status'],
+    ]) {
+      assert.equal((await call(name, {})).hint, undefined);
+      await mkdir(join(state, folder, id), { recursive: true });
+      const page = await call(name, {});
+      assert.equal(page.registryIssueCount, 1);
+      assert.match(page.hint, new RegExp('incomplete.*' + tool, 'i'));
+    }
+  });
+
   test(host + ': workspace scope guidance follows inspect/update in the same plugin session', async t => {
     const { home, input, call, setup } = await fixture(t, host);
-    const previous = process.env.CODEX_HOME;
-    process.env.CODEX_HOME = home;
-    t.after(() => { if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous; });
-    t.mock.method(MaintenanceService.prototype, 'maybeMaintain', async () => ({}));
+    isolateRuntime(t, home);
     t.mock.method(RemoteAgentClient.prototype, 'call', async (action, request) =>
       action === 'file_workspace' ? { remoteRoot: request.workspaceRoot, directoryScope: request.directoryScope } : {});
     assert.equal((await setup(input)).status, 'configured');

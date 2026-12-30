@@ -503,6 +503,12 @@ node <安装目录>/build/cli/job.js run --workspace <配置文件> --session <�
 - 崩溃恢复：下一个 ensure/CLI 重新拉起服务，扫描 inbox、任务记录、事件账本与传输登记核对远端状态，不重复执行远端命令/事件；未回报投递尝试转待恢复而非自动重发。
 - 扩展授权：插件清单申请 `sessions.write`；拒绝不视为服务故障，事件仍可恢复；扩展只作为服务客户端轮询，不 ensure/托管服务。
 
+## 工具报错后怎么继续
+
+- 任务或传输编号丢失：回原宿主、绑定和对话，用 `remote_pending` 或 `remote_transfer_pending` 找回。若列表提示记录不全，优先按已知编号查状态，不要重新启动。
+- 写入回包丢失：先用 `remote_read` 核对内容。编辑缺少已读范围时，读取目标片段；`metadataOnly` 只能核对版本，不授权局部编辑。
+- `WORKSPACE_QUOTA_EXCEEDED`：看报错指向本机还是远端，用 `remote_workspace({"includeStorage":true})` 查该端用量。`STORAGE_FULL` 则检查对应文件系统的可用空间。
+
 ## 断线、重启与恢复
 
 - SSH 断开时，共享等待服务退避重试（任务 500ms–8s），状态记录连接不可用与最近接触时间；远端任务继续。
