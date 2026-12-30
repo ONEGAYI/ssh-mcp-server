@@ -6,7 +6,7 @@ import { batchReply } from "./batch-reply.js";
 import { payloadView, validFirstPage } from "./payload-view.js";
 import { join, relative } from "node:path";
 import { canWakeZcode, identityStateDirectory } from "../config/workspace.js";
-import { FileService } from "../services/file-service.js";
+import { DIRECTORY_SCOPE_HINT, FileService, pathDenialDetails } from "../services/file-service.js";
 import { listCompletionEvents, type CompletionEvent } from "../services/wait-service-events.js";
 import { StateFileIndex } from "../services/local-state-index.js";
 import type { RemoteTask } from "../services/task-service.js";
@@ -100,6 +100,7 @@ export function serializeToolError(error: unknown, input: Record<string, any> = 
     code: fault?.code ?? "WORKSPACE_ERROR",
     message: fault?.message ?? "Operation failed",
     retriable: fault?.retriable ?? false,
+    ...pathDenialDetails(error),
     transferId: fault?.transferId ?? input.transferId,
   };
   if (fault?.jobId !== undefined) payload.jobId = fault.jobId;
@@ -186,7 +187,8 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     scope({ ...(plugin && { verbose: z.boolean().optional() }), includeStorage: z.boolean().optional().describe("Opt in to the bounded two-end storage summary; defaults to false with zero extra work") }),
     async ({ input, sessionId: owner, context }) => {
       if (input.includeStorage) return buildStorageReport(context.runtime.config, context.files, owner);
-      return context.files.call("file_workspace", owner);
+      const workspace = await context.files.call("file_workspace", owner);
+      return workspace.directoryScope === "restricted" ? { ...workspace, directoryScopeHint: DIRECTORY_SCOPE_HINT } : workspace;
     });
   register("remote_read", "Read paged UTF-8 lines/bytes or base64. Only delivered ranges authorize edits. metadataOnly returns version/existence without edit coverage. Follow continuation fields; pass expectedVersion to reject changed files. Details: remote_help.",
     scope({ path, fromLine: z.number().int().positive().optional(), toLine: z.number().int().positive().optional(), offset: z.number().int().nonnegative().optional(), maxBytes: z.number().int().min(1).max(1048576).optional(), encoding: z.enum(["utf8", "base64"]).optional(), metadataOnly: z.boolean().optional(), expectedVersion: z.string().optional().describe("Version the cursor was issued under; refuse with FILE_CONFLICT if the file changed since") }),

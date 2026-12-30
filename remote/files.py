@@ -658,10 +658,12 @@ class FileService:
             raise AgentError('INVALID_PATH', 'Path must be nonempty text without NUL')
         original = Path(os.path.abspath(str(self.workspace / value)))
         resolved = original.resolve(strict=False)
-        if not self.unrestricted and os.path.commonpath([str(self.workspace), str(resolved)]) != str(self.workspace):
-            raise AgentError('PATH_NOT_ALLOWED', 'Path is outside the remote workspace')
+        # When both checks fail, changing the workspace scope cannot grant access.
         if self.allowed_roots and not any(os.path.commonpath([str(root), str(resolved)]) == str(root) for root in self.allowed_roots):
-            raise AgentError('PATH_NOT_ALLOWED', 'Path is outside configured allowedRemotePaths')
+            raise AgentError('PATH_NOT_ALLOWED', 'Path is outside configured allowedRemotePaths',
+                             path_boundary='allowedRemotePaths')
+        if not self.unrestricted and os.path.commonpath([str(self.workspace), str(resolved)]) != str(self.workspace):
+            raise AgentError('PATH_NOT_ALLOWED', 'Path is outside the remote workspace', path_boundary='remoteRoot')
         if writing:
             for candidate in [original] + list(original.parents):
                 if candidate.is_symlink():

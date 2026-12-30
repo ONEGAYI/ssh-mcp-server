@@ -43,7 +43,7 @@ import { WorkspaceConfig, identityStateDirectory } from "../config/workspace.js"
 import { loadPolicy } from "../config/policy.js";
 import { RemoteAgentError } from "./remote-agent-client.js";
 import { isTaskOrigin, sameOrigin, type TaskOrigin } from "./task-origin.js";
-import { FileService } from "./file-service.js";
+import { FileService, pathDenialDetails } from "./file-service.js";
 import { SpaceLedger, workspaceLedgerDirectory } from "./space-ledger.js";
 import { writeTransferState as atomicJson, TransferStateWriteError } from "./transfer-state.js";
 
@@ -552,7 +552,11 @@ export class TransferService {
             record.error = { code: fault.code ?? "TRANSFER_INTERRUPTED", message: fault.message };
             record.retryAfter = Date.now() + 1000;
             await this.saveRecord(record);
-          } else if (record.state !== "unknown") await this.failLocal(record, fault.code ?? "TRANSFER_FAILED", fault.message);
+          } else if (record.state !== "unknown") {
+            // Background failures persist only the code and message.
+            const hint = pathDenialDetails(error)?.hint;
+            await this.failLocal(record, fault.code ?? "TRANSFER_FAILED", hint ? `${fault.message} ${hint}` : fault.message);
+          }
           return;
         }
       }

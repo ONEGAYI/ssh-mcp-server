@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { CommandLineParser } from "../cli/command-line-parser.js";
 import { RemoteAgentError } from "../services/remote-agent-client.js";
+import { DIRECTORY_SCOPE_HINT } from "../services/file-service.js";
 import { codexWakeStatus } from "../services/codex-wake.js";
 import { checkIntegrationPath, migrateZcodeProject, setupWorkspaceIntegration, removeWorkspaceBinding, revisionOf, writeAtomic } from "../services/workspace-setup.js";
 import { checkProjectRoot, readProjectFile, bindingNamePattern, profileSchema, clientsSchema, sessionStartSchema, sessionStartDefaults } from "../config/workspace.js";
@@ -329,7 +330,7 @@ async function updateFromTool(input: SetupInput, host?: PluginHost) {
     status: "updated", profilePath, revision: revisionOf(next), changed, ...(note ? { note } : {}),
     ...(integrationReport ? { zcode: integrationReport.zcode } : {}),
     policy, ...(host ? storedOnlySettings(changed) : {}),
-    effective: "Runtime policy changes apply from the next operation or maintenance cycle; storedOnly keys have no runtime effect. Running operations keep their snapshot. Stored expiresAt values are never recalculated; age-based maintenance uses current retention even for existing records. directoryScope and pythonPath changes apply the next time this binding's workspace MCP server starts.",
+    effective: "Runtime policy changes apply from the next operation or maintenance cycle; storedOnly keys have no runtime effect. Running operations keep their snapshot. Stored expiresAt values are never recalculated; age-based maintenance uses current retention even for existing records. directoryScope changes apply on the next plugin file call. Fixed-profile workspace servers read directoryScope and pythonPath at startup.",
     instructions: "Only the listed fields changed; authentication was neither read nor rewritten. Verify with action='inspect'. Identity and authentication fields stay locked — configure a new binding for a new server or directory target." + zcodeIntegrationText +
       (finalCheck.data.codexIntegration === "plugin" ? " Codex uses plugin hooks; review them in Codex." : ""),
   };
@@ -532,6 +533,7 @@ export async function configureFromTool(input: SetupInput, defaultSshConfigFile?
     { path: profilePath, content, original: old }, connectionWrite);
   return { status: "configured", localRoot, profilePath, serverName: integration.serverName,
     directoryScope: input.directoryScope === "unrestricted" ? "unrestricted" : "restricted",
+    ...(input.directoryScope !== "unrestricted" && { directoryScopeHint: DIRECTORY_SCOPE_HINT }),
     hooksInstalled: integration.hooksInstalled, pluginManaged: integration.pluginManaged, sshVerified: false,
     ...(host ? { clients, codexIntegration: profile.codexIntegration, ...storedOnlySettings(
       Object.entries(initialPolicy ?? {}).flatMap(([group, values]) => Object.keys(values).map(key => `policy.${group}.${key}`)),

@@ -32,7 +32,7 @@ export interface RemoteAgentOptions {
 }
 
 export class RemoteAgentError extends Error {
-  constructor(public readonly code: string, message: string) {
+  constructor(public readonly code: string, message: string, readonly pathBoundary?: "remoteRoot" | "allowedRemotePaths") {
     super(message);
     this.name = "RemoteAgentError";
   }
@@ -189,13 +189,14 @@ export class RemoteAgentClient {
     if (lines.length !== 1 || !/^SSH_MCP_V1 [A-Za-z0-9+/]+={0,2}$/.test(lines[0])) {
       throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Missing or ambiguous remote helper response");
     }
-    let envelope: { ok?: boolean; result?: T; error?: { code?: string; message?: string } };
+    let envelope: { ok?: boolean; result?: T; error?: { code?: string; message?: string; pathBoundary?: RemoteAgentError["pathBoundary"] } };
     try { envelope = JSON.parse(Buffer.from(lines[0].slice(11), "base64").toString("utf8")); }
     catch { throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Malformed remote helper response"); }
     if (!envelope || typeof envelope !== "object" || typeof envelope.ok !== "boolean") {
       throw new RemoteAgentError("INVALID_HELPER_RESPONSE", "Invalid remote helper envelope");
     }
-    if (!envelope.ok) throw new RemoteAgentError(envelope.error?.code ?? "HELPER_ERROR", envelope.error?.message ?? "Remote helper failed");
+    if (!envelope.ok) throw new RemoteAgentError(envelope.error?.code ?? "HELPER_ERROR",
+      envelope.error?.message ?? "Remote helper failed", envelope.error?.pathBoundary);
     return envelope.result as T;
   }
 

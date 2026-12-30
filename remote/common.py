@@ -6,9 +6,10 @@ import tempfile
 
 
 class AgentError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, path_boundary=None):
         super().__init__(message)
         self.code = code
+        self.path_boundary = path_boundary
 
 
 def _sync_parent_directory(path):
