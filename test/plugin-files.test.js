@@ -127,6 +127,28 @@ it('workspace failures identify helper setup without exposing remote diagnostics
   }
 });
 
+it('oversized helper replies require checking writes, not replaying them', async t => {
+  const { base, connect } = await fixture(t, async () => {
+    throw Object.assign(new Error('Output limit'), { code: 'OUTPUT_LIMIT_EXCEEDED', retriable: false });
+  });
+  const root = await project(base, 'overflow');
+  for (const host of ['codex', 'zcode']) {
+    const call = await connect(host);
+    for (const [name, args] of [
+      ['remote_write', { path: 'a', text: 'x' }],
+      ['remote_edit', { path: 'a', edits: [{ oldText: 'a', newText: 'b' }] }],
+    ]) {
+      const error = await call(root, name, args);
+      assert.equal(error.code, 'OUTPUT_LIMIT_EXCEEDED');
+      assert.equal(error.retriable, false);
+      assert.match(error.hint, /maxOutputBytes.*remote_read.*do not replay/i);
+    }
+    const read = await call(root, 'remote_read', { path: 'a' });
+    assert.match(read.hint, /maxBytes/);
+    assert.doesNotMatch(read.hint, /replay/);
+  }
+});
+
 it('lost file replies distinguish mutations from reads and keep the transport code', async t => {
   const { base, connect } = await fixture(t, async () => {
     throw Object.assign(new Error('SSH exchange lost'), { code: 'SSH_CONNECTION_FAILED', retriable: true });

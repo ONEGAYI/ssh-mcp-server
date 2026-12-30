@@ -92,6 +92,7 @@ it('v5 projects wait and output on the MCP side without leaking presentation arg
   const runtime = {
     tasks: {
       record: async () => ({ sessionId: 'owner', origin }),
+      rejection: async () => undefined,
       wait: async () => ({ task: { jobId, state: 'running' }, timedOut: true, stdoutOffset: 3, stderrOffset: 0 }),
     },
     remote: { async call(action, args) {

@@ -135,6 +135,7 @@ for (const host of ['codex', 'zcode']) {
     for (const name of ['remote_status', 'remote_wait', 'remote_output', 'remote_cancel', 'remote_ack']) {
       const error = await call(name, { jobId });
       assert.equal(error.code, 'JOB_NOT_FOUND', name);
+      assert.equal(error.jobId, jobId, name);
       assert.match(error.message, /remote_pending/, name);
       assert.equal(error.retriable, false);
     }

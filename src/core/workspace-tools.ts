@@ -90,6 +90,14 @@ export function toolSuccess(value: unknown) {
 // A lost exchange does not imply a rolled-back mutation. Launch and ACK have
 // their own dispatch-aware recovery and must not inherit a generic retry.
 function exchangeHint(tool: string, code?: string) {
+  if (code === "OUTPUT_LIMIT_EXCEEDED") {
+    if (tool === "remote_edit" || tool === "remote_write") {
+      return "Check SSH maxOutputBytes, then verify with remote_read; do not replay.";
+    }
+    if (tool === "remote_output") return "Use a single jobId with smaller maxBytes or check SSH maxOutputBytes.";
+    if (tool === "remote_read") return "Check SSH maxOutputBytes or use smaller maxBytes for content reads.";
+    return "Check the SSH connection's maxOutputBytes before continuing.";
+  }
   if (!code || !/^(SSH_CONNECTION_(FAILED|TIMEOUT)|COMMAND_(TIMEOUT|EXECUTION_ERROR|STATE_UNKNOWN)|HELPER_EXECUTION_FAILED|INVALID_HELPER_RESPONSE)$/.test(code)) return;
   switch (tool) {
     case "remote_edit":
@@ -123,7 +131,8 @@ export function serializeToolError(error: unknown, input: Record<string, any> = 
   };
   const hint = tool && exchangeHint(tool, fault?.code);
   if (hint) payload.hint = hint;
-  if (fault?.jobId !== undefined) payload.jobId = fault.jobId;
+  const jobId = fault?.jobId ?? input.jobId;
+  if (jobId !== undefined) payload.jobId = jobId;
   if (Array.isArray(fault?.bindings)) payload.bindings = fault.bindings;
   return payload;
 }
@@ -313,6 +322,15 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     }
     return record;
   };
+  // Only after own(): a rejected launch has no remote logs and may still look prepared.
+  const rejectedOutput = async (context: WorkspaceToolContext, jobId: string, format?: string) => {
+    const rejected = await context.runtime.tasks.rejection(jobId);
+    if (!rejected) return;
+    const { state, reason, errorCode } = rejected;
+    const empty = { data: "", startOffset: 0, nextOffset: 0, totalBytes: 0, hasMore: false };
+    return { jobId, state, terminal: true, reason, errorCode,
+      ...(format === "base64" && { stdout: empty, stderr: empty }) };
+  };
   const observeBatch = async (name: "remote_wait" | "remote_output", input: Record<string, any>,
     extra: WorkspaceToolRequestExtra) => {
     // Include discovery, ownership and cold SSH setup in one foreground window.
@@ -350,12 +368,10 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
               rows[index] = { index, jobId, ...taskView(name, row) as object };
               return;
             }
-            // A rejected launch has no remote terminal state or log files.
-            const rejected = await tasks.rejection(jobId);
+            const rejected = await rejectedOutput(context, jobId, input.format);
             if (signal.aborted) return;
             if (rejected) {
-              const { state, reason, errorCode } = rejected;
-              rows[index] = { index, jobId, state, terminal: true, reason, errorCode };
+              rows[index] = { index, ...rejected };
               return;
             }
             const remaining = Math.ceil(end - performance.now());
@@ -463,6 +479,10 @@ export function registerWorkspaceToolset(server: ToolRegistrar, options: Workspa
     : "Read task stdout/stderr as separate base64 chunks with byte cursors, or tail=true for the end of each log.",
     outputSchema, async ({ input, sessionId: owner, context }) => {
       await own(context, owner, input.jobId);
+      if (plugin) {
+        const rejected = await rejectedOutput(context, input.jobId, input.format);
+        if (rejected) return rejected;
+      }
       const { sessionId: _owner, format: _format, ...request } = input;
       const result = await context.runtime.remote.call("output", request);
       if (result?.jobId !== input.jobId) throw new RemoteAgentError("TASK_SCOPE_MISMATCH", "Mismatched output jobId. Discard the page and verify the task.");

@@ -252,6 +252,12 @@ it('an owned local rejection supersedes prepared without SSH and can be acknowle
   assert.equal(results[1].code, 'TASK_SCOPE_MISMATCH');
   assert.equal(results[2].stdout.text, 'ok');
   assert.deepEqual(lookup.mock.calls.map(c => c.arguments[0]).sort(), ['bad', 'ok']);
+  const { index, ...rejection } = results[0];
+  const scalar = workspace.get('remote_output');
+  assert.deepEqual(await scalar.call({ jobId: 'bad' }), rejection);
+  const empty = chunk('');
+  assert.deepEqual(await scalar.call({ jobId: 'bad', format: 'base64' }),
+    { ...rejection, stdout: empty, stderr: empty });
   const jobIds = ['ok', 'bad'];
   assert.deepEqual((await workspace.get('remote_ack').call({ jobIds })).acknowledged, jobIds);
   assert.deepEqual(calls, [['output', 'ok'], ['ack_batch', ['ok']]]);
@@ -279,6 +285,15 @@ it('corrupt local rejections cannot be reported, acknowledged or forwarded as pr
     assert.equal(ack.failed[0].code, 'REGISTRY_CORRUPT');
     assert.equal(await tasks.isAcknowledged('bad'), false);
   }
+});
+
+it('oversized batch output directs a smaller read to one jobId, not the whole batch', async () => {
+  const remote = { async call() { throw new RemoteAgentError('OUTPUT_LIMIT_EXCEEDED', 'Too large'); } };
+  const output = tools({ tasks: owned, remote }).get('remote_output');
+  const { results: [row] } = await output.call({ jobIds: ['one'] });
+  assert.equal(row.jobId, 'one');
+  assert.match(row.hint, /single jobId.*maxBytes/);
+  assert.equal(output.schema.safeParse({ jobId: row.jobId, maxBytes: 1024 }).success, true);
 });
 
 it('mismatched helper identities and malformed pages cannot replace another result', async () => {
