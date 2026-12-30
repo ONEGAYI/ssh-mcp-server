@@ -2,6 +2,18 @@
 
 本仓库 [ONEGAYI/ssh-mcp-server](https://github.com/ONEGAYI/ssh-mcp-server) 是 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的自维护 fork。上游 v1.9.2 及之前的变更见上游仓库。
 
+## [5.2.6] - 2026-12-30
+
+ZCode 和 Codex 的工具报错现在会说明原因和下一步，减少重复提示，避免把“没收到回包”当成“没执行”。
+
+### Bug 修复
+
+- 工作区外的路径被拒绝时，区分可调整的绑定范围和 SSH 白名单。只有用户明确同意，才会放宽文件工具的目录限制。[#143](https://github.com/ONEGAYI/ssh-mcp-server/pull/143)
+- 下载目标是目录时改为提示补全文件名，不再建议覆盖。区分本机与远端配额、读写范围和游标失效；写入回包丢失或超限时，先核对目标，不盲目重放。[#144](https://github.com/ONEGAYI/ssh-mcp-server/pull/144)
+- 单条任务报错保留原编号。启动已被拒绝时，单查和批查日志都返回中断终态，不再误报为准备中。[#144](https://github.com/ONEGAYI/ssh-mcp-server/pull/144)
+
+> **升级提示**：先处理在途任务和传输，停止共用状态目录的旧进程并备份。同步更新插件、等待服务和 CLI，正常重启宿主后在新会话核对版本。
+
 ## [5.2.5] - 2026-12-29
 
 ZCode 和 Codex 现在可以一次等待多个任务，不用按任务数累加等待时间。[专项优化 #140](https://github.com/ONEGAYI/ssh-mcp-server/pull/140)
